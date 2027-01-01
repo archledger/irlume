@@ -6962,6 +6962,13 @@ fn pamwrap_unseal_denial_emits_situation_prompt_and_stops_wait_on_terminal_cause
             },
             false,
         ),
+        (
+            "unseal-unavailable",
+            Response::UnsealUnavailable {
+                reason: "no sealed password for 'alice': run `irlume keyring arm`".into(),
+            },
+            true,
+        ),
     ];
     for (tag, reply, check_silent) in terminal_cases {
         let Some(h) = Harness::try_new(&format!("unseal-wait-term-{tag}")) else {
@@ -6998,7 +7005,7 @@ fn pamwrap_unseal_denial_emits_situation_prompt_and_stops_wait_on_terminal_cause
         if *check_silent {
             assert!(
                 !out.contains("irlume:"),
-                "{tag}: LidClosed must stay silent: {out}"
+                "{tag}: silent terminal cause must not emit prompt: {out}"
             );
         }
         let reqs = log.lock().unwrap();

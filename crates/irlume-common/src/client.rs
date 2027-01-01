@@ -158,7 +158,7 @@ fn read_wallet_salt_with_timeout_and_clock(
         }
         match read {
             Ok(0) => {
-                let waited = child.try_wait();
+                let waited = try_wait_eintr(&mut child);
                 after_poll(false);
                 if now() >= deadline {
                     kill_bounded(&mut child, HELPER_KILL_REAP_TIMEOUT);
@@ -218,11 +218,23 @@ fn wallet_salt_error(kind: io::ErrorKind) -> io::Error {
 /// Default bounded reap window after sending `SIGKILL` to a helper child.
 const HELPER_KILL_REAP_TIMEOUT: Duration = Duration::from_millis(200);
 
-fn try_wait_nonblocking(
+/// Poll `child.try_wait()`, retrying on `EINTR` so caught signals such as
+/// `SIGCHLD` or `SIGWINCH` do not abort a live child wait.
+///
+/// # Errors
+/// Returns any non-`Interrupted` I/O error reported by `Child::try_wait`
+/// (for example `ECHILD` if the child was already reaped externally).
+pub fn try_wait_eintr(
     child: &mut std::process::Child,
 ) -> io::Result<Option<std::process::ExitStatus>> {
+    try_wait_eintr_with(|| child.try_wait())
+}
+
+fn try_wait_eintr_with<T>(
+    mut wait: impl FnMut() -> io::Result<Option<T>>,
+) -> io::Result<Option<T>> {
     loop {
-        match child.try_wait() {
+        match wait() {
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             other => return other,
         }
@@ -253,14 +265,14 @@ fn bounded_reap_deadline(
 /// inside PAM hosts; a child that outlives `timeout` is left for init once the
 /// caller exits.
 pub fn kill_bounded(child: &mut std::process::Child, timeout: Duration) {
-    match try_wait_nonblocking(child) {
+    match try_wait_eintr(child) {
         Ok(None) => {}
         Ok(Some(_)) | Err(_) => return,
     }
     let _ = child.kill();
     let deadline = bounded_reap_deadline(std::time::Instant::now(), timeout);
     loop {
-        match try_wait_nonblocking(child) {
+        match try_wait_eintr(child) {
             Ok(Some(_)) | Err(_) => return,
             Ok(None) => {
                 let Some(deadline) = deadline else {
@@ -2851,5 +2863,56 @@ mod cancellation_tests {
             None => std::env::remove_var("IRLUME_CONFIG_DIR"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_wait_eintr_retries_interrupted_and_preserves_other_errors() {
+        let mut attempts = 0usize;
+        let status = try_wait_eintr_with(|| {
+            attempts += 1;
+            if attempts <= 3 {
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            } else {
+                Ok(Some(42u32))
+            }
+        })
+        .expect("EINTR must be retried until wait returns a status");
+        assert_eq!(status, Some(42));
+        assert_eq!(attempts, 4);
+
+        let mut none_attempts = 0usize;
+        let running: Option<u32> = try_wait_eintr_with(|| {
+            none_attempts += 1;
+            if none_attempts == 1 {
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            } else {
+                Ok(None)
+            }
+        })
+        .expect("EINTR before Ok(None) must retry cleanly");
+        assert_eq!(running, None);
+        assert_eq!(none_attempts, 2);
+
+        let err = try_wait_eintr_with::<u32>(|| Err(io::Error::from_raw_os_error(libc::ECHILD)))
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ECHILD));
+
+        let mut child = std::process::Command::new("/bin/true")
+            .spawn()
+            .expect("spawn /bin/true");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let exited = loop {
+            match try_wait_eintr(&mut child).expect("try_wait_eintr on live child") {
+                Some(status) => break status,
+                None => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "/bin/true did not exit within 5 s"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        };
+        assert!(exited.success());
     }
 }

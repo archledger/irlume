@@ -14,10 +14,95 @@ const REFUSED: &str = "password verification failed or was cancelled; retry stat
 const UNCONFIRMED: &str = "retry reset was not confirmed; inspect retry status before trying again";
 const BLOCKED: &str =
     "retry reset is rate limited; use your password for normal login or ask an administrator";
+const RECOVERY_BUSY: &str = "retry state is busy; wait a moment and try again";
 const SECRET_BLOCKED: &str =
     "too many recent password or passphrase verification attempts; wait and try again or ask an administrator";
+const SECRET_BUSY: &str = "secret verification throttle state is busy; wait a moment and try again";
 const SECRET_UNAVAILABLE: &str =
     "secret verification throttle state unavailable; ask an administrator to check /var/lib/irlume/retry";
+
+fn map_open_error(
+    error: &io::Error,
+    busy: &'static str,
+    unavailable: &'static str,
+) -> &'static str {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        busy
+    } else {
+        unavailable
+    }
+}
+
+/// Shared clock, path, read, and durable-commit helpers over an [`Attempts`]
+/// record owned by [`Recovery`] or [`SecretVerification`].
+struct AttemptsFile<'a> {
+    store: &'a Store,
+    account: &'a Account,
+    clock: Clock,
+    writer: Writer,
+    suffix: &'static str,
+}
+
+impl AttemptsFile<'_> {
+    fn now(&self) -> io::Result<Tick> {
+        let t = (self.clock)()?;
+        if !valid_boot(&t.boot) {
+            return Err(invalid());
+        }
+        Ok(t)
+    }
+
+    fn path_with_suffix(&self, dir: &File, suffix: &str) -> PathBuf {
+        PathBuf::from(format!(
+            "/proc/self/fd/{}/{}.{suffix}.json",
+            dir.as_raw_fd(),
+            self.account.uid,
+        ))
+    }
+
+    fn path(&self, dir: &File) -> PathBuf {
+        self.path_with_suffix(dir, self.suffix)
+    }
+
+    fn read(&self, dir: &File) -> io::Result<Attempts> {
+        let a = match self.store.read_bytes(dir, &self.path(dir))? {
+            Some(b) => serde_json::from_slice(&b).map_err(|_| invalid())?,
+            None => Attempts::empty(self.account),
+        };
+        a.validate(self.account)?;
+        Ok(a)
+    }
+
+    fn commit_at(&self, path: &Path, a: &Attempts) -> io::Result<()> {
+        a.validate(self.account)?;
+        let bytes = serde_json::to_vec(a).map_err(|_| invalid())?;
+        if bytes.len() > MAX_RECORD as usize {
+            return Err(invalid());
+        }
+        match (self.writer)(path, &bytes, 0o600)? {
+            AtomicWrite::Durable => Ok(()),
+            AtomicWrite::VisibleNotDurable(e) => Err(e),
+        }
+    }
+
+    fn commit(&self, dir: &File, a: &Attempts) -> io::Result<()> {
+        self.commit_at(&self.path(dir), a)
+    }
+
+    fn commit_settlement(&self, dir: &File, a: &Attempts) -> Result<(), SettlementStage> {
+        a.validate(self.account)
+            .map_err(|_| SettlementStage::Commit)?;
+        let bytes = serde_json::to_vec(a).map_err(|_| SettlementStage::Commit)?;
+        if bytes.len() > MAX_RECORD as usize {
+            return Err(SettlementStage::Commit);
+        }
+        match (self.writer)(&self.path(dir), &bytes, 0o600) {
+            Ok(AtomicWrite::Durable) => Ok(()),
+            Ok(AtomicWrite::VisibleNotDurable(_)) => Err(SettlementStage::SyncUncertain),
+            Err(_) => Err(SettlementStage::Commit),
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -118,7 +203,7 @@ impl Recovery {
             linux_clock,
             write_atomic_reporting,
         )
-        .map_err(|_| UNAVAILABLE)
+        .map_err(|e| map_open_error(&e, RECOVERY_BUSY, UNAVAILABLE))
     }
     fn begin(store: Store, account: Account, clock: Clock, writer: Writer) -> io::Result<Self> {
         let operation = store.operation(&account)?;
@@ -130,49 +215,33 @@ impl Recovery {
             _operation: operation,
         })
     }
-    fn now(&self) -> io::Result<Tick> {
-        let t = (self.clock)()?;
-        if !valid_boot(&t.boot) {
-            return Err(invalid());
+    fn attempts(&self) -> AttemptsFile<'_> {
+        AttemptsFile {
+            store: &self.store,
+            account: &self.account,
+            clock: self.clock,
+            writer: self.writer,
+            suffix: "reset",
         }
-        Ok(t)
     }
+    fn now(&self) -> io::Result<Tick> {
+        self.attempts().now()
+    }
+    #[cfg(test)]
     fn path(&self, dir: &File) -> PathBuf {
-        PathBuf::from(format!(
-            "/proc/self/fd/{}/{}.reset.json",
-            dir.as_raw_fd(),
-            self.account.uid
-        ))
+        self.attempts().path(dir)
     }
     fn secret_path(&self, dir: &File, scope: SecretScope) -> PathBuf {
-        PathBuf::from(format!(
-            "/proc/self/fd/{}/{}.{}.json",
-            dir.as_raw_fd(),
-            self.account.uid,
-            scope.suffix()
-        ))
+        self.attempts().path_with_suffix(dir, scope.suffix())
     }
     fn read(&self, dir: &File) -> io::Result<Attempts> {
-        let a = match self.store.read_bytes(dir, &self.path(dir))? {
-            Some(b) => serde_json::from_slice(&b).map_err(|_| invalid())?,
-            None => Attempts::empty(&self.account),
-        };
-        a.validate(&self.account)?;
-        Ok(a)
+        self.attempts().read(dir)
     }
     fn commit_at(&self, path: &Path, a: &Attempts) -> io::Result<()> {
-        a.validate(&self.account)?;
-        let bytes = serde_json::to_vec(a).map_err(|_| invalid())?;
-        if bytes.len() > MAX_RECORD as usize {
-            return Err(invalid());
-        }
-        match (self.writer)(path, &bytes, 0o600)? {
-            AtomicWrite::Durable => Ok(()),
-            AtomicWrite::VisibleNotDurable(e) => Err(e),
-        }
+        self.attempts().commit_at(path, a)
     }
     fn commit(&self, dir: &File, a: &Attempts) -> io::Result<()> {
-        self.commit_at(&self.path(dir), a)
+        self.attempts().commit(dir, a)
     }
     pub(crate) fn status(&self) -> Result<Status, &'static str> {
         self.status_inner().map_err(|_| UNAVAILABLE)
@@ -398,7 +467,7 @@ impl SecretVerification {
             linux_clock,
             write_atomic_reporting,
         )
-        .map_err(|_| SECRET_UNAVAILABLE)
+        .map_err(|e| map_open_error(&e, SECRET_BUSY, SECRET_UNAVAILABLE))
     }
 
     fn begin(
@@ -419,56 +488,34 @@ impl SecretVerification {
         })
     }
 
-    fn now(&self) -> io::Result<Tick> {
-        let t = (self.clock)()?;
-        if !valid_boot(&t.boot) {
-            return Err(invalid());
+    fn attempts(&self) -> AttemptsFile<'_> {
+        AttemptsFile {
+            store: &self.store,
+            account: &self.account,
+            clock: self.clock,
+            writer: self.writer,
+            suffix: self.scope.suffix(),
         }
-        Ok(t)
+    }
+
+    fn now(&self) -> io::Result<Tick> {
+        self.attempts().now()
     }
 
     fn path(&self, dir: &File) -> PathBuf {
-        PathBuf::from(format!(
-            "/proc/self/fd/{}/{}.{}.json",
-            dir.as_raw_fd(),
-            self.account.uid,
-            self.scope.suffix()
-        ))
+        self.attempts().path(dir)
     }
 
     fn read(&self, dir: &File) -> io::Result<Attempts> {
-        let a = match self.store.read_bytes(dir, &self.path(dir))? {
-            Some(b) => serde_json::from_slice(&b).map_err(|_| invalid())?,
-            None => Attempts::empty(&self.account),
-        };
-        a.validate(&self.account)?;
-        Ok(a)
+        self.attempts().read(dir)
     }
 
     fn commit(&self, dir: &File, a: &Attempts) -> io::Result<()> {
-        a.validate(&self.account)?;
-        let bytes = serde_json::to_vec(a).map_err(|_| invalid())?;
-        if bytes.len() > MAX_RECORD as usize {
-            return Err(invalid());
-        }
-        match (self.writer)(&self.path(dir), &bytes, 0o600)? {
-            AtomicWrite::Durable => Ok(()),
-            AtomicWrite::VisibleNotDurable(e) => Err(e),
-        }
+        self.attempts().commit(dir, a)
     }
 
     fn commit_settlement(&self, dir: &File, a: &Attempts) -> Result<(), SettlementStage> {
-        a.validate(&self.account)
-            .map_err(|_| SettlementStage::Commit)?;
-        let bytes = serde_json::to_vec(a).map_err(|_| SettlementStage::Commit)?;
-        if bytes.len() > MAX_RECORD as usize {
-            return Err(SettlementStage::Commit);
-        }
-        match (self.writer)(&self.path(dir), &bytes, 0o600) {
-            Ok(AtomicWrite::Durable) => Ok(()),
-            Ok(AtomicWrite::VisibleNotDurable(_)) => Err(SettlementStage::SyncUncertain),
-            Err(_) => Err(SettlementStage::Commit),
-        }
+        self.attempts().commit_settlement(dir, a)
     }
 
     /// Check cooldown/limit and durably charge one pending verification attempt
@@ -540,5 +587,103 @@ impl SecretVerification {
     ) -> Result<(), SettlementStage> {
         let gate = Self::for_account(uid, scope).map_err(|_| SettlementStage::Open)?;
         gate.clear_existing()
+    }
+}
+
+#[cfg(test)]
+mod contention_tests {
+    use super::*;
+    use crate::tests::env_lock;
+
+    struct RestoreStateDir {
+        old: Option<std::ffi::OsString>,
+        dir: PathBuf,
+    }
+
+    impl RestoreStateDir {
+        fn new(tag: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = std::env::temp_dir()
+                .join(format!("irlume-recovery-busy-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let old = std::env::var_os("IRLUME_STATE_DIR");
+            std::env::set_var("IRLUME_STATE_DIR", &dir);
+            Self { old, dir }
+        }
+    }
+
+    impl Drop for RestoreStateDir {
+        fn drop(&mut self) {
+            match &self.old {
+                Some(v) => std::env::set_var("IRLUME_STATE_DIR", v),
+                None => std::env::remove_var("IRLUME_STATE_DIR"),
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn for_account_reports_busy_not_unavailable_on_operation_lock_contention() {
+        let _env = env_lock();
+        let _dir = RestoreStateDir::new("contention");
+        // SAFETY: geteuid has no preconditions or side effects.
+        let uid = unsafe { libc::geteuid() };
+
+        assert_eq!(
+            map_open_error(
+                &io::Error::from(io::ErrorKind::WouldBlock),
+                RECOVERY_BUSY,
+                UNAVAILABLE,
+            ),
+            RECOVERY_BUSY
+        );
+        assert_eq!(
+            map_open_error(
+                &io::Error::from(io::ErrorKind::InvalidData),
+                RECOVERY_BUSY,
+                UNAVAILABLE,
+            ),
+            UNAVAILABLE
+        );
+        assert_eq!(
+            map_open_error(
+                &io::Error::from(io::ErrorKind::WouldBlock),
+                SECRET_BUSY,
+                SECRET_UNAVAILABLE,
+            ),
+            SECRET_BUSY
+        );
+
+        let held = Recovery::for_account(Some(uid)).expect("initial recovery gate");
+
+        let rec_err = Recovery::for_account(Some(uid))
+            .err()
+            .expect("contended Recovery::for_account must fail");
+        assert_eq!(rec_err, RECOVERY_BUSY);
+        assert!(
+            !rec_err.contains("administrator"),
+            "lock contention must not blame administrator setup: {rec_err}"
+        );
+
+        let sec_err = SecretVerification::for_account(Some(uid), SecretScope::Seal)
+            .err()
+            .expect("contended SecretVerification::for_account must fail");
+        assert_eq!(sec_err, SECRET_BUSY);
+        assert!(
+            !sec_err.contains("administrator"),
+            "secret lock contention must not blame administrator setup: {sec_err}"
+        );
+
+        drop(held);
+        assert!(
+            Recovery::for_account(Some(uid)).is_ok(),
+            "Recovery::for_account must succeed after contention clears"
+        );
+        assert!(
+            SecretVerification::for_account(Some(uid), SecretScope::Seal).is_ok(),
+            "SecretVerification::for_account must succeed after contention clears"
+        );
     }
 }

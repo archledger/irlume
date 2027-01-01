@@ -116,7 +116,7 @@ fn run_helper(
             kill_and_reap_bounded(child, slot);
             return Err(REFUSED);
         }
-        match child.try_wait() {
+        match irlume_common::client::try_wait_eintr(&mut child) {
             Ok(Some(status)) => {
                 return if status.success() && active() {
                     Ok(())
@@ -136,12 +136,9 @@ fn run_helper(
 fn kill_and_reap_bounded(mut child: Child, slot: &mut Option<Slot>) {
     // Only send SIGKILL when the child is still running; an already-exited or
     // reaped child must never be signalled after its PID could be recycled.
-    loop {
-        match child.try_wait() {
-            Ok(None) => break,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Ok(Some(_)) | Err(_) => return,
-        }
+    match irlume_common::client::try_wait_eintr(&mut child) {
+        Ok(None) => {}
+        Ok(Some(_)) | Err(_) => return,
     }
     let _ = child.kill();
     reap_bounded(child, REAP_BOUND, slot);
@@ -150,9 +147,8 @@ fn kill_and_reap_bounded(mut child: Child, slot: &mut Option<Slot>) {
 fn reap_bounded(mut child: Child, bound: Duration, slot: &mut Option<Slot>) {
     let deadline = Instant::now().checked_add(bound);
     loop {
-        match child.try_wait() {
+        match irlume_common::client::try_wait_eintr(&mut child) {
             Ok(None) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Ok(Some(_)) | Err(_) => return,
         }
         let Some(deadline) = deadline else {
@@ -214,9 +210,28 @@ fn dispatch_using_prechecked(
     is_available: bool,
     verifier: impl FnOnce(&str, &[u8], &dyn Fn() -> bool, &mut Option<Slot>) -> Result<(), &'static str>,
 ) -> Response {
-    let user = match req {
-        Request::RetryStatus { user } | Request::RetryReset { user, .. } => user,
+    let (user, reset_password) = match req {
+        Request::RetryStatus { user } => (user, None),
+        Request::RetryReset { user, password } => (user, Some(password)),
         _ => return Response::Error(UNAVAILABLE.into()),
+    };
+    // For RetryReset, reject disabled self-service or exhausted helper slots
+    // BEFORE locking `<uid>.operation` so disabled/saturated calls never
+    // contend with concurrent face authentication.
+    let mut slot = if reset_password.is_some() {
+        if peer.uid != 0 && !is_available {
+            return Response::Error(UNAVAILABLE.into());
+        }
+        match Slot::acquire() {
+            Some(slot) => Some(slot),
+            None => {
+                return Response::Error(
+                    "another retry recovery is pending; try again shortly".into(),
+                )
+            }
+        }
+    } else {
+        None
     };
     let _gate_uid = match crate::gate_account_uid(req, peer) {
         Ok(held) => held,
@@ -246,7 +261,7 @@ fn dispatch_using_prechecked(
         Ok(gate) => gate,
         Err(e) => return Response::Error(e.into()),
     };
-    if matches!(req, Request::RetryStatus { .. }) {
+    let Some(password) = reset_password else {
         return match gate.status() {
             Ok(s) => Response::RetryStatus {
                 face_budget: Some(s.face_budget),
@@ -259,18 +274,6 @@ fn dispatch_using_prechecked(
             },
             Err(e) => Response::Error(e.into()),
         };
-    }
-    let Request::RetryReset { password, .. } = req else {
-        unreachable!()
-    };
-    if peer.uid != 0 && !is_available {
-        return Response::Error(UNAVAILABLE.into());
-    }
-    let mut slot = match Slot::acquire() {
-        Some(slot) => Some(slot),
-        None => {
-            return Response::Error("another retry recovery is pending; try again shortly".into())
-        }
     };
     let binding = match Subject::capture(peer) {
         Ok(b) => b,
@@ -287,6 +290,15 @@ fn dispatch_using_prechecked(
     }
 }
 
+fn poll_eintr(mut poll_once: impl FnMut() -> std::io::Result<i32>) -> std::io::Result<i32> {
+    loop {
+        match poll_once() {
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
+
 /// Detect a closed write side even when unconsumed input hides EOF from recv.
 /// Recovery clients retain the full connection until the reset response.
 fn connection_active(stream: &UnixStream) -> bool {
@@ -296,10 +308,18 @@ fn connection_active(stream: &UnixStream) -> bool {
         events: libc::POLLRDHUP,
         revents: 0,
     };
-    // SAFETY: fd is one initialized pollfd, held exclusively for this call;
-    // stream keeps its descriptor alive and a zero timeout cannot block.
-    let result = unsafe { libc::poll(&mut fd, 1, 0) };
-    result >= 0
+    let result = poll_eintr(|| {
+        fd.revents = 0;
+        // SAFETY: fd is one initialized pollfd, held exclusively for this call;
+        // stream keeps its descriptor alive and a zero timeout cannot block.
+        let rc = unsafe { libc::poll(&mut fd, 1, 0) };
+        if rc < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(rc)
+        }
+    });
+    result.is_ok()
         && fd.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0
 }
 
@@ -340,3 +360,141 @@ impl Drop for Slot {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod ordering_tests {
+    use super::*;
+    use crate::tests::env_lock;
+
+    struct RestoreStateDir {
+        old: Option<std::ffi::OsString>,
+        dir: std::path::PathBuf,
+    }
+
+    impl RestoreStateDir {
+        fn new(tag: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir =
+                std::env::temp_dir().join(format!("irlume-rr-order-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let old = std::env::var_os("IRLUME_STATE_DIR");
+            std::env::set_var("IRLUME_STATE_DIR", &dir);
+            Self { old, dir }
+        }
+    }
+
+    impl Drop for RestoreStateDir {
+        fn drop(&mut self) {
+            match &self.old {
+                Some(v) => std::env::set_var("IRLUME_STATE_DIR", v),
+                None => std::env::remove_var("IRLUME_STATE_DIR"),
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn poll_eintr_retries_interrupted_and_propagates_other_errors() {
+        let mut attempts = 0usize;
+        let rc = poll_eintr(|| {
+            attempts += 1;
+            if attempts <= 2 {
+                Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
+            } else {
+                Ok(0)
+            }
+        })
+        .expect("EINTR must be retried");
+        assert_eq!(rc, 0);
+        assert_eq!(attempts, 3);
+
+        let err =
+            poll_eintr(|| Err(std::io::Error::from(std::io::ErrorKind::InvalidInput))).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let (client, server) = UnixStream::pair().unwrap();
+        assert!(connection_active(&server));
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(!connection_active(&server));
+    }
+
+    #[test]
+    fn disabled_or_saturated_retry_reset_refuses_before_acquiring_operation_lock() {
+        let _env = env_lock();
+        let _dir = RestoreStateDir::new("precheck");
+        // SAFETY: geteuid has no preconditions or side effects.
+        let uid = unsafe { libc::geteuid() };
+        // SAFETY: getegid has no preconditions or side effects.
+        let gid = unsafe { libc::getegid() };
+        let user = crate::users::name_for_uid(uid).expect("current uid resolves");
+        let (_client, server) = UnixStream::pair().unwrap();
+
+        // Hold `<uid>.operation` as if a live face authentication is running.
+        let _held = Recovery::for_account(Some(uid)).expect("hold operation lock");
+
+        // 1. Disabled self-service RetryReset (e.g. enforcing AppArmor) must
+        //    return UNAVAILABLE without touching `<uid>.operation`.
+        let non_root_peer = Peer {
+            uid: if uid == 0 { 1000 } else { uid },
+            gid,
+            pid: std::process::id() as i32,
+        };
+        let reset_req = Request::RetryReset {
+            user: user.clone(),
+            password: irlume_common::SecretBytes::new(b"synthetic".to_vec()),
+        };
+        let disabled =
+            dispatch_using_prechecked(&reset_req, &non_root_peer, &server, false, |_, _, _, _| {
+                panic!("disabled reset must not invoke verifier")
+            });
+        assert!(
+            matches!(disabled, Response::Error(ref msg) if msg == UNAVAILABLE),
+            "expected UNAVAILABLE, got {disabled:?}"
+        );
+
+        // 2. Saturated helper slots must fail before touching `<uid>.operation`.
+        let _slots: Vec<Slot> = (0..8)
+            .map(|_| Slot::acquire().expect("fill all 8 recovery slots"))
+            .collect();
+        let saturated =
+            dispatch_using_prechecked(&reset_req, &non_root_peer, &server, true, |_, _, _, _| {
+                panic!("saturated reset must not invoke verifier")
+            });
+        assert!(
+            matches!(
+                saturated,
+                Response::Error(ref msg)
+                    if msg == "another retry recovery is pending; try again shortly"
+            ),
+            "expected slot-saturation error, got {saturated:?}"
+        );
+        drop(_slots);
+
+        // 3. RetryStatus on the contended account reports busy (not admin
+        //    unavailable).
+        let self_peer = Peer {
+            uid,
+            gid,
+            pid: std::process::id() as i32,
+        };
+        let status = dispatch_using_prechecked(
+            &Request::RetryStatus { user },
+            &self_peer,
+            &server,
+            true,
+            |_, _, _, _| unreachable!(),
+        );
+        match status {
+            Response::Error(msg) => {
+                assert!(msg.contains("busy"), "expected busy error, got: {msg}");
+                assert!(
+                    !msg.contains("administrator"),
+                    "contended RetryStatus must not blame admin setup: {msg}"
+                );
+            }
+            other => panic!("expected busy Response::Error, got {other:?}"),
+        }
+    }
+}

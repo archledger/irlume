@@ -236,7 +236,12 @@ fn unseal_or_fallback(
             let outcome = verify_once(wait_deadline);
             (outcome.code, Released::Failed, outcome.stop_wait)
         }
-        UnsealAttempt::Unavailable => (PamError::IGNORE, Released::Failed, false),
+        // Without verify fallback (`unseal wait` alone), UnsealUnavailable
+        // reports a pre-auth refusal (unarmed account, non-root caller,
+        // RGB-only or missing camera, or verify-only policy) that will not
+        // clear during WAIT_BUDGET: stop waiting immediately so PAM falls
+        // back to the password without hammering the daemon.
+        UnsealAttempt::Unavailable => (PamError::IGNORE, Released::Failed, true),
         UnsealAttempt::Failed { stop_wait } => (PamError::IGNORE, Released::Failed, stop_wait),
     }
 }
@@ -1252,8 +1257,9 @@ fn try_reseal_session(user: &str, password: Option<SecretBytes>) -> bool {
 /// delivery (including post-drop `oo7`/absent probing under [`HELPER_BUDGET`])
 /// to `irlume-gkr-unlock --password`.
 ///
-/// Remote sessions (`PAM_RHOST`, `PAM_XDISPLAY`, `SSH_*`, etc.) return early
-/// before delivering stashed secrets or sending `UnsealKeyring`.
+/// Callers (`open_session`) must reject remote sessions (`PAM_RHOST`,
+/// `PAM_XDISPLAY`, `SSH_*`, etc.) before calling here to deliver stashed
+/// secrets or send `UnsealKeyring`.
 ///
 /// A handle delivers at most once per authentication attempt: `open_session`
 /// consumes its transaction state before calling here, whether a credential
@@ -1264,15 +1270,13 @@ fn try_reseal_session(user: &str, password: Option<SecretBytes>) -> bool {
 /// nothing reaches the prompt and the session opens either way, but a failed
 /// hand-off to the GNOME helper writes one journal warning
 /// ([`hand_token_to_keyring_daemon`]).
+// Caller (`open_session`) has already enforced `is_remote_session`.
 fn deliver_keyring_secret(
     pamh: &Pam,
     user: &str,
     have_password: bool,
     stashed: Option<(SecretBytes, irlume_common::KeyringSecretKind)>,
 ) {
-    if is_remote_session(pamh) {
-        return;
-    }
     let (secret, kind) = match stashed {
         Some(secret) => secret,
         None => {
@@ -1586,7 +1590,7 @@ const HELPER_KILL_REAP_TIMEOUT: Duration = Duration::from_millis(200);
 /// purpose: this runs once per login and the common case exits immediately.
 fn reap_by(child: &mut std::process::Child, deadline: Instant) -> Option<std::process::ExitStatus> {
     loop {
-        match child.try_wait() {
+        match irlume_common::client::try_wait_eintr(child) {
             Ok(Some(status)) => return Some(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
@@ -1688,7 +1692,7 @@ fn read_stdout_bounded_detailed(
                     // in hand is everything the helper said.
                     break;
                 }
-                match child.try_wait() {
+                match irlume_common::client::try_wait_eintr(child) {
                     // Exited between the read and now: go around once more to
                     // drain what it wrote just before exiting.
                     Ok(Some(status)) => exited = Some(status),
@@ -3152,6 +3156,53 @@ mod tests {
             assert!(!slept.get(), "terminal unseal failure must not sleep");
         }
 
+        // 4b. Without verify fallback (`unseal wait` alone), UnsealUnavailable
+        //     must stop waiting immediately instead of looping across WAIT_BUDGET.
+        {
+            let t0 = Instant::now();
+            let clock = Cell::new(t0);
+            let calls = Cell::new(0usize);
+            let verify_calls = Cell::new(0usize);
+            let slept = Cell::new(false);
+            let code = run_wait_loop(
+                true,
+                budget,
+                gap,
+                || clock.get(),
+                |_| slept.set(true),
+                |wait_deadline| {
+                    unseal_or_fallback(
+                        false,
+                        wait_deadline,
+                        || clock.get(),
+                        |_| {
+                            calls.set(calls.get() + 1);
+                            UnsealAttempt::Unavailable
+                        },
+                        |_| {
+                            verify_calls.set(verify_calls.get() + 1);
+                            VerifyOutcome {
+                                code: PamError::SUCCESS,
+                                stop_wait: false,
+                            }
+                        },
+                    )
+                },
+                |_| panic!("unexpected success"),
+            );
+            assert_eq!(code, PamError::IGNORE);
+            assert_eq!(
+                calls.get(),
+                1,
+                "unseal wait must stop immediately on UnsealUnavailable"
+            );
+            assert_eq!(verify_calls.get(), 0);
+            assert!(
+                !slept.get(),
+                "unseal wait must not sleep after UnsealUnavailable"
+            );
+        }
+
         // 5. bounded_fallback_deadline caps against both wait_deadline and
         //    DAEMON_REPLY_BUDGET, and request_with_deadline returns TimedOut
         //    immediately for an already-expired deadline without connecting.
@@ -4285,6 +4336,37 @@ mod tests {
         assert!(
             !prod.contains(concat!("probe_home_", "keyrings")),
             "PAM production code must not probe home keyrings directly"
+        );
+
+        // 5. `open_session` enforces `is_remote_session` once before calling
+        //    `deliver_keyring_secret`, which must not duplicate that probe.
+        let deliver_body = prod
+            .split("fn deliver_keyring_secret(")
+            .nth(1)
+            .expect("deliver_keyring_secret definition")
+            .split("fn deliver_login_password(")
+            .next()
+            .expect("deliver_keyring_secret body");
+        assert!(
+            !deliver_body.contains("is_remote_session("),
+            "deliver_keyring_secret must not duplicate open_session's remote check"
+        );
+        let open_body = prod
+            .split("fn open_session(")
+            .nth(1)
+            .expect("open_session definition")
+            .split("fn close_session(")
+            .next()
+            .expect("open_session body");
+        let remote_pos = open_body
+            .find("is_remote_session(&pamh)")
+            .expect("open_session must enforce is_remote_session");
+        let deliver_pos = open_body
+            .find("deliver_keyring_secret(")
+            .expect("open_session must call deliver_keyring_secret");
+        assert!(
+            remote_pos < deliver_pos,
+            "open_session must check is_remote_session before deliver_keyring_secret"
         );
     }
 

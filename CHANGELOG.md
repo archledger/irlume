@@ -182,6 +182,27 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden daemon retry-lock contention reporting, keyring envelope inspection,
+  post-panic recovery, `ListProfiles` miss throttling, PAM `unseal wait`
+  fallback, and `EINTR`-resilient child/socket waits: map `WouldBlock` on
+  `<uid>.operation` in `Recovery::for_account` and
+  `SecretVerification::for_account` to dedicated busy errors instead of blaming
+  administrator setup, and move `RetryReset` availability and slot checks ahead
+  of locking `<uid>.operation`; unify `has_sealed_password_for_account` and
+  `keyring_info_with` onto a single-open `inspect_sealed_envelope` helper so
+  concurrent `DisarmKeyring` unlinks report unarmed instead of armed/unreadable,
+  and use `resolve_fresh` for root `KeyringInfo` when no UID is held; stop
+  `unseal wait` immediately on `UnsealUnavailable` instead of looping for the
+  full 20-second `WAIT_BUDGET`; share `irlume_common::client::try_wait_eintr`
+  across client, PAM, and retry-recovery child waits and retry `poll` on `EINTR`
+  in `retry_recovery::connection_active`; share `AttemptsFile` helpers inside
+  `retry_throttle/recovery.rs` and remove the duplicate `is_remote_session`
+  probe in `pam_irlume::deliver_keyring_secret`; deliver the synthetic
+  `Response::Error("request failed")` reply before `rebuild_after_panic` and
+  keep `Arbiter` occupied via `FinishGuard` / `ActiveWork::Rebuilding` until
+  rebuild finishes (or unwinds); and apply `plain_rate_limited` to
+  `Class::Status` (`ListProfiles` cache misses) queued to the worker.
+
 - Harden V4L2 emitter locking, pinned symlink resolution, IR metadata pinning,
   ROI store publishing, XU length bounds, and helper deduplication in
   `irlume-camera`: acquire `flock(LOCK_EX | LOCK_NB)` before mirroring device

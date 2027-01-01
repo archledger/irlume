@@ -323,6 +323,7 @@ enum ActiveWork {
     Idle,
     Job { class: Class, uid: u32 },
     Background,
+    Rebuilding,
 }
 
 fn release_slot(slots: &mut Vec<u32>, uid: u32) {
@@ -344,11 +345,14 @@ fn can_preempt(
     requester_uid: u32,
     holds_active_seat: impl Fn(u32) -> bool,
 ) -> bool {
+    if matches!(active, ActiveWork::Idle | ActiveWork::Rebuilding) {
+        return false;
+    }
     if requester_uid == 0 {
-        return !matches!(active, ActiveWork::Idle);
+        return true;
     }
     match active {
-        ActiveWork::Idle => false,
+        ActiveWork::Idle | ActiveWork::Rebuilding => false,
         ActiveWork::Background => true,
         ActiveWork::Job { class, uid } => {
             if class == Class::Auth {
@@ -511,6 +515,9 @@ impl<T> Arbiter<T> {
                 if inner.auth_pending() {
                     return Err((Refusal::Busy, inner.auth_held_by_other(uid)));
                 }
+                if matches!(inner.active, ActiveWork::Rebuilding) {
+                    return Err((Refusal::Busy, true));
+                }
                 if uid != 0 && inner.camera_slots.contains(&uid) {
                     return Err((Refusal::AlreadyHoldsSlot, false));
                 }
@@ -523,11 +530,10 @@ impl<T> Arbiter<T> {
                     payload,
                 });
             }
-            // Status is answered on the connection thread and never submitted;
-            // if a future caller submits one anyway it queues like Plain, which
-            // is correct (just slower) rather than lost. Non-root peers are
-            // capped to 1 in-flight Plain job so they cannot flood the queue
-            // behind slow TPM/storage operations.
+            // Status hits answer on the connection thread; `ListProfiles`
+            // cache misses fall through to the worker as `Class::Status` and
+            // share `Class::Plain` queueing and per-uid slot limits so non-root
+            // peers cannot flood the worker behind slow TPM/storage operations.
             Class::Plain | Class::Status => {
                 if uid != 0 && inner.plain_slots.contains(&uid) {
                     return Err((Refusal::AlreadyHoldsPlainSlot, false));
@@ -636,7 +642,7 @@ impl<T> Arbiter<T> {
         if inner.closed {
             return Err(Refusal::ShuttingDown);
         }
-        if inner.auth_pending() {
+        if inner.auth_pending() || matches!(inner.active, ActiveWork::Rebuilding) {
             return Err(Refusal::Busy);
         }
         inner.background.push_back(task);
@@ -680,6 +686,23 @@ impl<T> Arbiter<T> {
                 .wait(inner)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
+    }
+
+    /// Guard that releases the active worker slot on drop unless
+    /// [`FinishGuard::finish`] already ran, keeping `ActiveWork` occupied
+    /// across post-panic rebuilds while still freeing the slot on unwind.
+    pub fn finish_guard(&self, job_class: Class, uid: u32) -> FinishGuard<'_, T> {
+        FinishGuard {
+            arbiter: self,
+            class: job_class,
+            uid,
+            finished: false,
+        }
+    }
+
+    fn enter_rebuild(&self) {
+        let mut inner = self.lock();
+        inner.active = ActiveWork::Rebuilding;
     }
 
     /// Release what a finished job held. Always call this, including when the
@@ -741,6 +764,38 @@ impl<T> Arbiter<T> {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// RAII slot guard returned by [`Arbiter::finish_guard`].
+#[must_use = "slot and rebuild state are released when the guard drops"]
+pub struct FinishGuard<'a, T> {
+    arbiter: &'a Arbiter<T>,
+    class: Class,
+    uid: u32,
+    finished: bool,
+}
+
+impl<T> FinishGuard<'_, T> {
+    /// Keep the job's non-root slot occupied and mark the worker rebuilding so
+    /// new `Class::Camera` and background tasks are refused while the engine
+    /// reinitializes.
+    pub fn begin_rebuild(&self) {
+        self.arbiter.enter_rebuild();
+    }
+
+    /// Release the active worker slot immediately.
+    pub fn finish(mut self) {
+        self.finished = true;
+        self.arbiter.finish(self.class, self.uid);
+    }
+}
+
+impl<T> Drop for FinishGuard<'_, T> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.arbiter.finish(self.class, self.uid);
+        }
     }
 }
 
@@ -1408,6 +1463,87 @@ mod tests {
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
             "close() must wake wait_until_closed promptly"
+        );
+    }
+
+    #[test]
+    fn finish_guard_holds_rebuild_state_and_releases_on_finish_or_unwind() {
+        let a = arb();
+        a.submit(Class::Camera, 1000, "panicking-cam").unwrap();
+        let Some(Work::Job(job)) = a.take_work() else {
+            panic!("expected camera job");
+        };
+        let guard = a.finish_guard(job.class, job.uid);
+        guard.begin_rebuild();
+
+        // During rebuild, Camera and Background work are refused immediately
+        // instead of queueing behind a rebuilding worker.
+        assert_eq!(
+            a.submit_checked(Class::Camera, 1000, "retry-cam"),
+            Err((Refusal::Busy, true))
+        );
+        assert_eq!(
+            a.submit_checked(Class::Camera, 2000, "other-cam"),
+            Err((Refusal::Busy, true))
+        );
+        assert_eq!(
+            a.submit_checked(Class::Camera, 0, "root-cam"),
+            Err((Refusal::Busy, true))
+        );
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        assert_eq!(
+            a.submit_background(background(&ran, "bg")),
+            Err(Refusal::Busy)
+        );
+        // Root Auth still queues to run first once rebuild ends, and does not
+        // spuriously trip cancel during rebuild.
+        a.submit(Class::Auth, 0, "root-login").unwrap();
+        assert!(!a.cancel_token().stop_requested());
+
+        guard.finish();
+        let Some(Work::Job(next)) = a.take_work() else {
+            panic!("expected queued root auth after rebuild finished");
+        };
+        assert_eq!(next.payload, "root-login");
+        a.finish(next.class, next.uid);
+
+        // Previous uid 1000 camera slot was released once finish ran.
+        assert_eq!(a.submit(Class::Camera, 1000, "after-rebuild"), Ok(()));
+        let Some(Work::Job(after)) = a.take_work() else {
+            panic!("expected post-rebuild camera job");
+        };
+        a.finish(after.class, after.uid);
+
+        // Double-panic unwind while holding FinishGuard must still release both
+        // ActiveWork::Rebuilding and the non-root uid slot.
+        a.submit(Class::Auth, 1000, "u1000-auth").unwrap();
+        let Some(Work::Job(auth_job)) = a.take_work() else {
+            panic!("expected auth job");
+        };
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let guard = a.finish_guard(auth_job.class, auth_job.uid);
+            guard.begin_rebuild();
+            assert_eq!(
+                a.submit(Class::Auth, 1000, "dup-auth"),
+                Err(Refusal::AlreadyHoldsSlot),
+                "non-root auth slot must remain held during rebuild"
+            );
+            panic!("simulated double panic during rebuild");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(
+            a.submit(Class::Auth, 1000, "after-unwind-auth"),
+            Ok(()),
+            "FinishGuard::drop must release auth slot on unwind"
+        );
+        let Some(Work::Job(requeued)) = a.take_work() else {
+            panic!("expected requeued auth job");
+        };
+        a.finish(requeued.class, requeued.uid);
+        assert_eq!(
+            a.submit(Class::Camera, 2000, "after-unwind-cam"),
+            Ok(()),
+            "FinishGuard::drop must clear ActiveWork::Rebuilding on unwind"
         );
     }
 }

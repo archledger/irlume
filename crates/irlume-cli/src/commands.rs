@@ -1860,6 +1860,26 @@ pub fn origin_detail(origin: &InstallOrigin) -> String {
     }
 }
 
+/// Pure, unit-testable migration guidance when `irlume` is layered as a local
+/// release RPM on an `rpm-ostree` host. Plain `rpm-ostree upgrade` stays pinned
+/// to the local RPM, so migrating to Copr requires replacing the local RPM with
+/// the repo-backed `irlume` package and rebooting.
+fn ostree_local_rpm_recommend_lines(local: &str) -> Vec<String> {
+    let local_spec = if crate::immutable::is_safe_irlume_pkg_token(local) {
+        local
+    } else {
+        "<local-irlume-pkg>"
+    };
+    vec![
+        "  Recommended: Fedora Atomic's release channel is the signed Copr .repo:".into(),
+        "    install /etc/yum.repos.d/_copr:copr.fedorainfracloud.org:archledger:irlume.repo".into(),
+        "    then replace the local RPM with the Copr package and reboot:".into(),
+        format!("      sudo rpm-ostree install --uninstall {local_spec} irlume && sudo systemctl reboot"),
+        "    (or re-run the installer with `IRLUME_UPDATE=1` after adding the .repo, then reboot;".into(),
+        "     future updates then arrive via `sudo rpm-ostree upgrade`; see docs/user/PLATFORMS.md)".into(),
+    ]
+}
+
 /// Point release-asset installs at the dedicated repo for their family (when
 /// one covers this system), so future updates arrive with the normal system
 /// upgrade instead of a manual download.
@@ -1871,10 +1891,10 @@ fn recommend_channel(origin: &InstallOrigin) {
             println!("    sudo dnf copr enable archledger/irlume");
             println!("    sudo dnf install irlume");
         }
-        InstallOrigin::OstreeLocalRpm(_) => {
-            println!("  Recommended: Fedora Atomic's release channel is the signed Copr .repo:");
-            println!("    install /etc/yum.repos.d/_copr:copr.fedorainfracloud.org:archledger:irlume.repo");
-            println!("    then switch to layered Copr updates via `sudo rpm-ostree upgrade` (see docs/user/IMMUTABLE.md)");
+        InstallOrigin::OstreeLocalRpm(local) => {
+            for line in ostree_local_rpm_recommend_lines(local) {
+                println!("{line}");
+            }
         }
         InstallOrigin::LocalDeb => {
             let os = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
@@ -7810,10 +7830,7 @@ irlume:
         // 1. Silverblue layered stable Copr.
         let layered_status = OstreeStatus {
             layered_irlume_packages: vec!["irlume".into(), "irlume-kcm".into()],
-            container_image: None,
-            pending_reboot_for_irlume: false,
-            pending_base_image_update: false,
-            staged_deployment_present: false,
+            ..OstreeStatus::default()
         };
         let origin = detect_install_origin_for(
             DistroFamily::Fedora,
@@ -7849,9 +7866,7 @@ irlume:
             container_image: Some(
                 "ostree-image-signed:docker://ghcr.io/ublue-os/bluefin:stable".into(),
             ),
-            pending_reboot_for_irlume: false,
-            pending_base_image_update: false,
-            staged_deployment_present: false,
+            ..OstreeStatus::default()
         };
         let origin = detect_install_origin_for(
             DistroFamily::Fedora,
@@ -7926,10 +7941,7 @@ irlume:
         // 3. Silverblue layered local RPM (requested-local-packages NEVRA).
         let local_rpm_status = OstreeStatus {
             layered_irlume_packages: vec!["irlume-0.22.0-1.fc44.x86_64".into()],
-            container_image: None,
-            pending_reboot_for_irlume: false,
-            pending_base_image_update: false,
-            staged_deployment_present: false,
+            ..OstreeStatus::default()
         };
         let origin = detect_install_origin_for(
             DistroFamily::Fedora,
@@ -7946,6 +7958,41 @@ irlume:
             InstallOrigin::OstreeLocalRpm("irlume-0.22.0-1.fc44.x86_64".into())
         );
 
+        // 3b. Inactive `requested-packages: ["irlume"]` with `"packages": []`
+        // on a bootc OCI image classifies as BootcImage, NOT layered Copr.
+        let inactive_bootc_status = crate::immutable::parse_rpm_ostree_status_json(
+            r#"{
+                "deployments": [
+                    {
+                        "booted": true,
+                        "staged": false,
+                        "checksum": "aaaa",
+                        "container-image-reference": "ostree-image-signed:docker://ghcr.io/ublue-os/bluefin:stable",
+                        "requested-packages": ["irlume"],
+                        "requested-local-packages": [],
+                        "packages": []
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let origin = detect_install_origin_for(
+            DistroFamily::Fedora,
+            Some(ImmutableKind::Ostree),
+            rpm_installed,
+            no_dnf,
+            || Ok(inactive_bootc_status),
+            || Some(CoprRepoConfig::Stable),
+            || None,
+        )
+        .unwrap();
+        assert_eq!(
+            origin,
+            InstallOrigin::BootcImage(
+                "ostree-image-signed:docker://ghcr.io/ublue-os/bluefin:stable".into()
+            )
+        );
+
         // 4. Universal Blue / bootc image-baked irlume (even when only a subpackage
         // like irlume-bitwarden-polkit is layered on top!) with staged base OS update.
         let bootc_baked = OstreeStatus {
@@ -7953,9 +8000,9 @@ irlume:
             container_image: Some(
                 "ostree-image-signed:docker://ghcr.io/ublue-os/bluefin:stable".into(),
             ),
-            pending_reboot_for_irlume: false,
             pending_base_image_update: true,
             staged_deployment_present: true,
+            ..OstreeStatus::default()
         };
         let origin = detect_install_origin_for(
             DistroFamily::Fedora,
@@ -8027,13 +8074,12 @@ irlume:
         // 4c. Freshly staged `rpm-ostree install irlume` (RPM absent on running boot,
         // pending_reboot_for_irlume == true) MUST warn.
         let staged_new_irlume = OstreeStatus {
-            layered_irlume_packages: Vec::new(),
             container_image: Some(
                 "ostree-image-signed:docker://ghcr.io/ublue-os/bluefin:stable".into(),
             ),
             pending_reboot_for_irlume: true,
-            pending_base_image_update: false,
             staged_deployment_present: true,
+            ..OstreeStatus::default()
         };
         let (obs, pending) = observe_install_origin_for(
             DistroFamily::Fedora,
@@ -8132,5 +8178,24 @@ irlume:
         assert!(sysext_lines.contains("sudo systemd-sysext refresh"));
         let nix_lines = update_check_guidance(&InstallOrigin::NixOs).join("\n");
         assert!(nix_lines.contains("nixos-rebuild switch"));
+
+        // 9. OstreeLocalRpm Copr migration guidance replaces the pinned local RPM
+        // instead of claiming plain `rpm-ostree upgrade` alone migrates, and links
+        // only existing user docs.
+        let migrate =
+            super::ostree_local_rpm_recommend_lines("irlume-0.22.0-1.fc44.x86_64").join("\n");
+        assert!(
+            migrate
+                .contains("sudo rpm-ostree install --uninstall irlume-0.22.0-1.fc44.x86_64 irlume"),
+            "{migrate}"
+        );
+        assert!(migrate.contains("IRLUME_UPDATE=1"), "{migrate}");
+        assert!(migrate.contains("docs/user/PLATFORMS.md"), "{migrate}");
+        assert!(!migrate.contains("IMMUTABLE.md"), "{migrate}");
+        let migrate_fallback = super::ostree_local_rpm_recommend_lines("unsafe;cmd").join("\n");
+        assert!(
+            migrate_fallback.contains("--uninstall <local-irlume-pkg> irlume"),
+            "{migrate_fallback}"
+        );
     }
 }

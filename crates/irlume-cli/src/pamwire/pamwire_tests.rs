@@ -958,3 +958,129 @@ session  include        common-session\n";
     );
     assert_eq!(link_fact.read_state, SurfaceReadState::Unreadable);
 }
+
+#[test]
+fn opensuse_vendor_precedence_race_and_bounded_fifo_reads_fail_closed() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let make_fifo = |path: &Path| {
+        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path in our scratch dir.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(
+            rc,
+            0,
+            "mkfifo {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    };
+
+    let (root, _guard) = crate::testenv::scratch("usr-etc-race-fifo");
+    let etc_dir = root.join("etc/pam.d");
+    let usr_lib_dir = root.join("usr/lib/pam.d");
+    let usr_etc_dir = root.join("usr/etc/pam.d");
+    std::fs::create_dir_all(&etc_dir).unwrap();
+    std::fs::create_dir_all(&usr_etc_dir).unwrap();
+
+    let vendor_sddm = "#%PAM-1.0\n\
+auth     include        common-auth\n\
+account  include        common-account\n\
+password include        common-password\n\
+session  include        common-session\n";
+    let common_auth = "#%PAM-1.0\nauth required pam_unix.so\n";
+
+    let etc_sddm = etc_dir.join("sddm");
+    let usr_lib_sddm = usr_lib_dir.join("sddm");
+    let usr_etc_sddm = usr_etc_dir.join("sddm");
+    let etc_static: &'static str =
+        Box::leak(etc_sddm.to_string_lossy().into_owned().into_boxed_str());
+    let usr_lib_static: &'static str =
+        Box::leak(usr_lib_sddm.to_string_lossy().into_owned().into_boxed_str());
+    let svc = Svc {
+        etc: etc_static,
+        vendor: Some(usr_lib_static),
+    };
+    let wire_fn = |c: &str| wire_greeter_impl(c, true, false, true);
+
+    // 1. Writerless FIFO at /usr/etc/pam.d/common-auth does NOT hang `stack_reader`,
+    //    and a FIFO at /usr/lib/pam.d/common-auth fails closed without falling
+    //    through to a readable /usr/etc/pam.d/common-auth.
+    let usr_etc_common = usr_etc_dir.join("common-auth");
+    make_fifo(&usr_etc_common);
+    let reader = stack_reader(etc_static);
+    assert_eq!(reader("common-auth"), None);
+    std::fs::remove_file(&usr_etc_common).unwrap();
+    std::fs::write(&usr_etc_common, common_auth).unwrap();
+    assert_eq!(reader("common-auth").as_deref(), Some(common_auth));
+
+    std::fs::create_dir_all(&usr_lib_dir).unwrap();
+    let usr_lib_common = usr_lib_dir.join("common-auth");
+    make_fifo(&usr_lib_common);
+    assert_eq!(
+        reader("common-auth"),
+        None,
+        "unreadable FIFO in /usr/lib/pam.d must not fall through to /usr/etc/pam.d"
+    );
+    std::fs::remove_file(&usr_lib_common).unwrap();
+
+    // 2. Writerless FIFO at fallback vendor /usr/etc/pam.d/sddm does NOT hang
+    //    `surface_digest` or `plan_surface`, and reports UNREADABLE.
+    make_fifo(&usr_etc_sddm);
+    assert_eq!(surface_digest(&usr_etc_sddm), UNREADABLE);
+    let planned = plan_surface(&svc, ROLE_LOGIN, &wire_fn, true, false);
+    assert_eq!(planned.state.split(' ').nth(2), Some(UNREADABLE));
+    std::fs::remove_file(&usr_etc_sddm).unwrap();
+
+    // 3. Publication race: `/usr/lib/pam.d/sddm` appears mid-operation while
+    //    `/usr/etc/pam.d/sddm` bytes stay unchanged.
+    std::fs::write(&usr_etc_sddm, vendor_sddm).unwrap();
+
+    // 3a. `wire_override` enable (`Write::Replace`) rolls back the created override.
+    arm(&PRIMARY_VENDOR_APPEARS, &usr_lib_sddm);
+    let err = wire_service_paths(etc_static, Some(usr_lib_static), true, true, &wire_fn)
+        .err()
+        .expect("appearing primary vendor must abort enable");
+    disarm(&PRIMARY_VENDOR_APPEARS, &usr_lib_sddm);
+    assert!(err.contains("changed while irlume was writing"), "{err}");
+    assert!(!etc_sddm.exists(), "created override must be rolled back");
+    assert!(usr_lib_sddm.exists());
+    std::fs::remove_file(&usr_lib_sddm).unwrap();
+
+    // Materialize cleanly from /usr/etc/pam.d/sddm for the next two race checks.
+    wire_service_paths(etc_static, Some(usr_lib_static), true, true, &wire_fn).unwrap();
+    let materialized = std::fs::read_to_string(&etc_sddm).unwrap();
+
+    // 3b. `wire_override` disable (`Write::Remove`) keeps the override intact.
+    arm(&PRIMARY_VENDOR_APPEARS, &usr_lib_sddm);
+    let err = wire_service_paths(etc_static, Some(usr_lib_static), false, true, &wire_fn)
+        .err()
+        .expect("appearing primary vendor must abort disable");
+    disarm(&PRIMARY_VENDOR_APPEARS, &usr_lib_sddm);
+    assert!(err.contains("changed while irlume was removing"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(&etc_sddm).unwrap(),
+        materialized,
+        "override must be preserved when primary vendor appears mid-disable"
+    );
+    std::fs::remove_file(&usr_lib_sddm).unwrap();
+
+    // 3c. `maintain_override` (reconcile) aborts refresh and leaves override untouched.
+    let updated_usr_etc = format!("{vendor_sddm}# vendor update\n");
+    std::fs::write(&usr_etc_sddm, &updated_usr_etc).unwrap();
+    arm(&PRIMARY_VENDOR_APPEARS, &usr_lib_sddm);
+    let logged = maintain_override(&svc, overrides::Recipe::Greeter)
+        .unwrap()
+        .expect("race refusal should be logged");
+    disarm(&PRIMARY_VENDOR_APPEARS, &usr_lib_sddm);
+    assert!(
+        logged.contains("left as it is") && logged.contains("changed while irlume was writing"),
+        "{logged}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&etc_sddm).unwrap(),
+        materialized,
+        "override must stay unchanged when primary vendor appears mid-maintenance"
+    );
+}

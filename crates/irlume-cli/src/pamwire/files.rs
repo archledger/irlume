@@ -45,29 +45,48 @@ pub(super) const PAM_STACK_MAX_BYTES: usize = super::SESSION_STACK_MAX_BYTES;
 ///    `(dev, ino)` identity matches, and read at most `PAM_STACK_MAX_BYTES + 1`
 ///    bytes, refusing oversized files.
 pub(super) fn read_pam_bytes_bounded(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    read_pam_bytes_bounded_inner(path, false)
+}
+
+/// Bounded raw-byte reader matching libpam's `include`/`substack` search-path
+/// lookup (`_pam_open_config_file` / `fopen`): treats a dangling symlink as
+/// `Ok(None)` (absent, so lookup continues to the next PAM directory) while
+/// still rejecting directories, FIFOs, device nodes, oversized files, and
+/// unreadable entries with `Err` without ever blocking on a writerless FIFO.
+pub(super) fn read_pam_bytes_follow_bounded(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    read_pam_bytes_bounded_inner(path, true)
+}
+
+fn read_pam_bytes_bounded_inner(
+    path: &Path,
+    dangling_is_absent: bool,
+) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::{Error, ErrorKind, Read};
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
+    if !dangling_is_absent {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
     }
-    let pinned = std::fs::OpenOptions::new()
+    let pinned = match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
         .open(path)
-        .map_err(|e| {
-            if e.kind() == ErrorKind::NotFound {
-                Error::new(
-                    ErrorKind::InvalidData,
-                    format!("dangling or vanished PAM stack: {e}"),
-                )
-            } else {
-                e
-            }
-        })?;
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound && dangling_is_absent => return Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!("dangling or vanished PAM stack: {e}"),
+            ));
+        }
+        Err(e) => return Err(e),
+    };
     let meta = pinned.metadata()?;
     if !meta.is_file() {
         return Err(Error::new(
@@ -570,8 +589,8 @@ pub(super) fn surface_state_for(svc: &Svc) -> String {
 }
 
 pub(crate) fn surface_digest(path: &Path) -> String {
-    match crate::logintx::file_sha256(path) {
-        Ok(Some(digest)) => digest,
+    match read_pam_bytes_bounded(path) {
+        Ok(Some(bytes)) => crate::logintx::sha256_hex(&bytes),
         Ok(None) => crate::logintx::ABSENT.to_string(),
         Err(_) => UNREADABLE.to_string(),
     }
@@ -915,6 +934,26 @@ pub(super) fn change_vendor_for_test(vendor: &Path) {
 
 #[cfg(test)]
 pub(super) static VENDOR_CHANGES_DURING_WRITE: TestHook = TestHook::new(Vec::new());
+
+/// Test-only: create a higher-precedence primary vendor file (e.g.
+/// `/usr/lib/pam.d/<svc>` above `/usr/etc/pam.d/<svc>`) at publication time
+/// while leaving the fallback vendor file untouched, verifying that
+/// publication checks re-evaluate `resolve_vendor_path`.
+#[cfg(test)]
+pub(super) fn appear_primary_vendor_for_test(configured_vendor: &Path) {
+    if fires(&PRIMARY_VENDOR_APPEARS, configured_vendor) {
+        if let Some(parent) = configured_vendor.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(
+            configured_vendor,
+            "#%PAM-1.0\nauth     include        common-auth   # higher-precedence\n",
+        );
+    }
+}
+
+#[cfg(test)]
+pub(super) static PRIMARY_VENDOR_APPEARS: TestHook = TestHook::new(Vec::new());
 
 /// Test-only: another writer's file arrives at a write's target after the
 /// write's last check and before its file is installed: renamed over an

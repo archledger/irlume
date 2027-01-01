@@ -544,8 +544,8 @@ fn remove_irlume(
     }
 }
 
-/// The layered `irlume*` packages to uninstall via `rpm-ostree uninstall`;
-/// empty for non-ostree origins.
+/// The layered `irlume*` packages to uninstall via `rpm-ostree uninstall`
+/// (union of booted and pending deployment requests); empty for non-ostree origins.
 fn ostree_packages_for(origin: &InstallOrigin) -> Vec<String> {
     match origin {
         InstallOrigin::OstreeCopr
@@ -553,7 +553,7 @@ fn ostree_packages_for(origin: &InstallOrigin) -> Vec<String> {
         | InstallOrigin::OstreeLocalRpm(_) => {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
             crate::immutable::query_ostree_status_until(deadline)
-                .map(|s| s.layered_irlume_packages)
+                .map(|s| s.packages_for_uninstall().to_vec())
                 .unwrap_or_default()
         }
         _ => Vec::new(),
@@ -7561,6 +7561,34 @@ mod tests {
             ]
         );
         assert_eq!(ostree_remove_args(&[]), vec!["uninstall", "irlume"]);
+
+        // 5b. Pending-only subpackage (`irlume-kcm` staged in the pending
+        // deployment) is included in uninstall args via `packages_for_uninstall`.
+        let pending_status = crate::immutable::parse_rpm_ostree_status_json(
+            r#"{
+                "deployments": [
+                    {
+                        "booted": false,
+                        "staged": true,
+                        "checksum": "new1",
+                        "requested-packages": ["irlume", "irlume-kcm"],
+                        "packages": ["irlume", "irlume-kcm"]
+                    },
+                    {
+                        "booted": true,
+                        "staged": false,
+                        "checksum": "old0",
+                        "requested-packages": ["irlume"],
+                        "packages": ["irlume"]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ostree_remove_args(pending_status.packages_for_uninstall()),
+            vec!["uninstall", "irlume", "irlume-kcm"]
+        );
 
         // 6. Dual Copr repo cleanup on ostree uninstall removes ONLY the
         // detected channel, leaves both untouched on OstreeLocalRpm (ambiguous),

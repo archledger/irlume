@@ -343,16 +343,35 @@ pub(crate) fn action_present() -> bool {
     dir.join(POLICY_FILE).exists() || dir.join(SNAPD_POLICY_FILE).exists()
 }
 
+/// True when `rpm-ostree` is available on the host (distinguishes `rpm-ostree`
+/// layering hosts from pure `bootc`-only hosts without `rpm-ostree`).
+fn rpm_ostree_available() -> bool {
+    irlume_common::platform::SystemCommand::RpmOstree
+        .path()
+        .is_some()
+}
+
 /// Tailored refusal message when `irlume bitwarden setup` runs on an immutable
 /// host where `/usr/share/polkit-1/actions` is read-only or declaratively owned.
 pub(crate) fn immutable_setup_refusal(kind: ImmutableKind) -> String {
+    let has_rpm_ostree = matches!(kind, ImmutableKind::Ostree) && rpm_ostree_available();
+    immutable_setup_refusal_for(kind, has_rpm_ostree)
+}
+
+pub(crate) fn immutable_setup_refusal_for(kind: ImmutableKind, has_rpm_ostree: bool) -> String {
     match kind {
+        ImmutableKind::Ostree if !has_rpm_ostree => format!(
+            "[bitwarden] this is a bootc immutable system: /usr is read-only and polkit \
+             reads actions only from {ACTIONS_DIR}. Install `irlume-bitwarden-polkit` in your \
+             bootc Containerfile, rebuild and push the image, then run `sudo bootc upgrade` \
+             and reboot. See docs/user/APP-INTEGRATION.md and docs/user/PLATFORMS.md."
+        ),
         ImmutableKind::Ostree => format!(
             "[bitwarden] this is an ostree/bootc immutable system: /usr is read-only and polkit \
              reads actions only from {ACTIONS_DIR}. Install the policy subpackage:\n  \
              sudo rpm-ostree install irlume-bitwarden-polkit && sudo systemctl reboot\n\
              On a custom bootc image, install `irlume-bitwarden-polkit` in your Containerfile. \
-             See docs/user/APP-INTEGRATION.md and docs/user/IMMUTABLE.md."
+             See docs/user/APP-INTEGRATION.md and docs/user/PLATFORMS.md."
         ),
         ImmutableKind::NixOs => format!(
             "[bitwarden] this is NixOS: {ACTIONS_DIR} is managed declaratively by the system \
@@ -364,33 +383,41 @@ pub(crate) fn immutable_setup_refusal(kind: ImmutableKind) -> String {
             "[bitwarden] this is an openSUSE transactional-update system: {ACTIONS_DIR} is \
              read-only on the live root. Install {ACTIONS_DIR}/{POLICY_FILE} inside a \
              `sudo transactional-update shell` transaction (or package) and reboot. \
-             See docs/user/IMMUTABLE.md and docs/user/APP-INTEGRATION.md."
+             See docs/user/PLATFORMS.md and docs/user/APP-INTEGRATION.md."
         ),
         ImmutableKind::SteamOs => format!(
             "[bitwarden] this is SteamOS: {ACTIONS_DIR} is read-only and A/B updates wipe /usr. \
              Deliver {ACTIONS_DIR}/{POLICY_FILE} via a systemd-sysext image (or temporarily \
              unlock with `sudo steamos-readonly disable`, knowing the next OS update will remove \
-             it). See docs/user/IMMUTABLE.md and docs/user/APP-INTEGRATION.md."
+             it). See docs/user/PLATFORMS.md and docs/user/APP-INTEGRATION.md."
         ),
         ImmutableKind::AbRoot => format!(
             "[bitwarden] this is Vanilla OS (ABRoot): {ACTIONS_DIR} is read-only on the live \
              root. Install {ACTIONS_DIR}/{POLICY_FILE} via an `abroot shell` transaction or a \
-             systemd-sysext extension, then reboot. See docs/user/IMMUTABLE.md and \
+             systemd-sysext extension, then reboot. See docs/user/PLATFORMS.md and \
              docs/user/APP-INTEGRATION.md."
         ),
         ImmutableKind::ReadOnlyUsr => format!(
             "[bitwarden] /usr is mounted read-only on this immutable host and polkit reads \
              actions only from {ACTIONS_DIR}. Deliver {ACTIONS_DIR}/{POLICY_FILE} through a \
              systemd-sysext extension or your distribution's image/update mechanism. \
-             See docs/user/IMMUTABLE.md and docs/user/APP-INTEGRATION.md."
+             See docs/user/PLATFORMS.md and docs/user/APP-INTEGRATION.md."
         ),
     }
 }
 
-/// Concise remediation line for `irlume doctor` when Bitwarden is installed
-/// without its host polkit action.
-pub(crate) fn doctor_missing_action_fix() -> &'static str {
-    match crate::immutable::host_immutable_kind() {
+/// Pure remediation line selector for missing Bitwarden host polkit action.
+/// Distinguishes `rpm-ostree` layering hosts from pure `bootc`-only and
+/// baked `bootc` OCI image hosts.
+pub(crate) fn doctor_missing_action_fix_for(
+    kind: Option<ImmutableKind>,
+    has_rpm_ostree: bool,
+    is_bootc_image: bool,
+) -> &'static str {
+    match kind {
+        Some(ImmutableKind::Ostree) if is_bootc_image || !has_rpm_ostree => {
+            "install irlume-bitwarden-polkit in your bootc Containerfile, rebuild, then run bootc upgrade and reboot"
+        }
         Some(ImmutableKind::Ostree) => {
             "sudo rpm-ostree install irlume-bitwarden-polkit; then reboot"
         }
@@ -400,6 +427,32 @@ pub(crate) fn doctor_missing_action_fix() -> &'static str {
         Some(_) => "irlume bitwarden setup (shows immutable host instructions)",
         None => "sudo irlume bitwarden setup --apply",
     }
+}
+
+/// Concise remediation line for `irlume doctor` when Bitwarden is installed
+/// without its host polkit action, reusing an already-observed install origin
+/// so `doctor` does not spawn a second `rpm-ostree`/`bootc` query.
+pub(crate) fn doctor_missing_action_fix_with_origin(
+    origin: Option<&crate::commands::InstallOrigin>,
+) -> &'static str {
+    let kind = crate::immutable::host_immutable_kind();
+    let has_rpm_ostree = matches!(kind, Some(ImmutableKind::Ostree)) && rpm_ostree_available();
+    let is_bootc_image = matches!(origin, Some(crate::commands::InstallOrigin::BootcImage(_)));
+    doctor_missing_action_fix_for(kind, has_rpm_ostree, is_bootc_image)
+}
+
+/// Concise remediation line for `irlume bitwarden status` when Bitwarden is
+/// installed without its host polkit action.
+pub(crate) fn doctor_missing_action_fix() -> &'static str {
+    let kind = crate::immutable::host_immutable_kind();
+    let has_rpm_ostree = matches!(kind, Some(ImmutableKind::Ostree)) && rpm_ostree_available();
+    let is_bootc_image = matches!(kind, Some(ImmutableKind::Ostree))
+        && has_rpm_ostree
+        && matches!(
+            crate::commands::install_origin(),
+            crate::commands::InstallOrigin::BootcImage(_)
+        );
+    doctor_missing_action_fix_for(kind, has_rpm_ostree, is_bootc_image)
 }
 
 // ---- status ------------------------------------------------------------------
@@ -779,13 +832,22 @@ mod tests {
 
     #[test]
     fn immutable_setup_refusal_gives_tailored_guidance_for_each_immutable_kind() {
-        use super::immutable_setup_refusal;
+        use super::{
+            doctor_missing_action_fix_for, immutable_setup_refusal, immutable_setup_refusal_for,
+        };
         use irlume_common::platform::ImmutableKind;
 
-        let ostree = immutable_setup_refusal(ImmutableKind::Ostree);
+        let ostree = immutable_setup_refusal_for(ImmutableKind::Ostree, true);
         assert!(ostree.contains("irlume-bitwarden-polkit"), "{ostree}");
         assert!(ostree.contains("rpm-ostree install"), "{ostree}");
         assert!(ostree.contains("Containerfile"), "{ostree}");
+        assert!(!ostree.contains("IMMUTABLE.md"), "{ostree}");
+
+        let bootc_only = immutable_setup_refusal_for(ImmutableKind::Ostree, false);
+        assert!(bootc_only.contains("Containerfile"), "{bootc_only}");
+        assert!(bootc_only.contains("bootc upgrade"), "{bootc_only}");
+        assert!(!bootc_only.contains("rpm-ostree"), "{bootc_only}");
+        assert!(!bootc_only.contains("IMMUTABLE.md"), "{bootc_only}");
 
         let nixos = immutable_setup_refusal(ImmutableKind::NixOs);
         assert!(nixos.contains("security.polkit"), "{nixos}");
@@ -794,17 +856,47 @@ mod tests {
         let tu = immutable_setup_refusal(ImmutableKind::TransactionalUpdate);
         assert!(tu.contains("transactional-update"), "{tu}");
         assert!(tu.contains("/usr/share/polkit-1/actions"), "{tu}");
+        assert!(tu.contains("docs/user/PLATFORMS.md"), "{tu}");
+        assert!(!tu.contains("IMMUTABLE.md"), "{tu}");
 
         let steamos = immutable_setup_refusal(ImmutableKind::SteamOs);
         assert!(steamos.contains("SteamOS"), "{steamos}");
         assert!(steamos.contains("systemd-sysext"), "{steamos}");
+        assert!(!steamos.contains("IMMUTABLE.md"), "{steamos}");
 
         let abroot = immutable_setup_refusal(ImmutableKind::AbRoot);
         assert!(abroot.contains("abroot"), "{abroot}");
         assert!(abroot.contains("systemd-sysext"), "{abroot}");
+        assert!(!abroot.contains("IMMUTABLE.md"), "{abroot}");
 
         let ro = immutable_setup_refusal(ImmutableKind::ReadOnlyUsr);
         assert!(ro.contains("read-only"), "{ro}");
         assert!(ro.contains("systemd-sysext"), "{ro}");
+        assert!(!ro.contains("IMMUTABLE.md"), "{ro}");
+
+        // Status/doctor fix distinguishes rpm-ostree layering from pure bootc
+        // and image-baked bootc hosts.
+        assert_eq!(
+            doctor_missing_action_fix_for(Some(ImmutableKind::Ostree), true, false),
+            "sudo rpm-ostree install irlume-bitwarden-polkit; then reboot"
+        );
+        let pure_bootc_fix =
+            doctor_missing_action_fix_for(Some(ImmutableKind::Ostree), false, false);
+        assert!(pure_bootc_fix.contains("Containerfile"), "{pure_bootc_fix}");
+        assert!(pure_bootc_fix.contains("bootc upgrade"), "{pure_bootc_fix}");
+        assert!(!pure_bootc_fix.contains("rpm-ostree"), "{pure_bootc_fix}");
+
+        let baked_bootc_fix =
+            doctor_missing_action_fix_for(Some(ImmutableKind::Ostree), true, true);
+        assert!(
+            baked_bootc_fix.contains("Containerfile"),
+            "{baked_bootc_fix}"
+        );
+        assert!(!baked_bootc_fix.contains("rpm-ostree"), "{baked_bootc_fix}");
+
+        assert_eq!(
+            doctor_missing_action_fix_for(None, false, false),
+            "sudo irlume bitwarden setup --apply"
+        );
     }
 }

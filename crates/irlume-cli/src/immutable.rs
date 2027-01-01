@@ -40,9 +40,15 @@ pub(crate) enum CoprRepoConfig {
 /// fallback for pure `bootc` container hosts).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct OstreeStatus {
-    /// Layered `irlume*` packages from `requested-packages` and
-    /// `requested-local-packages` on the booted deployment.
+    /// Active layered `irlume*` packages on the booted deployment (all
+    /// `requested-local-packages` entries plus active `requested-packages`
+    /// entries). Used for install-origin classification.
     pub layered_irlume_packages: Vec<String>,
+    /// All requested `irlume*` packages across booted and pending deployments
+    /// (`requested-packages` + `requested-local-packages`, including inactive
+    /// or pending-only requests) so `rpm-ostree uninstall` removes every
+    /// layered request cleanly.
+    pub uninstall_irlume_packages: Vec<String>,
     /// Container image reference of the booted deployment, when booted from an OCI image.
     pub container_image: Option<String>,
     /// Whether a pending/staged deployment adds, removes, or updates layered
@@ -58,10 +64,10 @@ pub(crate) struct OstreeStatus {
 impl OstreeStatus {
     /// Whether the base `irlume` package itself (as `"irlume"`,
     /// architecture-qualified `"irlume.<arch>"`, or a local RPM NEVRA
-    /// `"irlume-<digit>..."`) is layered in `requested-packages` or
-    /// `requested-local-packages`. Subpackage-only layering (such as
-    /// `irlume-bitwarden-polkit` or `irlume-kcm.x86_64` on top of an
-    /// image-baked `irlume`) returns `false`.
+    /// `"irlume-<digit>..."`) is actively layered on the booted deployment.
+    /// Subpackage-only layering (such as `irlume-bitwarden-polkit` or
+    /// `irlume-kcm.x86_64` on top of an image-baked `irlume`) or an inactive
+    /// repo request absent from `"packages"` returns `false`.
     pub(crate) fn has_layered_base_irlume(&self) -> bool {
         self.layered_irlume_packages
             .iter()
@@ -75,6 +81,18 @@ impl OstreeStatus {
             .iter()
             .find(|pkg| is_irlume_nevra(pkg))
             .map(String::as_str)
+    }
+
+    /// All requested `irlume*` packages to remove with `rpm-ostree uninstall`
+    /// (union of booted and pending deployment requests, falling back to
+    /// `layered_irlume_packages` when `uninstall_irlume_packages` was not
+    /// populated separately).
+    pub(crate) fn packages_for_uninstall(&self) -> &[String] {
+        if self.uninstall_irlume_packages.is_empty() {
+            &self.layered_irlume_packages
+        } else {
+            &self.uninstall_irlume_packages
+        }
     }
 }
 
@@ -118,7 +136,7 @@ pub(crate) fn host_immutable_kind() -> Option<ImmutableKind> {
 /// Whether a package name, architecture-qualified base name (`irlume.<arch>`),
 /// or local RPM NEVRA string belongs to `irlume` and is safe to pass as a
 /// non-flag argument to `rpm-ostree uninstall`.
-fn is_safe_irlume_pkg_token(raw: &str) -> bool {
+pub(crate) fn is_safe_irlume_pkg_token(raw: &str) -> bool {
     !raw.is_empty()
         && !raw.starts_with('-')
         && (raw == "irlume"
@@ -158,7 +176,20 @@ fn json_nonempty_str<'a>(
         .filter(|s| !s.is_empty())
 }
 
-fn deployment_layered_irlume(obj: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
+fn requested_pkg_matches_active(requested: &str, active_packages: &[&str]) -> bool {
+    let base_name = requested
+        .rsplit_once('.')
+        .filter(|(_, arch)| is_valid_rpm_arch(arch))
+        .map_or(requested, |(name, _)| name);
+    active_packages
+        .iter()
+        .any(|&pkg| pkg == requested || pkg == base_name)
+}
+
+/// All requested `irlume*` entries from `requested-packages` and
+/// `requested-local-packages` on a deployment (including inactive requests),
+/// used for complete `rpm-ostree uninstall` cleanup.
+fn deployment_requested_irlume(obj: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
     let mut out = Vec::new();
     for key in ["requested-packages", "requested-local-packages"] {
         for pkg in json_string_array(obj, key) {
@@ -170,8 +201,49 @@ fn deployment_layered_irlume(obj: &serde_json::Map<String, serde_json::Value>) -
     out
 }
 
+/// Active layered `irlume*` packages on a deployment for origin classification:
+/// - `requested-local-packages` entries are always treated as active because
+///   `rpm-ostree` leaves `"packages": []` on local-RPM layered deployments.
+/// - `requested-packages` entries are filtered against `"packages"` when
+///   `"packages"` is explicitly present as an array, so an inactive request
+///   whose package is already baked into a `bootc` base image does not
+///   misclassify the host as layered.
+fn deployment_active_layered_irlume(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let active_packages: Option<Vec<&str>> = obj
+        .get("packages")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect()
+        });
+    for pkg in json_string_array(obj, "requested-packages") {
+        if !is_safe_irlume_pkg_token(pkg) || out.iter().any(|existing| existing == pkg) {
+            continue;
+        }
+        let is_active = active_packages
+            .as_deref()
+            .is_none_or(|pkgs| requested_pkg_matches_active(pkg, pkgs));
+        if is_active {
+            out.push(pkg.to_owned());
+        }
+    }
+    for pkg in json_string_array(obj, "requested-local-packages") {
+        if is_safe_irlume_pkg_token(pkg) && !out.iter().any(|existing| existing == pkg) {
+            out.push(pkg.to_owned());
+        }
+    }
+    out
+}
+
 fn deployment_all_irlume_entries(obj: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
-    let mut out = deployment_layered_irlume(obj);
+    let mut out = deployment_requested_irlume(obj);
     for pkg in json_string_array(obj, "packages") {
         if is_safe_irlume_pkg_token(pkg) && !out.iter().any(|existing| existing == pkg) {
             out.push(pkg.to_owned());
@@ -241,7 +313,18 @@ pub(crate) fn parse_rpm_ostree_status_json(json: &str) -> Result<OstreeStatus, S
         })
     };
 
-    let layered_irlume_packages = deployment_layered_irlume(booted);
+    let layered_irlume_packages = deployment_active_layered_irlume(booted);
+    let mut uninstall_irlume_packages = deployment_requested_irlume(booted);
+    if let Some(pending_obj) = pending {
+        for pkg in deployment_requested_irlume(pending_obj) {
+            if !uninstall_irlume_packages
+                .iter()
+                .any(|existing| existing == &pkg)
+            {
+                uninstall_irlume_packages.push(pkg);
+            }
+        }
+    }
     let container_image = deployment_container_image(booted).map(str::to_owned);
     let staged_deployment_present = pending.is_some();
 
@@ -278,6 +361,7 @@ pub(crate) fn parse_rpm_ostree_status_json(json: &str) -> Result<OstreeStatus, S
 
     Ok(OstreeStatus {
         layered_irlume_packages,
+        uninstall_irlume_packages,
         container_image,
         pending_reboot_for_irlume,
         pending_base_image_update,
@@ -357,34 +441,47 @@ fn parse_repo_sections(content: &str) -> Vec<RepoSection> {
     let mut current: Option<RepoSection> = None;
 
     for raw_line in content.lines() {
+        let is_continuation = raw_line.starts_with([' ', '\t']);
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
-        if let Some(after_open) = line.strip_prefix('[') {
-            if let Some(prev) = current.take() {
-                sections.push(prev);
+        if !is_continuation {
+            if let Some(after_open) = line.strip_prefix('[') {
+                if let Some(prev) = current.take() {
+                    sections.push(prev);
+                }
+                let id = after_open
+                    .strip_suffix(']')
+                    .unwrap_or(after_open)
+                    .trim()
+                    .to_owned();
+                // Always start a new section, even for empty `[]` or unclosed `[`
+                // headers, so malformed trailing sections raise `sections.len() > 1`
+                // and fail closed on auto-removal.
+                current = Some(RepoSection {
+                    id,
+                    enabled: true,
+                    baseurls: Vec::new(),
+                    continuation_lines: Vec::new(),
+                    has_other_source: false,
+                });
+                continue;
             }
-            let id = after_open
-                .strip_suffix(']')
-                .unwrap_or(after_open)
-                .trim()
-                .to_owned();
-            // Always start a new section, even for empty `[]` or unclosed `[`
-            // headers, so malformed trailing sections raise `sections.len() > 1`
-            // and fail closed on auto-removal.
-            current = Some(RepoSection {
-                id,
-                enabled: true,
-                baseurls: Vec::new(),
-                continuation_lines: Vec::new(),
-                has_other_source: false,
-            });
-            continue;
         }
         let Some(sec) = current.as_mut() else {
             continue;
         };
+        if is_continuation {
+            // In dnf/yum `.repo` INI syntax, a non-comment line with leading
+            // horizontal whitespace continues the preceding option even when
+            // the continuation value contains `=` (e.g. a URL query parameter
+            // such as `?mirror=backup`). Mark as carrying another source so
+            // auto-removal and pure-Copr detection fail closed.
+            sec.has_other_source = true;
+            sec.continuation_lines.push(line.to_owned());
+            continue;
+        }
         let Some((key, val)) = line.split_once('=') else {
             // Non-comment continuation line (such as a second URL under
             // `baseurl=`) or unparsed directive inside a section: mark as
@@ -882,21 +979,12 @@ fn is_versioned_irlume_sysext_raw(name: &str) -> bool {
         || (bytes.first() == Some(&b'v') && bytes.get(1).is_some_and(u8::is_ascii_digit))
 }
 
-/// Detect an installed or active `systemd-sysext` `irlume` extension under
-/// `root`, returning its canonical host path (e.g. `/run/extensions/irlume`,
-/// `/var/lib/extensions/irlume.raw`, `/var/lib/extensions/irlume-0.22.0.raw`,
-/// or `/var/lib/extensions/irlume_0.22.0.raw`).
-///
-/// Follows valid symlinks via `stat(2)` while rejecting dangling symlinks,
-/// wrong file types, and unrelated extension names.
-pub(crate) fn detect_sysext_in(root: &Path) -> Option<String> {
-    if std::fs::metadata(root.join("run/extensions/irlume")).is_ok() {
-        return Some("/run/extensions/irlume".to_owned());
+fn detect_sysext_in_dir(root: &Path, rel_dir: &str, host_prefix: &str) -> Option<String> {
+    let dir = root.join(rel_dir);
+    if std::fs::metadata(dir.join("irlume.raw")).is_ok_and(|m| m.is_file()) {
+        return Some(format!("{host_prefix}/irlume.raw"));
     }
-    if std::fs::metadata(root.join("var/lib/extensions/irlume.raw")).is_ok_and(|m| m.is_file()) {
-        return Some("/var/lib/extensions/irlume.raw".to_owned());
-    }
-    if let Ok(entries) = std::fs::read_dir(root.join("var/lib/extensions")) {
+    if let Ok(entries) = std::fs::read_dir(&dir) {
         let mut raw_matches: Vec<String> = entries
             .flatten()
             .filter_map(|e| {
@@ -911,13 +999,27 @@ pub(crate) fn detect_sysext_in(root: &Path) -> Option<String> {
             .collect();
         raw_matches.sort();
         if let Some(first) = raw_matches.into_iter().next() {
-            return Some(format!("/var/lib/extensions/{first}"));
+            return Some(format!("{host_prefix}/{first}"));
         }
     }
-    if std::fs::metadata(root.join("var/lib/extensions/irlume")).is_ok_and(|m| m.is_dir()) {
-        return Some("/var/lib/extensions/irlume".to_owned());
+    if std::fs::metadata(dir.join("irlume")).is_ok_and(|m| m.is_dir()) {
+        return Some(format!("{host_prefix}/irlume"));
     }
     None
+}
+
+/// Detect an installed or active `systemd-sysext` `irlume` extension under
+/// `root`, checking runtime `/run/extensions` before persistent
+/// `/var/lib/extensions` and returning its canonical host path (e.g.
+/// `/run/extensions/irlume.raw`, `/run/extensions/irlume`,
+/// `/var/lib/extensions/irlume.raw`, `/var/lib/extensions/irlume-0.22.0.raw`,
+/// or `/var/lib/extensions/irlume_0.22.0.raw`).
+///
+/// Follows valid symlinks via `stat(2)` while rejecting dangling symlinks,
+/// wrong file types, and unrelated extension names.
+pub(crate) fn detect_sysext_in(root: &Path) -> Option<String> {
+    detect_sysext_in_dir(root, "run/extensions", "/run/extensions")
+        .or_else(|| detect_sysext_in_dir(root, "var/lib/extensions", "/var/lib/extensions"))
 }
 
 /// Bounded stdout + stderr cap for `rpm-ostree status --json` and
@@ -983,6 +1085,7 @@ fn fallback_ostree_status_from_bootc(
     }
     Ok(OstreeStatus {
         layered_irlume_packages: Vec::new(),
+        uninstall_irlume_packages: Vec::new(),
         container_image: bootc.booted_image,
         pending_reboot_for_irlume: false,
         pending_base_image_update: bootc.staged_present,
@@ -1533,6 +1636,14 @@ enabled=1
                 ),
             ),
             (
+                "continuation-url-with-equals.repo",
+                format!(
+                    "[copr:copr.fedorainfracloud.org:archledger:irlume]\n\
+                     baseurl={copr_url}\n  https://other.example/rpm/?mirror=backup\n\
+                     enabled=1\n"
+                ),
+            ),
+            (
                 "duplicate-baseurl.repo",
                 format!(
                     "[copr:copr.fedorainfracloud.org:archledger:irlume]\n\
@@ -1619,12 +1730,19 @@ enabled=1
         std::fs::create_dir_all(root.join("run/extensions")).unwrap();
         assert_eq!(detect_sysext_in(&root), None);
 
-        // Unrelated extension names and dangling symlinks must be rejected.
+        // Unrelated extension names and dangling symlinks must be rejected
+        // under both /var/lib/extensions and /run/extensions.
         std::fs::write(root.join("var/lib/extensions/irlume-unrelated.raw"), b"img").unwrap();
         std::fs::write(root.join("var/lib/extensions/irlume-theme.raw"), b"img").unwrap();
+        std::fs::write(root.join("run/extensions/irlume-unrelated.raw"), b"img").unwrap();
         symlink(
             root.join("nonexistent-raw"),
             root.join("var/lib/extensions/irlume-0.22.0.raw"),
+        )
+        .unwrap();
+        symlink(
+            root.join("nonexistent-run-raw"),
+            root.join("run/extensions/irlume.raw"),
         )
         .unwrap();
         symlink(
@@ -1635,6 +1753,7 @@ enabled=1
         assert_eq!(detect_sysext_in(&root), None);
 
         std::fs::remove_file(root.join("var/lib/extensions/irlume-0.22.0.raw")).unwrap();
+        std::fs::remove_file(root.join("run/extensions/irlume.raw")).unwrap();
         std::fs::remove_file(root.join("run/extensions/irlume")).unwrap();
 
         // Directory extension fallback.
@@ -1660,18 +1779,135 @@ enabled=1
             Some("/var/lib/extensions/irlume-0.22.0.raw")
         );
 
-        // Exact irlume.raw outranks versioned images.
+        // Exact irlume.raw outranks versioned images in /var/lib/extensions.
         std::fs::write(root.join("var/lib/extensions/irlume.raw"), b"img").unwrap();
         assert_eq!(
             detect_sysext_in(&root).as_deref(),
             Some("/var/lib/extensions/irlume.raw")
         );
 
-        // Active /run/extensions/irlume outranks all /var/lib/extensions entries.
+        // Active /run/extensions/* outranks all /var/lib/extensions entries,
+        // supporting directory, versioned .raw, exact .raw, and valid symlinks.
         std::fs::create_dir_all(root.join("run/extensions/irlume")).unwrap();
         assert_eq!(
             detect_sysext_in(&root).as_deref(),
             Some("/run/extensions/irlume")
+        );
+
+        symlink(&backing, root.join("run/extensions/irlume-0.22.0.raw")).unwrap();
+        assert_eq!(
+            detect_sysext_in(&root).as_deref(),
+            Some("/run/extensions/irlume-0.22.0.raw")
+        );
+
+        symlink(&backing, root.join("run/extensions/irlume.raw")).unwrap();
+        assert_eq!(
+            detect_sysext_in(&root).as_deref(),
+            Some("/run/extensions/irlume.raw")
+        );
+    }
+
+    #[test]
+    fn parse_rpm_ostree_distinguishes_inactive_requests_local_rpms_and_pending_uninstall_union() {
+        // 1. Inactive `requested-packages: ["irlume"]` with `"packages": []`
+        // (e.g. a bootc base image where irlume is already baked in) does NOT
+        // mark base irlume as actively layered, while retaining `"irlume"` in
+        // `uninstall_irlume_packages`.
+        let inactive_bootc = r#"{
+            "deployments": [
+                {
+                    "booted": true,
+                    "staged": false,
+                    "checksum": "aaaa",
+                    "container-image-reference": "ostree-image-signed:docker://ghcr.io/ublue-os/bluefin:stable",
+                    "requested-packages": ["irlume", "irlume.x86_64"],
+                    "requested-local-packages": [],
+                    "packages": []
+                }
+            ]
+        }"#;
+        let parsed = parse_rpm_ostree_status_json(inactive_bootc).unwrap();
+        assert!(parsed.layered_irlume_packages.is_empty());
+        assert!(!parsed.has_layered_base_irlume());
+        assert_eq!(
+            parsed.uninstall_irlume_packages,
+            vec!["irlume".to_owned(), "irlume.x86_64".to_owned()]
+        );
+
+        // 2. Active arch-qualified request (`requested-packages: ["irlume.x86_64"]`)
+        // matches `"packages": ["irlume"]`.
+        let active_arch = r#"{
+            "deployments": [
+                {
+                    "booted": true,
+                    "staged": false,
+                    "checksum": "bbbb",
+                    "requested-packages": ["irlume.x86_64"],
+                    "requested-local-packages": [],
+                    "packages": ["irlume"]
+                }
+            ]
+        }"#;
+        let parsed = parse_rpm_ostree_status_json(active_arch).unwrap();
+        assert_eq!(
+            parsed.layered_irlume_packages,
+            vec!["irlume.x86_64".to_owned()]
+        );
+        assert!(parsed.has_layered_base_irlume());
+
+        // 3. Fedora Kinoite 44 local-RPM layered deployment has empty `"packages": []`
+        // and populates `requested-local-packages`: MUST remain active.
+        let kinoite_local = r#"{
+            "deployments": [
+                {
+                    "booted": true,
+                    "staged": false,
+                    "checksum": "cccc",
+                    "requested-packages": [],
+                    "requested-local-packages": ["irlume-0.22.0-1.fc44.x86_64"],
+                    "packages": []
+                }
+            ]
+        }"#;
+        let parsed = parse_rpm_ostree_status_json(kinoite_local).unwrap();
+        assert_eq!(
+            parsed.layered_irlume_packages,
+            vec!["irlume-0.22.0-1.fc44.x86_64".to_owned()]
+        );
+        assert!(parsed.has_layered_base_irlume());
+        assert_eq!(
+            parsed.layered_local_base_irlume(),
+            Some("irlume-0.22.0-1.fc44.x86_64")
+        );
+
+        // 4. Pending-only subpackage (`irlume-kcm` staged in pending deployment)
+        // is included in `packages_for_uninstall()` while `layered_irlume_packages`
+        // reflects the booted deployment accurately.
+        let pending_kcm = r#"{
+            "deployments": [
+                {
+                    "booted": false,
+                    "staged": true,
+                    "checksum": "new999",
+                    "requested-packages": ["irlume", "irlume-kcm"],
+                    "packages": ["irlume", "irlume-kcm"]
+                },
+                {
+                    "booted": true,
+                    "staged": false,
+                    "checksum": "old888",
+                    "requested-packages": ["irlume"],
+                    "packages": ["irlume"]
+                }
+            ]
+        }"#;
+        let parsed = parse_rpm_ostree_status_json(pending_kcm).unwrap();
+        assert_eq!(parsed.layered_irlume_packages, vec!["irlume".to_owned()]);
+        assert!(parsed.has_layered_base_irlume());
+        assert!(parsed.pending_reboot_for_irlume);
+        assert_eq!(
+            parsed.packages_for_uninstall(),
+            &["irlume".to_owned(), "irlume-kcm".to_owned()]
         );
     }
 

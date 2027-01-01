@@ -1571,8 +1571,13 @@ fn maintain_override(svc: &Svc, recipe: overrides::Recipe) -> Result<Option<Stri
     let vendor_moved = std::cell::Cell::new(false);
     let still = || -> Result<(), String> {
         #[cfg(test)]
-        change_vendor_for_test(Path::new(vendor_path));
-        if vendor_digest_now(vendor_path) == decided {
+        {
+            change_vendor_for_test(Path::new(vendor_path));
+            appear_primary_vendor_for_test(Path::new(configured_vendor));
+        }
+        if resolve_vendor_path(configured_vendor) == vendor_path
+            && vendor_digest_now(vendor_path) == decided
+        {
             check_remote()
         } else {
             vendor_moved.set(true);
@@ -5210,6 +5215,14 @@ fn wire_override(
             .as_deref()
             .map(|v| crate::logintx::sha256_hex(v.as_bytes()));
         let vendor_now = || vendor_digest_now(vendor_path);
+        // Re-check vendor search precedence too: if `/usr/lib/pam.d/<svc>`
+        // appears above `/usr/etc/pam.d/<svc>` mid-operation, the fallback copy
+        // we read is no longer the active vendor file even if its own bytes
+        // stayed unchanged.
+        let vendor_path_still_active = || {
+            s.vendor
+                .is_none_or(|configured| resolve_vendor_path(configured) == vendor_path)
+        };
         match &decision.write {
             overrides::Write::Nothing => {}
             overrides::Write::Replace(content) => {
@@ -5229,8 +5242,13 @@ fn wire_override(
                 // package may have removed. The file then goes back as it was.
                 let still = || -> Result<(), String> {
                     #[cfg(test)]
-                    change_vendor_for_test(Path::new(vendor_path));
-                    if vendor_now() == decided {
+                    {
+                        change_vendor_for_test(Path::new(vendor_path));
+                        if let Some(configured) = s.vendor {
+                            appear_primary_vendor_for_test(Path::new(configured));
+                        }
+                    }
+                    if vendor_path_still_active() && vendor_now() == decided {
                         Ok(())
                     } else {
                         Err(format!(
@@ -5254,9 +5272,14 @@ fn wire_override(
                 // override goes back if it is no longer the same.
                 let still = || -> Result<(), String> {
                     #[cfg(test)]
-                    remove_vendor_for_test(Path::new(vendor_path));
+                    {
+                        remove_vendor_for_test(Path::new(vendor_path));
+                        if let Some(configured) = s.vendor {
+                            appear_primary_vendor_for_test(Path::new(configured));
+                        }
+                    }
                     let now = vendor_now();
-                    if now.is_some() && now == decided {
+                    if vendor_path_still_active() && now.is_some() && now == decided {
                         Ok(())
                     } else {
                         Err(format!(
@@ -5810,9 +5833,9 @@ fn stack_reader(path: &str) -> StackReader {
             return None;
         }
         for dir in &dirs {
-            match std::fs::read_to_string(dir.join(name)) {
-                Ok(text) => return Some(text),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            match files::read_pam_bytes_follow_bounded(&dir.join(name)) {
+                Ok(Some(bytes)) => return String::from_utf8(bytes).ok(),
+                Ok(None) => {}
                 Err(_) => return None,
             }
         }

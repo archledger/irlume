@@ -3448,7 +3448,7 @@ fn doctor_run_inner(
         // Bitwarden is installed without its polkit action, so its biometric
         // unlock silently falls back to the password. One command fixes it.
         if !bitwarden_action && bitwarden::app_detected() {
-            let fix = bitwarden::doctor_missing_action_fix();
+            let fix = bitwarden::doctor_missing_action_fix_with_origin(strays_origin.as_ref());
             dout!(
                 report,
                 "[doctor] Bitwarden is installed but its polkit action is not; its biometric \

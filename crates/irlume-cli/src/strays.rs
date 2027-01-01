@@ -228,54 +228,72 @@ fn package_query_available() -> bool {
     distro_family() != DistroFamily::Other
 }
 
+/// Package-verify command and operator repair guidance for `origin`.
+///
+/// Immutable origins separate the allowlisted command from the reboot/activation
+/// step with `; ` so the TUI diagnostics sheet (`extract_safe_command_from_text`)
+/// still extracts the exact command cleanly while CLI output instructs the
+/// operator how to activate the restored image or snapshot.
+fn overlay_verify_and_repair(
+    origin: &InstallOrigin,
+) -> Option<(
+    irlume_common::platform::SystemCommand,
+    &'static [&'static str],
+    &'static str,
+)> {
+    use irlume_common::platform::SystemCommand;
+    match origin {
+        InstallOrigin::Copr | InstallOrigin::CoprNightly | InstallOrigin::LocalRpm(_) => Some((
+            SystemCommand::Rpm,
+            &["-V", "irlume"],
+            "sudo dnf reinstall irlume",
+        )),
+        InstallOrigin::OstreeCopr
+        | InstallOrigin::OstreeCoprNightly
+        | InstallOrigin::OstreeLocalRpm(_) => Some((
+            SystemCommand::Rpm,
+            &["-V", "irlume"],
+            "sudo rpm-ostree upgrade; then reboot to activate the restored deployment",
+        )),
+        InstallOrigin::BootcImage(_) => Some((
+            SystemCommand::Rpm,
+            &["-V", "irlume"],
+            "sudo bootc upgrade; then reboot to activate the restored image",
+        )),
+        InstallOrigin::TransactionalRpm => Some((
+            SystemCommand::Rpm,
+            &["-V", "irlume"],
+            "sudo transactional-update pkg in --force irlume; then reboot to activate the new snapshot",
+        )),
+        InstallOrigin::Ppa | InstallOrigin::PpaNightly | InstallOrigin::LocalDeb => Some((
+            SystemCommand::Dpkg,
+            &["--verify", "irlume"],
+            "sudo apt install --reinstall irlume",
+        )),
+        InstallOrigin::ArchPkg => Some((
+            SystemCommand::Pacman,
+            &["-Qkk", "irlume"],
+            "sudo pacman -S irlume",
+        )),
+        // `-Qkk` resolves what irlume-git provides (ADR-0037).
+        InstallOrigin::ArchGit => Some((
+            SystemCommand::Pacman,
+            &["-Qkk", "irlume"],
+            "rebuild irlume-git (yay -S irlume-git)",
+        )),
+        // No package to verify against; source, NixOS, and systemd-sysext installs
+        // do not verify via a mutable package DB.
+        InstallOrigin::Source | InstallOrigin::SystemdSysext(_) | InstallOrigin::NixOs => None,
+    }
+}
+
 /// Overlay = the package manager's verify says a managed binary's CONTENT no
 /// longer matches the package (someone hand-installed over it). mtime-only
 /// drift is ignored: it is what a `touch` or a backup-restore does and the
 /// binary is still the packaged one.
 fn report_overlay(report: &mut crate::doctor_report::Report, origin: &InstallOrigin) -> bool {
-    use irlume_common::platform::SystemCommand;
-    let (cmd, args, reinstall): (SystemCommand, &[&str], &str) = match origin {
-        InstallOrigin::Copr | InstallOrigin::CoprNightly | InstallOrigin::LocalRpm(_) => (
-            SystemCommand::Rpm,
-            &["-V", "irlume"],
-            "sudo dnf reinstall irlume",
-        ),
-        InstallOrigin::OstreeCopr
-        | InstallOrigin::OstreeCoprNightly
-        | InstallOrigin::OstreeLocalRpm(_) => (
-            SystemCommand::Rpm,
-            &["-V", "irlume"],
-            "sudo rpm-ostree upgrade",
-        ),
-        InstallOrigin::BootcImage(_) => {
-            (SystemCommand::Rpm, &["-V", "irlume"], "sudo bootc upgrade")
-        }
-        InstallOrigin::TransactionalRpm => (
-            SystemCommand::Rpm,
-            &["-V", "irlume"],
-            "sudo transactional-update pkg in --force irlume",
-        ),
-        InstallOrigin::Ppa | InstallOrigin::PpaNightly | InstallOrigin::LocalDeb => (
-            SystemCommand::Dpkg,
-            &["--verify", "irlume"],
-            "sudo apt install --reinstall irlume",
-        ),
-        InstallOrigin::ArchPkg => (
-            SystemCommand::Pacman,
-            &["-Qkk", "irlume"],
-            "sudo pacman -S irlume",
-        ),
-        // `-Qkk` resolves what irlume-git provides (ADR-0037).
-        InstallOrigin::ArchGit => (
-            SystemCommand::Pacman,
-            &["-Qkk", "irlume"],
-            "rebuild irlume-git (yay -S irlume-git)",
-        ),
-        // No package to verify against; source, NixOS, and systemd-sysext installs
-        // do not verify via a mutable package DB.
-        InstallOrigin::Source | InstallOrigin::SystemdSysext(_) | InstallOrigin::NixOs => {
-            return false;
-        }
+    let Some((cmd, args, reinstall)) = overlay_verify_and_repair(origin) else {
+        return false;
     };
     let Some(out) = cmd_output_lossy(cmd, args) else {
         return false; // verify clean (no output) or tool failed: nothing to report
@@ -581,5 +599,57 @@ mod tests {
         assert!(escaped.contains("\\x1b"), "{escaped}");
         assert!(escaped.contains("\\x60"), "{escaped}");
         assert!(escaped.contains("\\u{202e}"), "{escaped}");
+    }
+
+    #[test]
+    fn immutable_overlay_repair_guidance_includes_reboot_activation_after_semicolon() {
+        use super::overlay_verify_and_repair;
+        use crate::commands::InstallOrigin;
+
+        for (origin, expected_cmd, activation_needle) in [
+            (
+                InstallOrigin::OstreeCopr,
+                "sudo rpm-ostree upgrade",
+                "reboot to activate the restored deployment",
+            ),
+            (
+                InstallOrigin::OstreeCoprNightly,
+                "sudo rpm-ostree upgrade",
+                "reboot to activate the restored deployment",
+            ),
+            (
+                InstallOrigin::OstreeLocalRpm("irlume-0.22.0-1.fc44.x86_64".into()),
+                "sudo rpm-ostree upgrade",
+                "reboot to activate the restored deployment",
+            ),
+            (
+                InstallOrigin::BootcImage("ghcr.io/example/image:latest".into()),
+                "sudo bootc upgrade",
+                "reboot to activate the restored image",
+            ),
+            (
+                InstallOrigin::TransactionalRpm,
+                "sudo transactional-update pkg in --force irlume",
+                "reboot to activate the new snapshot",
+            ),
+        ] {
+            let (_, _, repair) = overlay_verify_and_repair(&origin).expect("repair guidance");
+            let (cmd_part, tail) = repair
+                .split_once(';')
+                .expect("immutable overlay repair must separate activation note with `;`");
+            assert_eq!(cmd_part.trim(), expected_cmd, "{origin:?}");
+            assert!(
+                tail.contains(activation_needle),
+                "{origin:?}: expected {activation_needle:?} in {repair:?}"
+            );
+        }
+
+        // Source, NixOS, and systemd-sysext do not verify via a mutable package DB.
+        assert!(overlay_verify_and_repair(&InstallOrigin::Source).is_none());
+        assert!(overlay_verify_and_repair(&InstallOrigin::NixOs).is_none());
+        assert!(overlay_verify_and_repair(&InstallOrigin::SystemdSysext(
+            "/run/extensions/irlume.raw".into()
+        ))
+        .is_none());
     }
 }

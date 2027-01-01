@@ -1696,6 +1696,44 @@ fn d4_doctor_sheet_preserves_managed_user_and_blocks_install_hygiene_injection()
         Some("sudo rpm-ostree install irlume-bitwarden-polkit")
     );
 
+    // 4b. Immutable overlay advisories split cleanly on `;` so TUI extracts
+    // only the allowlisted command while keeping CLI reboot instructions intact.
+    for (repair, expected_cmd) in [
+        (
+            "sudo rpm-ostree upgrade; then reboot to activate the restored deployment",
+            "sudo rpm-ostree upgrade",
+        ),
+        (
+            "sudo bootc upgrade; then reboot to activate the restored image",
+            "sudo bootc upgrade",
+        ),
+        (
+            "sudo transactional-update pkg in --force irlume; then reboot to activate the new snapshot",
+            "sudo transactional-update pkg in --force irlume",
+        ),
+    ] {
+        let mut imm_ov = DoctorReport::new_collecting_notes();
+        crate::dout!(
+            imm_ov,
+            "[doctor] ⚠ /usr/bin/irlume differs from the packaged file: a hand-installed build is\n     \
+             overlaying the package, and the next package update will silently replace it.\n     \
+             Restore the packaged build with: {repair}"
+        );
+        imm_ov.check("install-hygiene", DoctorState::Warn);
+        let (imm_checks, imm_notes) = imm_ov.into_checks_and_notes();
+        let imm_rows = rows_from_report_for_user(imm_checks, imm_notes, Some("bob"));
+        assert_eq!(
+            imm_rows
+                .iter()
+                .find(|r| r.id == "install-hygiene")
+                .unwrap()
+                .fix_command
+                .as_deref(),
+            Some(expected_cmd),
+            "repair={repair:?}"
+        );
+    }
+
     // 4. DoctorSheet scopes per-user commands with single-quoted target user on render & copy.
     let mut app = app_with_user("o'bob");
     let sheet = DoctorSheet::from_checks("o'bob", vec![ir_cal.clone()]);

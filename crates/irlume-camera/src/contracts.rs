@@ -10,22 +10,17 @@
 
 use std::{collections::BTreeSet, fmt};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Current camera evidence schema version.
 pub const CAMERA_CONTRACT_SCHEMA_VERSION: u32 = 1;
-/// Largest accepted serialized camera contract.
-///
-/// Both public readers parse a small header before the complete value. This cap
-/// bounds both passes and every string/vector allocation reachable from them.
-pub const MAX_CAMERA_CONTRACT_BYTES: usize = 64 * 1024;
 
 const MAX_TOPOLOGY_PATH_BYTES: usize = 4096;
 const MAX_SERIAL_BYTES: usize = 256;
 const CAMERA_INSTANCE_ID_HEX_BYTES: usize = 32;
 
 /// Capture backend that produced a normalized contract.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum BackendKind {
@@ -78,28 +73,12 @@ impl PhysicalCameraId {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PhysicalCameraIdWire {
-    topology_path: String,
-    #[serde(default)]
-    serial: Option<String>,
-}
-
-impl TryFrom<PhysicalCameraIdWire> for PhysicalCameraId {
-    type Error = CameraContractError;
-
-    fn try_from(wire: PhysicalCameraIdWire) -> Result<Self, Self::Error> {
-        Self::new(wire.topology_path, wire.serial)
-    }
-}
-
 /// Strength of a physical-camera identity claim.
 ///
 /// Schema v1 exposes only `Ambiguous`. Callers cannot self-assert a stronger
 /// value. A future schema may add stronger variants only with a trusted evidence
 /// producer and explicit migration rules.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum IdentityStrength {
@@ -109,7 +88,7 @@ pub enum IdentityStrength {
 }
 
 /// Logical stream role established by a capture backend.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum StreamRole {
@@ -120,7 +99,7 @@ pub enum StreamRole {
 }
 
 /// Evidence relating timing across streams.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum SynchronizationProvenance {
@@ -138,7 +117,7 @@ pub enum SynchronizationProvenance {
 }
 
 /// Evidence that a frame or stream supports a particular illumination state.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum IlluminationProvenance {
@@ -322,29 +301,6 @@ impl CameraCapabilities {
     }
 }
 
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CameraCapabilitiesWire {
-    #[serde(default)]
-    stream_roles: Vec<StreamRole>,
-    #[serde(default)]
-    synchronization: SynchronizationProvenance,
-    #[serde(default)]
-    illumination_provenance: Vec<IlluminationProvenance>,
-}
-
-impl TryFrom<CameraCapabilitiesWire> for CameraCapabilities {
-    type Error = CameraContractError;
-
-    fn try_from(wire: CameraCapabilitiesWire) -> Result<Self, Self::Error> {
-        Self::new(
-            wire.stream_roles,
-            wire.synchronization,
-            wire.illumination_provenance,
-        )
-    }
-}
-
 /// Versioned normalized description of one physical-camera incarnation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CameraDescriptor {
@@ -376,20 +332,6 @@ impl CameraDescriptor {
             generation,
             capabilities,
         }
-    }
-
-    /// Parse one bounded schema-v1 descriptor.
-    ///
-    /// # Errors
-    ///
-    /// Rejects oversized/malformed input, unsupported versions, unknown fields
-    /// or enum variants, invalid identity evidence, contradictory capabilities,
-    /// and self-asserted identity strength.
-    pub fn from_json(input: &str) -> Result<Self, CameraContractReadError> {
-        check_input_size(input)?;
-        require_supported_version(input)?;
-        let wire: CameraDescriptorWire = serde_json::from_str(input)?;
-        Self::try_from(wire).map_err(CameraContractReadError::Invalid)
     }
 
     /// Schema version.
@@ -432,176 +374,6 @@ impl CameraDescriptor {
     #[must_use]
     pub const fn capabilities(&self) -> &CameraCapabilities {
         &self.capabilities
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CameraDescriptorWire {
-    schema_version: u32,
-    backend: BackendKind,
-    physical_id: PhysicalCameraIdWire,
-    #[serde(default)]
-    identity_strength: IdentityStrength,
-    camera_instance_id: String,
-    generation: u64,
-    #[serde(default)]
-    capabilities: CameraCapabilitiesWire,
-}
-
-impl TryFrom<CameraDescriptorWire> for CameraDescriptor {
-    type Error = CameraContractError;
-
-    fn try_from(wire: CameraDescriptorWire) -> Result<Self, Self::Error> {
-        if wire.schema_version != CAMERA_CONTRACT_SCHEMA_VERSION {
-            return Err(CameraContractError::UnsupportedSchemaVersion(
-                wire.schema_version,
-            ));
-        }
-        match wire.identity_strength {
-            IdentityStrength::Ambiguous => {}
-        }
-        Ok(Self::new(
-            wire.backend,
-            PhysicalCameraId::try_from(wire.physical_id)?,
-            CameraInstanceId::new(wire.camera_instance_id)?,
-            CameraGeneration::new(wire.generation)?,
-            CameraCapabilities::try_from(wire.capabilities)?,
-        ))
-    }
-}
-
-/// Per-frame evidence emitted by a capture backend.
-///
-/// This structure records what a producer claims for one frame; it does not
-/// authenticate that producer or prove hardware synchronization/illumination.
-/// Security-sensitive consumers must bind it to a trusted backend session and
-/// a currently qualified camera profile before treating any field as evidence.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct FrameMetadata {
-    schema_version: u32,
-    camera_instance_id: CameraInstanceId,
-    generation: CameraGeneration,
-    stream_role: StreamRole,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    sequence: Option<u64>,
-    synchronization: SynchronizationProvenance,
-    illumination: IlluminationProvenance,
-}
-
-impl FrameMetadata {
-    /// Construct coherent metadata from explicit backend evidence.
-    ///
-    /// # Errors
-    ///
-    /// Rejects active-IR provenance on a non-IR frame.
-    pub fn new(
-        camera_instance_id: CameraInstanceId,
-        generation: CameraGeneration,
-        stream_role: StreamRole,
-        sequence: Option<u64>,
-        synchronization: SynchronizationProvenance,
-        illumination: IlluminationProvenance,
-    ) -> Result<Self, CameraContractError> {
-        if matches!(illumination, IlluminationProvenance::ActiveIr)
-            && matches!(stream_role, StreamRole::Rgb)
-        {
-            return Err(CameraContractError::ActiveIrRequiresIrStream);
-        }
-        Ok(Self {
-            schema_version: CAMERA_CONTRACT_SCHEMA_VERSION,
-            camera_instance_id,
-            generation,
-            stream_role,
-            sequence,
-            synchronization,
-            illumination,
-        })
-    }
-
-    /// Parse one bounded schema-v1 frame metadata value.
-    ///
-    /// # Errors
-    ///
-    /// Rejects oversized/malformed input, unsupported versions, unknown fields
-    /// or enum variants, invalid instance/generation values, and contradictory
-    /// role/illumination evidence.
-    pub fn from_json(input: &str) -> Result<Self, CameraContractReadError> {
-        check_input_size(input)?;
-        require_supported_version(input)?;
-        let wire: FrameMetadataWire = serde_json::from_str(input)?;
-        Self::try_from(wire).map_err(CameraContractReadError::Invalid)
-    }
-
-    /// Camera-incarnation scope for the generation and sequence.
-    #[must_use]
-    pub const fn camera_instance_id(&self) -> &CameraInstanceId {
-        &self.camera_instance_id
-    }
-
-    /// Camera generation that produced the frame.
-    #[must_use]
-    pub const fn generation(&self) -> CameraGeneration {
-        self.generation
-    }
-
-    /// Logical stream role.
-    #[must_use]
-    pub const fn stream_role(&self) -> StreamRole {
-        self.stream_role
-    }
-
-    /// Backend sequence number, when available.
-    #[must_use]
-    pub const fn sequence(&self) -> Option<u64> {
-        self.sequence
-    }
-
-    /// Proven synchronization relationship.
-    #[must_use]
-    pub const fn synchronization(&self) -> SynchronizationProvenance {
-        self.synchronization
-    }
-
-    /// Per-frame illumination evidence.
-    #[must_use]
-    pub const fn illumination(&self) -> IlluminationProvenance {
-        self.illumination
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FrameMetadataWire {
-    schema_version: u32,
-    camera_instance_id: String,
-    generation: u64,
-    stream_role: StreamRole,
-    #[serde(default)]
-    sequence: Option<u64>,
-    #[serde(default)]
-    synchronization: SynchronizationProvenance,
-    #[serde(default)]
-    illumination: IlluminationProvenance,
-}
-
-impl TryFrom<FrameMetadataWire> for FrameMetadata {
-    type Error = CameraContractError;
-
-    fn try_from(wire: FrameMetadataWire) -> Result<Self, Self::Error> {
-        if wire.schema_version != CAMERA_CONTRACT_SCHEMA_VERSION {
-            return Err(CameraContractError::UnsupportedSchemaVersion(
-                wire.schema_version,
-            ));
-        }
-        Self::new(
-            CameraInstanceId::new(wire.camera_instance_id)?,
-            CameraGeneration::new(wire.generation)?,
-            wire.stream_role,
-            wire.sequence,
-            wire.synchronization,
-            wire.illumination,
-        )
     }
 }
 
@@ -648,41 +420,10 @@ fn reject_duplicates<T: Copy + Ord>(
     Ok(())
 }
 
-#[derive(Deserialize)]
-struct SchemaHeader {
-    schema_version: u32,
-}
-
-fn check_input_size(input: &str) -> Result<(), CameraContractReadError> {
-    if input.len() > MAX_CAMERA_CONTRACT_BYTES {
-        return Err(CameraContractReadError::Invalid(
-            CameraContractError::InputTooLarge {
-                actual: input.len(),
-                maximum: MAX_CAMERA_CONTRACT_BYTES,
-            },
-        ));
-    }
-    Ok(())
-}
-
-fn require_supported_version(input: &str) -> Result<(), CameraContractReadError> {
-    let header: SchemaHeader = serde_json::from_str(input)?;
-    if header.schema_version != CAMERA_CONTRACT_SCHEMA_VERSION {
-        return Err(CameraContractReadError::Invalid(
-            CameraContractError::UnsupportedSchemaVersion(header.schema_version),
-        ));
-    }
-    Ok(())
-}
-
 /// Semantic camera-contract validation error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CameraContractError {
-    /// Input exceeded the documented parser ceiling.
-    InputTooLarge { actual: usize, maximum: usize },
-    /// Exact schema version is not supported.
-    UnsupportedSchemaVersion(u32),
     /// Sysfs topology path is not in canonical `/devices/...` form.
     InvalidTopologyPath,
     /// A present serial was empty.
@@ -708,14 +449,6 @@ pub enum CameraContractError {
 impl fmt::Display for CameraContractError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InputTooLarge { actual, maximum } => write!(
-                formatter,
-                "camera contract is {actual} bytes; maximum is {maximum} bytes"
-            ),
-            Self::UnsupportedSchemaVersion(version) => write!(
-                formatter,
-                "unsupported camera contract schema version {version}"
-            ),
             Self::InvalidTopologyPath => formatter
                 .write_str("camera topology path must be canonical ASCII /devices/... form"),
             Self::EmptySerial => formatter.write_str("camera serial is empty"),
@@ -745,37 +478,3 @@ impl fmt::Display for CameraContractError {
 }
 
 impl std::error::Error for CameraContractError {}
-
-/// Error returned while decoding a serialized camera contract.
-#[derive(Debug)]
-#[non_exhaustive]
-pub enum CameraContractReadError {
-    /// JSON syntax, type, duplicate-field, or unknown-field error.
-    Malformed(serde_json::Error),
-    /// Well-formed JSON that violated a semantic contract rule.
-    Invalid(CameraContractError),
-}
-
-impl fmt::Display for CameraContractReadError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Malformed(error) => write!(formatter, "malformed camera contract: {error}"),
-            Self::Invalid(error) => error.fmt(formatter),
-        }
-    }
-}
-
-impl std::error::Error for CameraContractReadError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Malformed(error) => Some(error),
-            Self::Invalid(error) => Some(error),
-        }
-    }
-}
-
-impl From<serde_json::Error> for CameraContractReadError {
-    fn from(error: serde_json::Error) -> Self {
-        Self::Malformed(error)
-    }
-}

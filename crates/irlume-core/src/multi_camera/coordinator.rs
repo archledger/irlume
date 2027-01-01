@@ -7,11 +7,12 @@
 //! journal resolution, view composition, attempt pinning, and the
 //! serialized grant-boundary check.
 //!
-//! Lifecycle: [`SecondaryAuthContext::pin`] loads and resolves both
-//! stores, composes the camera-scoped views, verifies the requested group
-//! is ACTIVE for the live pair, and records the pinned state. Capture and
-//! matching then read ONLY the group's scoped view. Before any grant
-//! decision, the daemon calls [`SecondaryAuthContext::boundary_check_now`], which re-reads BOTH
+//! Lifecycle: [`SecondaryAuthContext::pin_with_primary_snapshot`] loads and
+//! resolves the secondary store against the request's loaded primary snapshot,
+//! composes the camera-scoped views, verifies the requested group is ACTIVE
+//! for the live pair, and records the pinned state. Capture and matching then
+//! read ONLY the group's scoped view. Before any grant decision, the daemon
+//! calls [`SecondaryAuthContext::boundary_check_now`], which re-reads BOTH
 //! stores at the boundary (never a cached descriptor) and applies
 //! [`grant_boundary_check_bound`].
 //!
@@ -85,23 +86,20 @@ pub struct SecondaryAuthContext {
 }
 
 impl SecondaryAuthContext {
-    /// Pins an attempt on the secondary group matching the live pair.
-    /// Resolves any leftover commit journal first (recover-forward), then
-    /// loads both stores, composes the views, and requires the live pair
-    /// to resolve to an ACTIVE secondary group - ambiguous or inactive
-    /// states refuse (§2: never select a group by its biometric score).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PinError`] when the stores are unusable or no active
-    /// group matches the live pair.
-    pub fn pin(
+    /// Test-only helper: pins an attempt on the secondary group matching the
+    /// live pair for an explicit authenticating `user`, verifying
+    /// `secondary.owner == user` before trusting the store. Production uses
+    /// [`Self::pin_with_primary_snapshot`].
+    #[cfg(test)]
+    fn pin_for_user(
+        user: &str,
         secondary_path: &Path,
         primary_path: &Path,
         live_rgb: Option<&str>,
         live_ir: Option<&str>,
     ) -> Result<Self, PinError> {
-        Self::pin_with_source(
+        Self::pin_for_user_with_source(
+            user,
             secondary_path,
             primary_path,
             live_rgb,
@@ -110,14 +108,11 @@ impl SecondaryAuthContext {
         )
     }
 
-    /// [`Self::pin`] lending the request's template key to both store reads
-    /// (ADR-0025): the encrypted secondary and the primary re-load borrow
-    /// the key the request already unsealed, or have the source unseal once.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::pin`].
-    pub fn pin_with_source(
+    /// Test-only helper lending `keys` to both store reads while enforcing
+    /// explicit `secondary.owner == user`.
+    #[cfg(test)]
+    fn pin_for_user_with_source(
+        user: &str,
         secondary_path: &Path,
         primary_path: &Path,
         live_rgb: Option<&str>,
@@ -131,19 +126,19 @@ impl SecondaryAuthContext {
                     .ok_or_else(|| super::SecondaryStoreError::Io("secondary store absent".into()))
             })
             .map_err(|error| PinError::Secondary(error.to_string()))?;
+        if secondary.owner != user {
+            return Err(PinError::Secondary(
+                "secondary store names another account".into(),
+            ));
+        }
         let primary_bytes = std::fs::read(primary_path)
             .map_err(|error| PinError::Secondary(format!("primary unreadable: {error}")))?;
-        // Parse through the SAME loader authentication uses: legacy-format
-        // primaries migrate in memory and TPM-sealed envelopes decrypt here
-        // under the borrowed key. A raw serde parse of the bytes would
-        // silently refuse every legacy or encrypted account's secondary
-        // cameras.
-        let primary = crate::storage::load_path_with_source(&secondary.owner, primary_path, keys)
+        let primary = crate::storage::load_path_with_source(user, primary_path, keys)
             .map_err(|error| PinError::Secondary(format!("primary unloadable: {error}")))?
             .ok_or_else(|| PinError::Secondary("primary absent".into()))?;
         Self::pin_loaded_ordinary(
             StrictPinStores {
-                user: &secondary.owner,
+                user,
                 secondary_path,
                 primary_path,
             },
@@ -1007,7 +1002,8 @@ mod integration {
             ));
         }
         assert!(matches!(
-            SecondaryAuthContext::pin_with_source(
+            SecondaryAuthContext::pin_for_user_with_source(
+                "alice",
                 &secondary_path,
                 &primary_path,
                 Some(&key.rgb.identity),
@@ -1208,7 +1204,8 @@ mod integration {
         };
         let (secondary_path, primary_path) = enroll_binding(&rig, &pair, None);
         let mut keys = counting_source(None);
-        let context = SecondaryAuthContext::pin_with_source(
+        let context = SecondaryAuthContext::pin_for_user_with_source(
+            "alice",
             &secondary_path,
             &primary_path,
             Some("any-rgb"),
@@ -1467,7 +1464,8 @@ mod integration {
         let (secondary_path, primary_path, rgb, ir) =
             enroll_encrypted_pair(&rig, Some(&key), Some(&key));
         let mut keys = counting_source(Some(key.to_vec()));
-        let context = SecondaryAuthContext::pin_with_source(
+        let context = SecondaryAuthContext::pin_for_user_with_source(
+            "alice",
             &secondary_path,
             &primary_path,
             Some(&rgb),
@@ -1488,7 +1486,8 @@ mod integration {
 
         let mut adopted = counting_source(None);
         adopted.adopt("alice", Some(zeroize::Zeroizing::new(key.to_vec())));
-        let context = SecondaryAuthContext::pin_with_source(
+        let context = SecondaryAuthContext::pin_for_user_with_source(
+            "alice",
             &secondary_path,
             &primary_path,
             Some(&rgb),
@@ -1515,7 +1514,8 @@ mod integration {
         let key = crate::crypto::generate_key();
         let (secondary_path, primary_path, rgb, ir) = enroll_encrypted_pair(&rig, None, Some(&key));
         let mut keys = counting_source(Some(key.to_vec()));
-        let context = SecondaryAuthContext::pin_with_source(
+        let context = SecondaryAuthContext::pin_for_user_with_source(
+            "alice",
             &secondary_path,
             &primary_path,
             Some(&rgb),
@@ -1537,7 +1537,8 @@ mod integration {
         let rig = Rig::new("plain");
         let (secondary_path, primary_path, rgb, ir) = enroll_encrypted_pair(&rig, None, None);
         let mut keys = counting_source(None);
-        let context = SecondaryAuthContext::pin_with_source(
+        let context = SecondaryAuthContext::pin_for_user_with_source(
+            "alice",
             &secondary_path,
             &primary_path,
             Some(&rgb),
@@ -1553,9 +1554,8 @@ mod integration {
         assert!(!keys.holds_key());
     }
 
-    /// A secondary store that decrypts under the request's key but declares
-    /// another owner cannot borrow that key for the owner's primary: the pin
-    /// fails closed instead of activating a group across accounts.
+    /// A secondary store that declares another owner fails closed before
+    /// reading the primary, for both encrypted and plaintext stores.
     #[test]
     fn a_secondary_naming_another_owner_cannot_borrow_the_request_key() {
         let rig = Rig::new("owner");
@@ -1572,7 +1572,8 @@ mod integration {
             assert_eq!(user, "alice", "only the path's account may unseal");
             Ok(Some(zeroize::Zeroizing::new(key.to_vec())))
         });
-        let pinned = SecondaryAuthContext::pin_with_source(
+        let pinned = SecondaryAuthContext::pin_for_user_with_source(
+            "alice",
             &secondary_path,
             &primary_path,
             Some(&rgb),
@@ -1580,10 +1581,34 @@ mod integration {
             &mut keys,
         );
         assert!(
-            matches!(pinned, Err(PinError::Secondary(ref reason)) if reason.contains("mallory")),
+            matches!(pinned, Err(PinError::Secondary(ref reason)) if reason.contains("another account")),
             "{pinned:?}"
         );
         assert_eq!(keys.unseals(), 1);
+
+        // Plaintext secondary with a wrong owner also fails closed without
+        // trusting `secondary.owner`.
+        let plain_rig = Rig::new("owner-plain");
+        let (plain_sec, plain_pri, plain_rgb, plain_ir) =
+            enroll_encrypted_pair(&plain_rig, None, None);
+        let mut plain_store = super::super::load_secondary_with_key(&plain_sec, None)
+            .expect("read")
+            .expect("present");
+        plain_store.owner = "mallory".into();
+        super::super::save_secondary_with_key(&plain_sec, &plain_store, None).expect("rewrite");
+        let mut no_keys = counting_source(None);
+        let plain_pinned = SecondaryAuthContext::pin_for_user_with_source(
+            "alice",
+            &plain_sec,
+            &plain_pri,
+            Some(&plain_rgb),
+            Some(&plain_ir),
+            &mut no_keys,
+        );
+        assert!(
+            matches!(plain_pinned, Err(PinError::Secondary(ref reason)) if reason.contains("another account")),
+            "{plain_pinned:?}"
+        );
     }
 
     /// An encrypted store with no lendable key (no TPM) fails closed at the
@@ -1595,7 +1620,8 @@ mod integration {
         let (secondary_path, primary_path, rgb, ir) =
             enroll_encrypted_pair(&rig, Some(&key), Some(&key));
         let mut none = counting_source(None);
-        assert!(SecondaryAuthContext::pin_with_source(
+        assert!(SecondaryAuthContext::pin_for_user_with_source(
+            "alice",
             &secondary_path,
             &primary_path,
             Some(&rgb),
@@ -1605,7 +1631,8 @@ mod integration {
         .is_err());
 
         let mut keys = counting_source(Some(key.to_vec()));
-        let context = SecondaryAuthContext::pin_with_source(
+        let context = SecondaryAuthContext::pin_for_user_with_source(
+            "alice",
             &secondary_path,
             &primary_path,
             Some(&rgb),
@@ -1633,7 +1660,8 @@ mod integration {
     fn the_full_attempt_story_pins_reads_and_grants() {
         let rig = Rig::new("story");
         let (rgb, ir) = rig.enroll_pair("3443:c803", "3443:c803");
-        let context = SecondaryAuthContext::pin(
+        let context = SecondaryAuthContext::pin_for_user(
+            "alice",
             &rig.secondary_path(),
             &rig.primary_path(),
             Some(&rgb),
@@ -1681,7 +1709,8 @@ mod integration {
             last_consumed_authorization_id: None,
         };
         publish_with_intent_key(&rig.secondary_path(), &store, &digest, None).expect("publish");
-        let context = SecondaryAuthContext::pin(
+        let context = SecondaryAuthContext::pin_for_user(
+            "alice",
             &rig.secondary_path(),
             &rig.primary_path(),
             Some("3443:c803"),
@@ -1723,7 +1752,8 @@ mod integration {
             last_consumed_authorization_id: None,
         };
         publish_with_intent_key(&rig.secondary_path(), &store, &digest, None).expect("publish");
-        let refused = SecondaryAuthContext::pin(
+        let refused = SecondaryAuthContext::pin_for_user(
+            "no-such-key-user",
             &rig.secondary_path(),
             &rig.primary_path(),
             Some("3443:c803"),
@@ -1741,7 +1771,8 @@ mod integration {
         let rig = Rig::new("hybrid");
         let (rgb, _) = rig.enroll_pair("3443:c803", "3443:c803");
         // RGB from the enrolled desk group, IR from some other camera.
-        let error = SecondaryAuthContext::pin(
+        let error = SecondaryAuthContext::pin_for_user(
+            "alice",
             &rig.secondary_path(),
             &rig.primary_path(),
             Some(&rgb),
@@ -1755,7 +1786,8 @@ mod integration {
     fn a_legacy_primary_rewrite_mid_attempt_refuses_at_the_boundary() {
         let rig = Rig::new("rewrite");
         let (rgb, ir) = rig.enroll_pair("3443:c803", "3443:c803");
-        let context = SecondaryAuthContext::pin(
+        let context = SecondaryAuthContext::pin_for_user(
+            "alice",
             &rig.secondary_path(),
             &rig.primary_path(),
             Some(&rgb),
@@ -1786,7 +1818,8 @@ mod integration {
     fn revocation_by_publication_refuses_and_replays_cannot_reauthories() {
         let rig = Rig::new("revoke");
         let (rgb, ir) = rig.enroll_pair("3443:c803", "3443:c803");
-        let context = SecondaryAuthContext::pin(
+        let context = SecondaryAuthContext::pin_for_user(
+            "alice",
             &rig.secondary_path(),
             &rig.primary_path(),
             Some(&rgb),
@@ -1845,7 +1878,8 @@ mod integration {
         publish_with_intent_key(&rig.secondary_path(), &bumped, &digest, None)
             .expect("clean publish");
         // pin resolves cleanly (nothing pending) and sees generation 2.
-        let context = SecondaryAuthContext::pin(
+        let context = SecondaryAuthContext::pin_for_user(
+            "alice",
             &rig.secondary_path(),
             &rig.primary_path(),
             Some(&rgb),
@@ -1864,7 +1898,8 @@ mod integration {
         let rig = Rig::new("absent");
         let (_, _) = rig.enroll_pair("3443:c803", "3443:c803");
         std::fs::remove_file(rig.secondary_path()).expect("remove secondary");
-        let error = SecondaryAuthContext::pin(
+        let error = SecondaryAuthContext::pin_for_user(
+            "alice",
             &rig.secondary_path(),
             &rig.primary_path(),
             Some("3443:c803"),

@@ -5,8 +5,10 @@
 
 use crate::frame_interval::gcd;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 /// Record shape understood by this build. Unknown versions authorize nothing.
 pub const SCHEMA_VERSION: u32 = 2;
@@ -1518,110 +1520,115 @@ impl QualificationStore {
     ///
     /// Used before automatically preferring uncompressed `NV12` on USB 2.0 so
     /// a camera already qualified under `YUYV` never suffers a `ContextChanged`
-    /// demotion (ADR-0007). A missing store directory (`NotFound`) or a
-    /// completed scan with no match returns `false`; unreadable store or
-    /// candidate I/O errors (`EACCES`, `ENOTDIR`, entry/read errors) and
-    /// capped scans fail safe returning `true` to preserve `YUYV`.
+    /// demotion (ADR-0007). Clean scans are cached in memory per directory
+    /// identity/mtime/ctime and invalidated on store writes so steady-state
+    /// camera opens do one `stat` instead of parsing up to 64 JSON files. A
+    /// missing store directory (`NotFound`) or a completed scan with no match
+    /// returns `false`; unreadable store or candidate I/O errors (`EACCES`,
+    /// `ENOTDIR`, entry/read errors) and capped scans fail safe returning
+    /// `true` to preserve `YUYV`.
+    ///
+    /// Clean scans are keyed by directory identity (`(dev, ino)` on Unix) and
+    /// `(dev, ino, mtime, ctime)` stamp, invalidated on every
+    /// [`Self::save_attempt`] / [`Self::replace_attempt`] publication via
+    /// per-directory in-flight scan tracking (preventing stale write-back even
+    /// at full cache capacity or across symlink aliases without cross-directory
+    /// interference). This cache relies on atomic-rename publication rather
+    /// than out-of-process in-place overwrites of existing record files.
     #[must_use]
     pub(crate) fn has_concurrent_qualification_for_rgb_fourcc(
         &self,
         context: &crate::uvc_descriptor::FdCameraContext,
         fourcc: [u8; 4],
     ) -> bool {
-        #[cfg(unix)]
-        use std::os::unix::fs::OpenOptionsExt as _;
-
-        const MAX_SCAN_ENTRIES: usize = 256;
-        const MAX_SCAN_RECORDS: usize = 64;
-
-        let Ok(wanted_fourcc) = std::str::from_utf8(&fourcc) else {
+        if std::str::from_utf8(&fourcc).is_err() {
             return false;
-        };
-        let entries = match std::fs::read_dir(&self.dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+        }
+        let meta = match std::fs::metadata(&self.dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                invalidate_concurrent_rgb_cache(&self.dir);
+                return false;
+            }
             Err(_) => {
                 // Fail safe: an unreadable store directory cannot prove no
                 // matching YUYV qualification exists, so preserve YUYV.
                 return true;
             }
         };
-        let fingerprint = context.identity.descriptor_fingerprint();
-        let mut seen_entries = 0usize;
-        let mut scanned_records = 0usize;
-        for entry_res in entries {
-            let Ok(entry) = entry_res else {
-                return true;
-            };
-            seen_entries += 1;
-            if seen_entries > MAX_SCAN_ENTRIES {
-                // Fail safe: a capped scan cannot prove no matching YUYV
-                // qualification exists, so preserve YUYV rather than risking
-                // ContextChanged demotion.
-                return true;
-            }
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-                continue;
-            }
-            if scanned_records >= MAX_SCAN_RECORDS {
-                return true;
-            }
-            scanned_records += 1;
-
-            let mut options = std::fs::OpenOptions::new();
-            options.read(true);
-            #[cfg(unix)]
-            options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK);
-            let Ok(file) = options.open(&path) else {
-                return true;
-            };
-            let Ok(meta) = file.metadata() else {
-                return true;
-            };
-            if !meta.is_file() {
-                continue;
-            }
-            let mut body = Vec::new();
-            if file
-                .take((MAX_RECORD_BYTES + 1) as u64)
-                .read_to_end(&mut body)
-                .is_err()
-            {
-                return true;
-            }
-            if body.len() > MAX_RECORD_BYTES {
-                continue;
-            }
-            let Ok(record) = CaptureQualificationRecord::from_json(&body) else {
-                continue;
-            };
-            let Some(authoritative) = record.authoritative() else {
-                continue;
-            };
-            if *authoritative.outcome() != AttemptOutcome::ConcurrentQualified {
-                continue;
-            }
-            let qctx = authoritative.context();
-            let rgb = qctx.rgb_endpoint();
-            let conn = &rgb.connection;
-            if rgb.role == QualifiedStreamRole::Rgb
-                && rgb.vid == context.identity.vid
-                && rgb.pid == context.identity.pid
-                && rgb.serial == context.identity.serial
-                && rgb.interface_number == context.identity.interface_number
-                && rgb.usb_devpath == context.identity.usb_devpath
-                && rgb.descriptor_sha256 == fingerprint
-                && conn.controller_path == context.connection.controller_devpath
-                && conn.speed_millimbps == context.connection.speed_millimbps
-                && conn.driver == context.connection.driver
-                && conn.backend == "uvc-v4l2"
-                && qctx.rgb_stream().accepted().fourcc == wanted_fourcc
-            {
-                return true;
-            }
+        if !meta.is_dir() {
+            invalidate_concurrent_rgb_cache(&self.dir);
+            return true;
         }
-        false
+        let dir_key = CacheDirKey::from_metadata(&self.dir, &meta);
+        let stamp = DirStamp::from_metadata(&meta);
+        let fingerprint = context.identity.descriptor_fingerprint();
+        let mut scan_guard = {
+            let mut cache = concurrent_rgb_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(result) = cache
+                .entries
+                .get(&dir_key)
+                .filter(|entry| entry.stamp == stamp)
+                .map(|entry| entry.result.clone())
+            {
+                return result.matches(context, &fingerprint, fourcc);
+            }
+            let scan_id = cache.next_scan_id;
+            cache.next_scan_id = cache.next_scan_id.wrapping_add(1);
+            cache.in_flight.insert(
+                scan_id,
+                InFlightScan {
+                    key: dir_key.clone(),
+                    path: self.dir.clone(),
+                    invalidated: false,
+                },
+            );
+            InFlightScanGuard {
+                id: scan_id,
+                active: true,
+            }
+        };
+
+        let scanned = match scan_concurrent_rgb_dir(&self.dir) {
+            ScanDirOutcome::NotFound => {
+                invalidate_concurrent_rgb_cache(&self.dir);
+                return false;
+            }
+            ScanDirOutcome::IoError => return true,
+            ScanDirOutcome::Complete(result) => result,
+        };
+        let stamp_unchanged = std::fs::metadata(&self.dir)
+            .ok()
+            .filter(|after| after.is_dir())
+            .is_some_and(|after| {
+                CacheDirKey::from_metadata(&self.dir, &after) == dir_key
+                    && DirStamp::from_metadata(&after) == stamp
+            });
+        let mut cache = concurrent_rgb_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let invalidated = scan_guard.finish(&mut cache);
+        if stamp_unchanged && !invalidated {
+            if cache.entries.len() >= MAX_CACHED_QUALIFICATION_DIRS
+                && !cache.entries.contains_key(&dir_key)
+            {
+                if let Some(evict_key) = cache.entries.keys().find(|k| *k != &dir_key).cloned() {
+                    cache.entries.remove(&evict_key);
+                }
+            }
+            cache.entries.insert(
+                dir_key,
+                CachedDirScan {
+                    path: self.dir.clone(),
+                    stamp,
+                    result: scanned.clone(),
+                },
+            );
+        }
+        drop(cache);
+        scanned.matches(context, &fingerprint, fourcc)
     }
 
     /// The production machine-state store.
@@ -1765,7 +1772,9 @@ impl QualificationStore {
         if body.len() > MAX_RECORD_BYTES {
             return Err(QualificationError::RecordTooLarge.into());
         }
-        match publish(&path, &body)? {
+        let published = publish(&path, &body);
+        invalidate_concurrent_rgb_cache(&self.dir);
+        match published? {
             irlume_common::AtomicWrite::Durable => Ok(record),
             irlume_common::AtomicWrite::VisibleNotDurable(error) => Err(
                 QualificationStoreError::VisibleNotDurable(format!("{}: {error}", path.display())),
@@ -1792,6 +1801,326 @@ impl QualificationStore {
     fn record_path_for_test(&self, context: &QualificationContext) -> PathBuf {
         self.record_path(context)
     }
+}
+
+const MAX_CACHED_QUALIFICATION_DIRS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mtime_sec: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(not(unix))]
+    modified: Option<std::time::SystemTime>,
+}
+
+impl DirStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                mtime_sec: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+                ctime_sec: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedConcurrentRgbEntry {
+    vid: u16,
+    pid: u16,
+    serial: Option<String>,
+    interface_number: u8,
+    usb_devpath: String,
+    descriptor_sha256: String,
+    controller_path: String,
+    speed_millimbps: u64,
+    driver: String,
+    accepted_fourcc: [u8; 4],
+}
+
+impl CachedConcurrentRgbEntry {
+    fn matches(
+        &self,
+        context: &crate::uvc_descriptor::FdCameraContext,
+        fingerprint: &str,
+        wanted_fourcc: [u8; 4],
+    ) -> bool {
+        self.vid == context.identity.vid
+            && self.pid == context.identity.pid
+            && self.serial == context.identity.serial
+            && self.interface_number == context.identity.interface_number
+            && self.usb_devpath == context.identity.usb_devpath
+            && self.descriptor_sha256 == fingerprint
+            && self.controller_path == context.connection.controller_devpath
+            && self.speed_millimbps == context.connection.speed_millimbps
+            && self.driver == context.connection.driver
+            && self.accepted_fourcc == wanted_fourcc
+    }
+}
+
+#[derive(Clone, Debug)]
+enum CachedScanResult {
+    Entries(Vec<CachedConcurrentRgbEntry>),
+    Capped,
+}
+
+impl CachedScanResult {
+    fn matches(
+        &self,
+        context: &crate::uvc_descriptor::FdCameraContext,
+        fingerprint: &str,
+        wanted_fourcc: [u8; 4],
+    ) -> bool {
+        match self {
+            Self::Capped => true,
+            Self::Entries(entries) => entries
+                .iter()
+                .any(|entry| entry.matches(context, fingerprint, wanted_fourcc)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CacheDirKey {
+    #[cfg(unix)]
+    Unix { dev: u64, ino: u64 },
+    #[cfg(not(unix))]
+    Path(PathBuf),
+}
+
+impl CacheDirKey {
+    fn from_metadata(dir: &Path, meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            let _ = dir;
+            use std::os::unix::fs::MetadataExt as _;
+            Self::Unix {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            Self::Path(dir.to_path_buf())
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CachedDirScan {
+    path: PathBuf,
+    stamp: DirStamp,
+    result: CachedScanResult,
+}
+
+struct InFlightScan {
+    key: CacheDirKey,
+    path: PathBuf,
+    invalidated: bool,
+}
+
+struct InFlightScanGuard {
+    id: u64,
+    active: bool,
+}
+
+impl InFlightScanGuard {
+    fn finish(&mut self, cache: &mut ConcurrentRgbCache) -> bool {
+        self.active = false;
+        cache
+            .in_flight
+            .remove(&self.id)
+            .is_none_or(|scan| scan.invalidated)
+    }
+}
+
+impl Drop for InFlightScanGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let mut cache = concurrent_rgb_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.in_flight.remove(&self.id);
+        }
+    }
+}
+
+#[derive(Default)]
+struct ConcurrentRgbCache {
+    next_scan_id: u64,
+    in_flight: HashMap<u64, InFlightScan>,
+    entries: HashMap<CacheDirKey, CachedDirScan>,
+}
+
+enum ScanDirOutcome {
+    NotFound,
+    IoError,
+    Complete(CachedScanResult),
+}
+
+static CONCURRENT_RGB_CACHE: OnceLock<Mutex<ConcurrentRgbCache>> = OnceLock::new();
+
+#[cfg(test)]
+static CONCURRENT_RGB_SCAN_COUNTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+
+fn concurrent_rgb_cache() -> &'static Mutex<ConcurrentRgbCache> {
+    CONCURRENT_RGB_CACHE.get_or_init(|| Mutex::new(ConcurrentRgbCache::default()))
+}
+
+fn invalidate_concurrent_rgb_cache(dir: &Path) {
+    let dir_key = std::fs::metadata(dir)
+        .ok()
+        .map(|meta| CacheDirKey::from_metadata(dir, &meta));
+    let mut cache = concurrent_rgb_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(ref key) = dir_key {
+        cache.entries.remove(key);
+    }
+    cache.entries.retain(|_, entry| entry.path != dir);
+    for scan in cache.in_flight.values_mut() {
+        if dir_key.is_none() || Some(&scan.key) == dir_key.as_ref() || scan.path == dir {
+            scan.invalidated = true;
+        }
+    }
+}
+
+#[cfg(test)]
+fn concurrent_rgb_scan_count(dir: &Path) -> usize {
+    CONCURRENT_RGB_SCAN_COUNTS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(dir)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn scan_concurrent_rgb_dir(dir: &Path) -> ScanDirOutcome {
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    const MAX_SCAN_ENTRIES: usize = 256;
+    const MAX_SCAN_RECORDS: usize = 64;
+
+    #[cfg(test)]
+    {
+        let mut counts = CONCURRENT_RGB_SCAN_COUNTS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *counts.entry(dir.to_path_buf()).or_insert(0) += 1;
+    }
+
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return ScanDirOutcome::NotFound,
+        Err(_) => return ScanDirOutcome::IoError,
+    };
+    let mut matched = Vec::new();
+    let mut seen_entries = 0usize;
+    let mut scanned_records = 0usize;
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            return ScanDirOutcome::IoError;
+        };
+        seen_entries += 1;
+        if seen_entries > MAX_SCAN_ENTRIES {
+            // Fail safe: a capped scan cannot prove no matching YUYV
+            // qualification exists, so preserve YUYV rather than risking
+            // ContextChanged demotion.
+            return ScanDirOutcome::Complete(CachedScanResult::Capped);
+        }
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        if scanned_records >= MAX_SCAN_RECORDS {
+            return ScanDirOutcome::Complete(CachedScanResult::Capped);
+        }
+        scanned_records += 1;
+
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let Ok(file) = options.open(&path) else {
+            return ScanDirOutcome::IoError;
+        };
+        let Ok(meta) = file.metadata() else {
+            return ScanDirOutcome::IoError;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mut body = Vec::new();
+        if file
+            .take((MAX_RECORD_BYTES + 1) as u64)
+            .read_to_end(&mut body)
+            .is_err()
+        {
+            return ScanDirOutcome::IoError;
+        }
+        if body.len() > MAX_RECORD_BYTES {
+            continue;
+        }
+        let Ok(record) = CaptureQualificationRecord::from_json(&body) else {
+            continue;
+        };
+        let Some(authoritative) = record.authoritative() else {
+            continue;
+        };
+        if *authoritative.outcome() != AttemptOutcome::ConcurrentQualified {
+            continue;
+        }
+        let qctx = authoritative.context();
+        let rgb = qctx.rgb_endpoint();
+        let conn = &rgb.connection;
+        if rgb.role != QualifiedStreamRole::Rgb || conn.backend != "uvc-v4l2" {
+            continue;
+        }
+        let Ok(accepted_fourcc): Result<[u8; 4], _> =
+            qctx.rgb_stream().accepted().fourcc.as_bytes().try_into()
+        else {
+            continue;
+        };
+        matched.push(CachedConcurrentRgbEntry {
+            vid: rgb.vid,
+            pid: rgb.pid,
+            serial: rgb.serial.clone(),
+            interface_number: rgb.interface_number,
+            usb_devpath: rgb.usb_devpath.clone(),
+            descriptor_sha256: rgb.descriptor_sha256.clone(),
+            controller_path: conn.controller_path.clone(),
+            speed_millimbps: conn.speed_millimbps,
+            driver: conn.driver.clone(),
+            accepted_fourcc,
+        });
+    }
+    ScanDirOutcome::Complete(CachedScanResult::Entries(matched))
 }
 
 fn pair_filing_key(context: &QualificationContext) -> String {
@@ -3480,6 +3809,239 @@ mod tests {
         assert!(
             RequestedStream::new(640, 400, "    ".into(), ExactInterval::new(1, 30).unwrap())
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn has_concurrent_qualification_for_rgb_fourcc_caches_by_dir_stamp_and_invalidates_on_save() {
+        let dir = TempStore::new("preserve-yuyv-cache");
+        let store = dir.store();
+        let raw_desc = include_bytes!("../tests/fixtures/nexigo-3443-c803.descriptors").to_vec();
+        let fd_ctx = crate::uvc_descriptor::FdCameraContext {
+            identity: crate::uvc_descriptor::CameraIdentity {
+                vid: 0x3443,
+                pid: 0xc803,
+                active_configuration: 1,
+                interface_number: 0,
+                descriptors: raw_desc,
+                serial: None,
+                usb_devpath: "/devices/pci0000:00/0000:00:14.0/usb1/1-2".into(),
+            },
+            connection: crate::uvc_descriptor::UsbConnectionFacts {
+                controller_devpath: "/devices/pci0000:00/0000:00:14.0".into(),
+                speed_millimbps: 480_000,
+                driver: "uvcvideo".into(),
+            },
+        };
+        let make_ctx_for = |rgb_fourcc: &str| {
+            let rgb_ep = CameraEndpoint::new(
+                fd_ctx.identity.descriptor_fingerprint(),
+                0x3443,
+                0xc803,
+                None,
+                0,
+                "/devices/pci0000:00/0000:00:14.0/usb1/1-2".into(),
+                QualifiedStreamRole::Rgb,
+                ConnectionContext::new(
+                    "/devices/pci0000:00/0000:00:14.0".into(),
+                    480_000,
+                    "uvcvideo".into(),
+                    "uvc-v4l2".into(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let ir_ep = CameraEndpoint::new(
+                fd_ctx.identity.descriptor_fingerprint(),
+                0x3443,
+                0xc803,
+                None,
+                2,
+                "/devices/pci0000:00/0000:00:14.0/usb1/1-2".into(),
+                QualifiedStreamRole::Ir,
+                ConnectionContext::new(
+                    "/devices/pci0000:00/0000:00:14.0".into(),
+                    480_000,
+                    "uvcvideo".into(),
+                    "uvc-v4l2".into(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            QualificationContext::new(
+                rgb_ep,
+                ir_ep,
+                stream(QualifiedStreamRole::Rgb, rgb_fourcc, 480),
+                stream(QualifiedStreamRole::Ir, "GREY", 360),
+            )
+            .unwrap()
+        };
+
+        let conc_yuyv = QualificationAttempt::new(
+            1_786_944_001,
+            make_ctx_for("YUYV"),
+            arm(6),
+            arm(6),
+            false,
+            AttemptOutcome::ConcurrentQualified,
+            None,
+        )
+        .unwrap();
+        store.save_attempt(conc_yuyv, None).unwrap();
+
+        assert_eq!(concurrent_rgb_scan_count(&dir.path), 0);
+        assert!(store.has_concurrent_qualification_for_rgb_fourcc(&fd_ctx, *b"YUYV"));
+        assert_eq!(concurrent_rgb_scan_count(&dir.path), 1);
+
+        // Steady-state repeated queries (both matching and non-matching fourcc)
+        // hit the in-memory cache without rescanning or reparsing JSON files.
+        assert!(store.has_concurrent_qualification_for_rgb_fourcc(&fd_ctx, *b"YUYV"));
+        assert!(!store.has_concurrent_qualification_for_rgb_fourcc(&fd_ctx, *b"NV12"));
+        assert_eq!(concurrent_rgb_scan_count(&dir.path), 1);
+
+        // Same-millisecond save invalidates the cache immediately even if the
+        // coarse filesystem mtime tick has not advanced yet.
+        let conc_nv12 = QualificationAttempt::new(
+            1_786_944_002,
+            make_ctx_for("NV12"),
+            arm(6),
+            arm(6),
+            false,
+            AttemptOutcome::ConcurrentQualified,
+            None,
+        )
+        .unwrap();
+        store.save_attempt(conc_nv12, Some(1)).unwrap();
+
+        assert!(!store.has_concurrent_qualification_for_rgb_fourcc(&fd_ctx, *b"YUYV"));
+        assert_eq!(concurrent_rgb_scan_count(&dir.path), 2);
+        assert!(store.has_concurrent_qualification_for_rgb_fourcc(&fd_ctx, *b"NV12"));
+        assert_eq!(concurrent_rgb_scan_count(&dir.path), 2);
+
+        // Replacing the record via replace_attempt also invalidates the cache.
+        let conc_yuyv_again = QualificationAttempt::new(
+            1_786_944_003,
+            make_ctx_for("YUYV"),
+            arm(6),
+            arm(6),
+            false,
+            AttemptOutcome::ConcurrentQualified,
+            None,
+        )
+        .unwrap();
+        store.replace_attempt(conc_yuyv_again).unwrap();
+        assert!(store.has_concurrent_qualification_for_rgb_fourcc(&fd_ctx, *b"YUYV"));
+        assert_eq!(concurrent_rgb_scan_count(&dir.path), 3);
+
+        // Symlink alias to the same directory shares the `(dev, ino)` key and
+        // invalidates cleanly when written through the alias.
+        #[cfg(unix)]
+        {
+            let alias_root = TempStore::new("concurrent-rgb-cache-alias");
+            let alias_dir = alias_root.path.join("link");
+            std::os::unix::fs::symlink(&dir.path, &alias_dir).unwrap();
+            let alias_store = QualificationStore::at(alias_dir.clone());
+            assert!(alias_store.has_concurrent_qualification_for_rgb_fourcc(&fd_ctx, *b"YUYV"));
+            assert_eq!(concurrent_rgb_scan_count(&alias_dir), 0);
+
+            let conc_nv12_alias = QualificationAttempt::new(
+                1_786_944_004,
+                make_ctx_for("NV12"),
+                arm(6),
+                arm(6),
+                false,
+                AttemptOutcome::ConcurrentQualified,
+                None,
+            )
+            .unwrap();
+            alias_store.replace_attempt(conc_nv12_alias).unwrap();
+            assert!(!store.has_concurrent_qualification_for_rgb_fourcc(&fd_ctx, *b"YUYV"));
+            assert_eq!(concurrent_rgb_scan_count(&dir.path), 4);
+        }
+
+        // Invalidation marks matching in-flight scans as invalidated even when
+        // `entries` is already at `MAX_CACHED_QUALIFICATION_DIRS` capacity,
+        // while leaving unrelated directories' in-flight scans untouched.
+        let unseen = TempStore::new("concurrent-rgb-cache-at-cap");
+        let other = TempStore::new("concurrent-rgb-cache-unrelated");
+        let unseen_key =
+            CacheDirKey::from_metadata(&unseen.path, &std::fs::metadata(&unseen.path).unwrap());
+        let other_key =
+            CacheDirKey::from_metadata(&other.path, &std::fs::metadata(&other.path).unwrap());
+        let (unseen_scan_id, other_scan_id) = {
+            let mut cache = concurrent_rgb_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let filler_stamp = DirStamp::from_metadata(&std::fs::metadata(&dir.path).unwrap());
+            for idx in 0..MAX_CACHED_QUALIFICATION_DIRS {
+                #[cfg(unix)]
+                let key = CacheDirKey::Unix {
+                    dev: u64::MAX,
+                    ino: idx as u64,
+                };
+                #[cfg(not(unix))]
+                let key = CacheDirKey::Path(PathBuf::from(format!("/synthetic-cap-{idx}")));
+                cache.entries.insert(
+                    key,
+                    CachedDirScan {
+                        path: PathBuf::from(format!("/synthetic-cap-{idx}")),
+                        stamp: filler_stamp,
+                        result: CachedScanResult::Entries(Vec::new()),
+                    },
+                );
+            }
+            let id1 = cache.next_scan_id;
+            cache.next_scan_id = cache.next_scan_id.wrapping_add(1);
+            cache.in_flight.insert(
+                id1,
+                InFlightScan {
+                    key: unseen_key,
+                    path: unseen.path.clone(),
+                    invalidated: false,
+                },
+            );
+            let id2 = cache.next_scan_id;
+            cache.next_scan_id = cache.next_scan_id.wrapping_add(1);
+            cache.in_flight.insert(
+                id2,
+                InFlightScan {
+                    key: other_key,
+                    path: other.path.clone(),
+                    invalidated: false,
+                },
+            );
+            (id1, id2)
+        };
+        invalidate_concurrent_rgb_cache(&unseen.path);
+        let (unseen_invalidated, other_invalidated) = {
+            let mut cache = concurrent_rgb_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            #[cfg(unix)]
+            cache
+                .entries
+                .retain(|key, _| !matches!(key, CacheDirKey::Unix { dev, .. } if *dev == u64::MAX));
+            #[cfg(not(unix))]
+            cache
+                .entries
+                .retain(|_, entry| !entry.path.starts_with("/synthetic-cap-"));
+            let a = cache
+                .in_flight
+                .remove(&unseen_scan_id)
+                .is_some_and(|s| s.invalidated);
+            let b = cache
+                .in_flight
+                .remove(&other_scan_id)
+                .is_none_or(|s| s.invalidated);
+            (a, b)
+        };
+        assert!(
+            unseen_invalidated,
+            "invalidation must mark matching in-flight scan even at cache capacity"
+        );
+        assert!(
+            !other_invalidated,
+            "invalidation of one directory must not disrupt unrelated in-flight scans"
         );
     }
 }

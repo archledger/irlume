@@ -689,8 +689,12 @@ fn check_ordinary_group_publication_cancellation(use_stop: bool) {
                 now_unix: 1_000_300,
             },
             |path, next, digest| {
-                let prepared =
-                    irlume_core::multi_camera::commit::prepare_with_intent(path, next, digest)?;
+                let prepared = irlume_core::multi_camera::commit::prepare_in(
+                    irlume_core::backend_enrollment::EnrollmentStore::HYBRID,
+                    path,
+                    next,
+                    digest,
+                )?;
                 // Cancellation arrives after key/payload preparation, before
                 // the first recoverable publication intent can be written.
                 stopped.store(cancel && use_stop, Ordering::SeqCst);
@@ -1008,8 +1012,12 @@ fn guarded_group_publication_refuses_exact_primary_bytes_or_authorization_drift_
                 now_unix: 1_000_300,
             },
             |path, next, digest| {
-                let prepared =
-                    irlume_core::multi_camera::commit::prepare_with_intent(path, next, digest)?;
+                let prepared = irlume_core::multi_camera::commit::prepare_in(
+                    irlume_core::backend_enrollment::EnrollmentStore::HYBRID,
+                    path,
+                    next,
+                    digest,
+                )?;
                 prepared_called.set(true);
                 if drift == "after-prepare-bytes" {
                     rewrite();
@@ -1080,11 +1088,21 @@ fn guarded_group_publication_preserves_a_concurrent_secondary_write_after_prepar
             now_unix: 1_000_300,
         },
         |path, next, digest| {
-            let prepared =
-                irlume_core::multi_camera::commit::prepare_with_intent(path, next, digest)?;
+            let prepared = irlume_core::multi_camera::commit::prepare_in(
+                irlume_core::backend_enrollment::EnrollmentStore::HYBRID,
+                path,
+                next,
+                digest,
+            )?;
             // A real cooperative publisher completes while key preparation's
             // account lock is absent, before the final publication admission.
-            irlume_core::multi_camera::commit::publish_with_intent(path, &concurrent, digest)?;
+            irlume_core::multi_camera::commit::prepare_in(
+                irlume_core::backend_enrollment::EnrollmentStore::HYBRID,
+                path,
+                &concurrent,
+                digest,
+            )?
+            .publish()?;
             Ok(prepared)
         },
         |prepared| prepared.publish(),
@@ -1190,8 +1208,12 @@ fn guarded_group_publication_refuses_account_drift_after_preparation() {
             now_unix: 1_000_300,
         },
         |path, next, digest| {
-            let prepared =
-                irlume_core::multi_camera::commit::prepare_with_intent(path, next, digest)?;
+            let prepared = irlume_core::multi_camera::commit::prepare_in(
+                irlume_core::backend_enrollment::EnrollmentStore::HYBRID,
+                path,
+                next,
+                digest,
+            )?;
             *drift.borrow_mut() = Some(irlume_core::account::remember("pad-contract", 424242));
             Ok(prepared)
         },

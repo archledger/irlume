@@ -182,6 +182,30 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden camera measurement validation, batch deadlines, rate gating, census
+  probing, qualification caching, profile loading, multi-camera helpers,
+  legacy trace FourCC compatibility, and grouped/identify auth paths: fail
+  closed in `MeasurementRecord::evaluate_acceptance` on empty `rates` and reject
+  per-role `rounds_failed` exceeding `arm_failed_rounds` in
+  `MeasurementRecord::validate`; return `Error::DeadlineExpired` instead of
+  `Error::Hardware` on expired deadlines in `sequential_batch` and
+  `split_capture`; return `false` for empty `RateWindow::meets_floor` windows
+  and clamp `RateWindow::with_capacity` to `RATE_WINDOW_CAPACITY`; skip
+  device opens in `census` for virtual drivers and media-graph metadata-only
+  nodes and share one V4L2 open per real node for formats and privacy state;
+  cache `QualificationStore::has_concurrent_qualification_for_rgb_fourcc`
+  scans by directory identity/timestamps with write invalidation; map
+  `ErrorKind::NotADirectory` to `LoadError::NotADirectory` in `profiles`;
+  preserve cancellation/hardware/storage errors past deadline in
+  `Engine::finish_grouped` (shared by split and RGB-only grouped auth); check
+  `LidState::Closed` in `Engine::identify_scoped` after
+  `prepare_camera_request` applies device overrides; restrict space-padded
+  `FourCc` `StreamContract` trace events (`Y8  `, `Y10 `, `Y12 `, `Y16 `) to
+  trace schema 9 (`FourCc::is_graphic_only`) so legacy trace subscribers
+  (schemas 1 to 8) remain decodable; and remove or test-gate
+  unused/duplicated public wrappers across `sequential_batch`, `contracts`,
+  `profiles`, `multi_camera`, and `irlume-auth`.
+
 - Harden daemon retry-lock contention reporting, keyring envelope inspection,
   post-panic recovery, `ListProfiles` miss throttling, PAM `unseal wait`
   fallback, and `EINTR`-resilient child/socket waits: map `WouldBlock` on

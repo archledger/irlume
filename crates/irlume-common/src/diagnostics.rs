@@ -230,6 +230,20 @@ impl FourCc {
     pub const fn as_bytes(&self) -> &[u8; 4] {
         &self.0
     }
+
+    /// Whether every byte is a non-space graphic ASCII character (`0x21..=0x7E`),
+    /// as required by legacy trace schemas `1..=8` (`<= v0.21.0`).
+    #[must_use]
+    pub const fn is_graphic_only(&self) -> bool {
+        let mut i = 0;
+        while i < 4 {
+            if !self.0[i].is_ascii_graphic() {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
 }
 
 impl Serialize for FourCc {
@@ -1335,6 +1349,18 @@ impl TraceEventKind {
                 schema,
                 V8_TRACE_SCHEMA_VERSION | CURRENT_TRACE_SCHEMA_VERSION
             );
+        }
+        if let Self::StreamContract {
+            requested,
+            accepted,
+            ..
+        } = self
+        {
+            if !requested.fourcc.is_graphic_only() || !accepted.fourcc.is_graphic_only() {
+                // Legacy trace clients (schemas 1..=8, <= v0.21.0) reject space-padded
+                // V4L2 FourCC codes such as `Y8  ` or `Y16 `; restrict them to schema 9+.
+                return schema == CURRENT_TRACE_SCHEMA_VERSION;
+            }
         }
         if matches!(
             self,
@@ -3277,6 +3303,73 @@ mod tests {
             assert!(event.supports_schema(CURRENT_TRACE_SCHEMA_VERSION));
             for older in 1..=V8_TRACE_SCHEMA_VERSION {
                 assert!(!event.supports_schema(older), "schema {older}: {event:?}");
+                assert!(event.clone().for_schema(older).is_none());
+                let mut record = trace_record(1, event.clone(), false);
+                record.trace_schema = older;
+                let mut validator = started_validator(older, limits);
+                assert!(matches!(
+                    validator.push_line(&serde_json::to_vec(&record).unwrap()),
+                    Err(TraceParseError::Schema)
+                ));
+            }
+            let mut record = trace_record(1, event.clone(), false);
+            record.trace_schema = CURRENT_TRACE_SCHEMA_VERSION;
+            let mut validator = started_validator(CURRENT_TRACE_SCHEMA_VERSION, limits);
+            assert!(validator
+                .push_line(&serde_json::to_vec(&record).unwrap())
+                .is_ok());
+        }
+    }
+
+    #[test]
+    fn padded_fourcc_stream_contract_is_restricted_to_current_trace_schema() {
+        let limits = TraceLimits::bounded(1_000);
+        let graphic = TraceEventKind::StreamContract {
+            role: CameraRoleLabel::Ir,
+            requested: stream(b"GREY"),
+            accepted: stream(b"YUYV"),
+        };
+        for schema in 1..=CURRENT_TRACE_SCHEMA_VERSION {
+            assert!(graphic.supports_schema(schema), "graphic schema {schema}");
+            assert_eq!(graphic.clone().for_schema(schema), Some(graphic.clone()));
+            let mut record = trace_record(1, graphic.clone(), false);
+            record.trace_schema = schema;
+            let mut validator = started_validator(schema, limits);
+            assert!(
+                validator
+                    .push_line(&serde_json::to_vec(&record).unwrap())
+                    .is_ok(),
+                "graphic FourCC must remain valid on schema {schema}"
+            );
+        }
+
+        for event in [
+            TraceEventKind::StreamContract {
+                role: CameraRoleLabel::Ir,
+                requested: stream(b"Y8  "),
+                accepted: stream(b"GREY"),
+            },
+            TraceEventKind::StreamContract {
+                role: CameraRoleLabel::Ir,
+                requested: stream(b"GREY"),
+                accepted: stream(b"Y16 "),
+            },
+            TraceEventKind::StreamContract {
+                role: CameraRoleLabel::Ir,
+                requested: stream(b"Y10 "),
+                accepted: stream(b"Y12 "),
+            },
+        ] {
+            assert!(event.supports_schema(CURRENT_TRACE_SCHEMA_VERSION));
+            assert_eq!(
+                event.clone().for_schema(CURRENT_TRACE_SCHEMA_VERSION),
+                Some(event.clone())
+            );
+            for older in 1..=V8_TRACE_SCHEMA_VERSION {
+                assert!(
+                    !event.supports_schema(older),
+                    "padded FourCC must be rejected on schema {older}: {event:?}"
+                );
                 assert!(event.clone().for_schema(older).is_none());
                 let mut record = trace_record(1, event.clone(), false);
                 record.trace_schema = older;

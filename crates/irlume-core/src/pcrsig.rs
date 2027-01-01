@@ -136,6 +136,17 @@ pub fn parse_signatures(text: &str, bank: &str) -> Result<Vec<PcrSignature>> {
         .collect()
 }
 
+/// Return all signatures whose authorized policy digest equals `policy_digest`
+/// and that cover exactly `pcrs`.
+pub fn all_for_policy<'a, 'b>(
+    sigs: &'a [PcrSignature],
+    pcrs: &'b [u32],
+    policy_digest: &'b [u8],
+) -> impl Iterator<Item = &'a PcrSignature> + use<'a, 'b> {
+    sigs.iter()
+        .filter(move |s| s.pol == policy_digest && s.pcrs == pcrs)
+}
+
 /// Find a signature whose authorized policy digest equals `policy_digest`
 /// (and that covers exactly `pcrs`). Returns the first match.
 pub fn find_for_policy<'a>(
@@ -143,8 +154,7 @@ pub fn find_for_policy<'a>(
     pcrs: &[u32],
     policy_digest: &[u8],
 ) -> Option<&'a PcrSignature> {
-    sigs.iter()
-        .find(|s| s.pol == policy_digest && s.pcrs == pcrs)
+    all_for_policy(sigs, pcrs, policy_digest).next()
 }
 
 /// The PCR set covered by the discovered signatures (e.g. `[11]`). Used to seal
@@ -198,6 +208,18 @@ mod tests {
         assert!(find_for_policy(&sigs, &[11], &[0xde, 0xad, 0xbe, 0xef]).is_some());
         assert!(find_for_policy(&sigs, &[7, 11], &[0xde, 0xad, 0xbe, 0xef]).is_none());
         assert!(find_for_policy(&sigs, &[11], &[0x00]).is_none());
+
+        let dual = r#"{
+          "sha256": [
+            {"pcrs":[11],"pkfp":"1111","pol":"deadbeef","sig":"AA=="},
+            {"pcrs":[11],"pkfp":"2222","pol":"deadbeef","sig":"AQ=="}
+          ]
+        }"#;
+        let dual_sigs = parse_signatures(dual, "sha256").unwrap();
+        let matches: Vec<&str> = all_for_policy(&dual_sigs, &[11], &[0xde, 0xad, 0xbe, 0xef])
+            .map(|s| s.pkfp.as_str())
+            .collect();
+        assert_eq!(matches, vec!["1111", "2222"]);
     }
 
     #[test]

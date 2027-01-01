@@ -2985,43 +2985,56 @@ fn unseal_authorized(
                 .map_err(retryable_tpm_err)?;
             let approved = ctx.policy_get_digest(policy_session).map_err(tpm_err)?;
 
-            // 2. Find a signature for exactly this PCR set + policy digest.
+            // 2. Find candidate signatures for exactly this PCR set + policy digest.
             let sigs = crate::pcrsig::load_signatures(crate::pcrsig::DEFAULT_BANK)?;
-            let sig = crate::pcrsig::find_for_policy(&sigs, &env.pcrs, approved.value())
-                .ok_or_else(|| {
-                    Error::Policy(
-                        "no signed PCR policy matches the current boot state \
-                         (kernel/UKI not yet enrolled; re-sign required)"
-                            .into(),
-                    )
-                })?;
+            let candidates: Vec<_> =
+                crate::pcrsig::all_for_policy(&sigs, &env.pcrs, approved.value()).collect();
+            if candidates.is_empty() {
+                return Err(Error::Policy(
+                    "no signed PCR policy matches the current boot state \
+                     (kernel/UKI not yet enrolled; re-sign required)"
+                        .into(),
+                ));
+            }
 
-            // 3. Verify the signature over aHash = H(approvedPolicy ‖ ref)
-            //    under the public key, yielding a verification ticket. The key
-            //    is flushed as soon as the ticket exists, BEFORE the sealed
-            //    object is loaded: the ticket and the key's Name are all
-            //    PolicyAuthorize needs, so the conversation never holds more
-            //    than one transient object at a time. On the raw device that
-            //    leaves a minimum chip (three transient slots) two free slots
-            //    for concurrent resource-manager clients (ADR-0026).
+            // 3. Verify a candidate signature over aHash = H(approvedPolicy ‖ ref)
+            //    under the envelope's public key, yielding a verification ticket.
+            //    When multiple signatures exist for the same (pcrs, pol) (e.g.
+            //    dual-signed during key rotation), try each candidate until one
+            //    verifies. The key is flushed as soon as the ticket exists,
+            //    BEFORE the sealed object is loaded: the ticket and the key's
+            //    Name are all PolicyAuthorize needs, so the conversation never
+            //    holds more than one transient object at a time. On the raw
+            //    device that leaves a minimum chip (three transient slots) two
+            //    free slots for concurrent resource-manager clients (ADR-0026).
             let key_handle = load_external_pubkey(ctx, pubkey_pem)?;
             let verified: Result<(
                 tss_esapi::structures::Name,
                 tss_esapi::structures::VerifiedTicket,
             )> = (|| {
                 let key_name = ctx.tr_get_name(key_handle.into()).map_err(tpm_err)?;
-                let a_hash = a_hash(approved.value(), policy_ref)?;
-                let signature = Signature::RsaSsa(
-                    RsaSignature::create(
-                        HashingAlgorithm::Sha256,
-                        PublicKeyRsa::try_from(sig.sig.clone()).map_err(tpm_err)?,
+                let digest = a_hash(approved.value(), policy_ref)?;
+                let mut last_err = None;
+                for sig in candidates {
+                    let signature = match PublicKeyRsa::try_from(sig.sig.clone())
+                        .and_then(|rsa_sig| RsaSignature::create(HashingAlgorithm::Sha256, rsa_sig))
+                    {
+                        Ok(rsa_sig) => Signature::RsaSsa(rsa_sig),
+                        Err(e) => {
+                            last_err = Some(tpm_err(e));
+                            continue;
+                        }
+                    };
+                    match ctx.verify_signature(key_handle, digest.clone(), signature) {
+                        Ok(ticket) => return Ok((key_name, ticket)),
+                        Err(e) => last_err = Some(tpm_err(e)),
+                    }
+                }
+                Err(last_err.unwrap_or_else(|| {
+                    Error::Policy(
+                        "no candidate PCR signature verified against the envelope key".into(),
                     )
-                    .map_err(tpm_err)?,
-                );
-                let ticket = ctx
-                    .verify_signature(key_handle, a_hash, signature)
-                    .map_err(tpm_err)?;
-                Ok((key_name, ticket))
+                }))
             })();
             let _ = ctx.flush_context(key_handle.into());
             let (key_name, ticket) = verified?;
@@ -3070,12 +3083,10 @@ fn load_external_pubkey(ctx: &mut Context, pubkey_pem: &str) -> Result<KeyHandle
 
 /// Parse a SubjectPublicKeyInfo PEM into the RSA modulus and exponent.
 ///
-/// Pure and unit-tested against a real key fixture. This deliberately parses
-/// only the public SPKI/PKCS#1 structure: the systemd PCR-signing key is
-/// public data, no RSA operation of any kind runs here, and the TPM performs
-/// every verification. It needs the der/spki parsers only, not the rsa crate
-/// (which irlume uses outside its tests for public-key operations only, in
-/// `ek_cert` and `tpm_credential`).
+/// Pure and unit-tested against a real key fixture. Strictly validates the
+/// public SPKI/PKCS#1 structure via `der`/`spki` before either loading the key
+/// into the TPM (`rsa_pem_to_public`) or constructing a public verification key
+/// for policy diagnosis (`authorized_rsa_key`).
 fn rsa_spki_parts(pubkey_pem: &str) -> Result<(Vec<u8>, u32)> {
     use der::asn1::ObjectIdentifier;
     use der::asn1::UintRef;
@@ -3205,6 +3216,33 @@ fn a_hash(approved_policy: &[u8], policy_ref: &[u8]) -> Result<Digest> {
     h.update(approved_policy);
     h.update(policy_ref);
     Digest::try_from(h.finalize().to_vec()).map_err(tpm_err)
+}
+
+/// Build an RSA public verification key from an envelope's `pubkey_pem` with
+/// the same SPKI validation and key-size bounds as [`rsa_pem_to_public`].
+fn authorized_rsa_key(pubkey_pem: &str) -> Result<rsa::PublicKey> {
+    let (modulus, exponent) = rsa_spki_parts(pubkey_pem)?;
+    match modulus.len() * 8 {
+        2048 | 3072 | 4096 => {}
+        other => {
+            return Err(Error::Policy(format!(
+                "unsupported PCR key size: {other} bits"
+            )));
+        }
+    }
+    rsa::PublicKey::new_with_size_limits(
+        rsa::BoxedUint::from_be_slice_vartime(&modulus),
+        rsa::BoxedUint::from(u64::from(exponent)),
+        2048..=4096,
+    )
+    .map_err(|_| Error::Policy("PCR public key has an unusable RSA modulus or exponent".into()))
+}
+
+/// Verify an RSASSA-PKCS1-v1_5 / SHA-256 signature over `a_hash` under `key`
+/// (matching `TPM2_VerifySignature` with `TPM_ALG_RSASSA` + `TPM_ALG_SHA256`).
+fn verify_authorized_signature(key: &rsa::PublicKey, digest: &Digest, sig: &[u8]) -> bool {
+    key.verify(rsa::Pkcs1v15Sign::new::<Sha256>(), digest.value(), sig)
+        .is_ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -4076,8 +4114,9 @@ pub fn is_pcr_mismatch(e: &Error) -> bool {
 /// - `PcrLiteral`: compares against the seal-time `env.pcr_values` snapshot.
 /// - `PcrlockNv`: verifies live PCRs against `pcrlock.json` predictions for
 ///   that NV index (not stale seal-time `env.pcr_values`).
-/// - `Authorized`: verifies a signed PCR policy in `pcrsig` matches the live
-///   `PolicyPCR` digest over `env.pcrs`.
+/// - `Authorized`: verifies a `pcrsig` entry for `env.pcrs` matches the live
+///   `PolicyPCR` digest and cryptographically verifies against the envelope's
+///   signing key and `policy_ref`.
 ///
 /// Returns the PCRs that drifted (empty means healthy). Opens its own TPM
 /// conversation only after validating policy files, so call it while this
@@ -4100,13 +4139,17 @@ pub fn diagnose_pcrs(env: &SealedEnvelope) -> Result<Vec<u32>> {
             let mut ctx = open_context()?;
             diagnose_pcrlock_on(&mut ctx, &plock)
         }
-        PolicyKind::Authorized { .. } => {
+        PolicyKind::Authorized {
+            pubkey_pem,
+            policy_ref,
+        } => {
             if env.pcrs.is_empty() {
                 return Ok(Vec::new());
             }
+            let key = authorized_rsa_key(pubkey_pem)?;
             let sigs = crate::pcrsig::load_signatures(crate::pcrsig::DEFAULT_BANK)?;
             let mut ctx = open_context()?;
-            diagnose_authorized_on(&mut ctx, &env.pcrs, &sigs)
+            diagnose_authorized_on(&mut ctx, &env.pcrs, &key, policy_ref, &sigs)
         }
     }
 }
@@ -4127,12 +4170,16 @@ fn diagnose_pcrs_on(ctx: &mut Context, env: &SealedEnvelope) -> Result<Vec<u32>>
             let plock = read_pcrlock_for_index(*nv_index)?;
             diagnose_pcrlock_on(ctx, &plock)
         }
-        PolicyKind::Authorized { .. } => {
+        PolicyKind::Authorized {
+            pubkey_pem,
+            policy_ref,
+        } => {
             if env.pcrs.is_empty() {
                 return Ok(Vec::new());
             }
+            let key = authorized_rsa_key(pubkey_pem)?;
             let sigs = crate::pcrsig::load_signatures(crate::pcrsig::DEFAULT_BANK)?;
-            diagnose_authorized_on(ctx, &env.pcrs, &sigs)
+            diagnose_authorized_on(ctx, &env.pcrs, &key, policy_ref, &sigs)
         }
     }
 }
@@ -4199,19 +4246,26 @@ fn diagnose_pcrlock_pcrs(plock: &PcrlockJson, current: &[PcrValue]) -> Result<Ve
 fn diagnose_authorized_on(
     ctx: &mut Context,
     pcrs: &[u32],
+    key: &rsa::PublicKey,
+    policy_ref: &[u8],
     sigs: &[crate::pcrsig::PcrSignature],
 ) -> Result<Vec<u32>> {
     let current = read_pcr_values(ctx, pcrs)?;
-    diagnose_authorized_pcrs(pcrs, &current, sigs)
+    diagnose_authorized_pcrs(pcrs, &current, key, policy_ref, sigs)
 }
 
 fn diagnose_authorized_pcrs(
     pcrs: &[u32],
     current: &[PcrValue],
+    key: &rsa::PublicKey,
+    policy_ref: &[u8],
     sigs: &[crate::pcrsig::PcrSignature],
 ) -> Result<Vec<u32>> {
     let approved = literal_auth_policy(current)?;
-    if crate::pcrsig::find_for_policy(sigs, pcrs, approved.value()).is_some() {
+    let digest = a_hash(approved.value(), policy_ref)?;
+    let verified = crate::pcrsig::all_for_policy(sigs, pcrs, approved.value())
+        .any(|sig| verify_authorized_signature(key, &digest, &sig.sig));
+    if verified {
         Ok(Vec::new())
     } else {
         Ok(pcrs.to_vec())

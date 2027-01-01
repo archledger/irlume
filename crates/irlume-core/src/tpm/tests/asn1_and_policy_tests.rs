@@ -248,26 +248,139 @@ fn diagnose_pcrs_dispatches_by_policy_kind_without_false_drift() {
         "an unpredicted PCR value must be reported as drifted"
     );
 
-    // Authorized policy verifies against pcrsig signatures over the live policy digest.
+    // Authorized policy verifies RSASSA-PKCS1-v1_5/SHA-256 signatures over
+    // aHash(approvedPolicy || policyRef) against the envelope's signing key.
+    let spki_pem_for = |priv_key: &rsa::PrivateKey| -> String {
+        use der::asn1::UintRef;
+        use der::Encode;
+        use rsa::traits::PublicKeyParts;
+        let n_bytes = priv_key.n_bytes();
+        let e_bytes = priv_key.e_bytes();
+        let mut pkcs1 = UintRef::new(&n_bytes).unwrap().to_der().unwrap();
+        pkcs1.extend(UintRef::new(&e_bytes).unwrap().to_der().unwrap());
+        let mut bit_string_body = vec![0u8];
+        bit_string_body.extend(key_tlv(0x30, &pkcs1));
+        let mut fields = key_tlv(0x30, &rsa_algorithm(true));
+        fields.extend(key_tlv(3, &bit_string_body));
+        public_key_pem(&key_tlv(0x30, &fields))
+    };
+
+    let mut rng = rand::rng();
+    let envelope_priv = rsa::PrivateKey::new(&mut rng, 2048).unwrap();
+    let rotated_priv = rsa::PrivateKey::new(&mut rng, 2048).unwrap();
+    let envelope_pem = spki_pem_for(&envelope_priv);
+    let envelope_pub = authorized_rsa_key(&envelope_pem).unwrap();
+
     let live = vec![pcr(7, 0xaa), pcr(11, 0xbb)];
     let approved = literal_auth_policy(&live).unwrap();
-    let matching_sig = crate::pcrsig::PcrSignature {
+    let policy_ref = b"irlume-ref";
+    let digest = a_hash(approved.value(), policy_ref).unwrap();
+    let valid_bytes = envelope_priv
+        .sign(rsa::Pkcs1v15Sign::new::<Sha256>(), digest.value())
+        .unwrap();
+    let rotated_bytes = rotated_priv
+        .sign(rsa::Pkcs1v15Sign::new::<Sha256>(), digest.value())
+        .unwrap();
+    let mut corrupt_bytes = valid_bytes.clone();
+    corrupt_bytes[0] ^= 0x80;
+    let other_ref_digest = a_hash(approved.value(), b"different-ref").unwrap();
+    let wrong_ref_bytes = envelope_priv
+        .sign(rsa::Pkcs1v15Sign::new::<Sha256>(), other_ref_digest.value())
+        .unwrap();
+
+    let make_sig = |pkfp: &str, sig: Vec<u8>| crate::pcrsig::PcrSignature {
         pcrs: vec![7, 11],
-        pkfp: "deadbeef".into(),
+        pkfp: pkfp.into(),
         pol: approved.value().to_vec(),
-        sig: vec![0x01],
+        sig,
     };
+
+    // 1. Valid signature + matching PCRs + matching policy_ref -> healthy.
     assert!(
-        diagnose_authorized_pcrs(&[7, 11], &live, &[matching_sig])
-            .unwrap()
-            .is_empty(),
-        "a live PCR state with a matching signed policy has no drift"
+        diagnose_authorized_pcrs(
+            &[7, 11],
+            &live,
+            &envelope_pub,
+            policy_ref,
+            &[make_sig("env", valid_bytes.clone())],
+        )
+        .unwrap()
+        .is_empty(),
+        "a valid signature over the live policy digest must report healthy"
     );
+
+    // 2. Corrupt / truncated signature with matching pol -> drifted (not healthy).
+    for bad in [corrupt_bytes, vec![0x01]] {
+        assert_eq!(
+            diagnose_authorized_pcrs(
+                &[7, 11],
+                &live,
+                &envelope_pub,
+                policy_ref,
+                &[make_sig("corrupt", bad)],
+            )
+            .unwrap(),
+            vec![7, 11],
+            "a corrupt signature must never report healthy"
+        );
+    }
+
+    // 3. Signature from a rotated/wrong signing key -> drifted (not healthy).
     assert_eq!(
-        diagnose_authorized_pcrs(&[7, 11], &live, &[]).unwrap(),
+        diagnose_authorized_pcrs(
+            &[7, 11],
+            &live,
+            &envelope_pub,
+            policy_ref,
+            &[make_sig("rotated", rotated_bytes.clone())],
+        )
+        .unwrap(),
+        vec![7, 11],
+        "a signature from a rotated key must never report healthy"
+    );
+
+    // 4. Signature over a different policy_ref -> drifted (not healthy).
+    assert_eq!(
+        diagnose_authorized_pcrs(
+            &[7, 11],
+            &live,
+            &envelope_pub,
+            policy_ref,
+            &[make_sig("wrong-ref", wrong_ref_bytes)],
+        )
+        .unwrap(),
+        vec![7, 11],
+        "a signature over a different policy_ref must never report healthy"
+    );
+
+    // 5. Dual-signed entries for the same (pcrs, pol): rotated key first,
+    // envelope key second -> checks all matching candidates and reports healthy.
+    assert!(
+        diagnose_authorized_pcrs(
+            &[7, 11],
+            &live,
+            &envelope_pub,
+            policy_ref,
+            &[
+                make_sig("rotated", rotated_bytes),
+                make_sig("env", valid_bytes),
+            ],
+        )
+        .unwrap()
+        .is_empty(),
+        "a valid signature after a rotated-key entry must still report healthy"
+    );
+
+    // 6. Missing signature -> drifted; malformed envelope key -> Policy error.
+    assert_eq!(
+        diagnose_authorized_pcrs(&[7, 11], &live, &envelope_pub, policy_ref, &[]).unwrap(),
         vec![7, 11],
         "missing signature for live PCRs reports the bound PCRs as drifted"
     );
+    assert!(matches!(
+        authorized_rsa_key("not-a-pem"),
+        Err(Error::Policy(_))
+    ));
 }
 
 #[test]

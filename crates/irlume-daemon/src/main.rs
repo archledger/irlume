@@ -35166,7 +35166,7 @@ mod tests {
         plant_passwordless_envelope("carol", "KdeWalletKey");
         match dispatch(unchecked(), &peer(0), &mut e) {
             Response::Error(msg) => assert!(
-                msg.contains("account-scoped wallet lookup") && msg.contains("upgrade"),
+                msg.contains("account-scoped wallet lookup") && msg.contains("KDE wallet key"),
                 "KDE envelope must refuse unchecked reseal, got {msg}"
             ),
             other => panic!("KDE envelope must refuse unchecked reseal, got {other:?}"),

@@ -191,6 +191,11 @@ pub fn arm_gnome_token(user: &str, password: &[u8]) -> Result<Zeroizing<String>>
 /// re-wrapped under the possibly-new password, and the SAME token is returned.
 #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
 pub fn rearm_gnome_token(user: &str, password: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    if password.is_empty() {
+        return Err(Error::Protocol(
+            "refusing to re-arm a keyring token for an empty password".into(),
+        ));
+    }
     let path = envelope_path(user);
     let env = SealedEnvelope::load(&path)?;
     // A token sealed for another uid is never returned for a re-arm.
@@ -2022,5 +2027,69 @@ mod tests {
 
         std::env::remove_var("IRLUME_KEYRING_DIR");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rearm_gnome_token_rejects_empty_password_before_loading_or_touching_tpm() {
+        let _g = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _tpm = crate::testenv::NoTpm::set();
+        let dir = std::path::PathBuf::from(crate::test_tmp_dir("kr-rearm-empty-pw"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev_dir = std::env::var_os("IRLUME_KEYRING_DIR");
+        std::env::set_var("IRLUME_KEYRING_DIR", &dir);
+
+        let user = "irlume-test-rearm-empty";
+        let _uid = crate::account::remember(user, 4601);
+
+        let outcome = std::panic::catch_unwind(|| {
+            // Even with no envelope present, empty password fails upfront as Protocol.
+            let err = rearm_gnome_token(user, b"").expect_err("empty password must fail");
+            assert!(
+                matches!(err, Error::Protocol(ref msg) if msg.contains("empty password")),
+                "expected early Protocol error for empty password, got {err:?}"
+            );
+
+            // With an existing token envelope on disk and no TPM available, empty password
+            // must still fail upfront with Error::Protocol (never reaching TPM unseal/seal)
+            // and leave the on-disk envelope byte-for-byte intact.
+            let env = crate::envelope::SealedEnvelope {
+                version: crate::envelope::CURRENT_VERSION,
+                policy: crate::envelope::PolicyKind::PcrLiteral,
+                secret: crate::envelope::SecretKind::GnomeKeyringToken,
+                pcrs: vec![7],
+                public: vec![1, 2, 3],
+                private: vec![4, 5, 6],
+                pcr_values: Vec::new(),
+                password_wrap: None,
+                uid: Some(4601),
+                parent: None,
+            };
+            let path = envelope_path(user);
+            env.save(&path).expect("save token envelope");
+            let before = std::fs::read(&path).expect("read envelope bytes");
+
+            let err = rearm_gnome_token(user, b"").expect_err("empty password must fail");
+            assert!(
+                matches!(err, Error::Protocol(ref msg) if msg.contains("empty password")),
+                "expected early Protocol error before TPM unseal/seal, got {err:?}"
+            );
+            assert_eq!(
+                std::fs::read(&path).expect("re-read envelope bytes"),
+                before,
+                "existing token envelope must be untouched"
+            );
+        });
+
+        match prev_dir {
+            Some(v) => std::env::set_var("IRLUME_KEYRING_DIR", v),
+            None => std::env::remove_var("IRLUME_KEYRING_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        if let Err(payload) = outcome {
+            std::panic::resume_unwind(payload);
+        }
     }
 }

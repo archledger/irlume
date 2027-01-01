@@ -871,8 +871,14 @@ fn tpm_endorsement_a_credential_bound_to_another_key_is_refused_by_the_tpm() {
             .unwrap_or_else(|_| panic!("the storage key"))
             .expect("not in lockout");
         let storage = found.handle;
+        let read_name = run.ctx.read_public(storage).unwrap().1;
+        assert_eq!(
+            found.name.value(),
+            read_name.value(),
+            "cached StorageKey name must match read_public"
+        );
         // Bound to a Name the storage key does not have.
-        let mut wrong_name = run.ctx.read_public(storage).unwrap().1.value().to_vec();
+        let mut wrong_name = read_name.value().to_vec();
         *wrong_name.last_mut().unwrap() ^= 1;
         let made =
             tpm_credential::make_credential(&target, &wrong_name, &[5; 32], &mut rand::rng())
@@ -1269,4 +1275,111 @@ fn tpm_lockout_the_endorsement_check_runs_only_under_the_da_exempt_key() {
         assert_eq!(certificate.chain.len(), 2, "{certificate:#?}");
     }
     assert!(lockout_state().expect("lockout state").in_lockout);
+}
+
+#[test]
+#[ignore = "needs a swtpm of its own (IRLUME_TEST_OWN_SWTPM=1 with scripts/with-swtpm.sh); CI runs it so"]
+fn tpm_endorsement_caches_storage_key_name_without_rereading_public() {
+    let mut tpm = OwnSwtpm::new("endorsement-cached-storage-name");
+    let mut ctx = tpm.ctx();
+
+    let ek_template = Slot::L1.default_template().unwrap();
+    let ek_primary = ctx
+        .execute_with_nullauth_session(|ctx| {
+            ctx.create_primary(Hierarchy::Endorsement, ek_template, None, None, None, None)
+        })
+        .unwrap();
+    let ek = EkObject {
+        handle: ek_primary.key_handle,
+        transient: true,
+        public: ek_primary.out_public,
+    };
+    let name_alg = NameAlg::from_tpm_alg(u16::from(ek.public.name_hashing_algorithm())).unwrap();
+    let key = public_key(&ek.public).unwrap();
+    let target = EkTarget {
+        name_alg,
+        symmetric: EkSymmetric::Aes128Cfb,
+        key: &key,
+    };
+    let policies = policies(name_alg);
+
+    // Check both transient derived SRK and persisted SRK paths.
+    for persist in [false, true] {
+        if persist {
+            let (_, persisted) = load_or_create_srk(&mut ctx, SrkMode::Initialize).unwrap();
+            assert!(persisted);
+            tpm.persisted.push(persistent_srk_raw());
+        }
+
+        let commands = std::cell::Cell::new(0usize);
+        let mut count_cmd = || {
+            commands.set(commands.get() + 1);
+            true
+        };
+        let mut run = Run {
+            ctx: &mut ctx,
+            before_command: &mut count_cmd,
+            persistent: Vec::new(),
+            nv_buffer_max: None,
+        };
+        let found = find_storage_key(&mut run, false)
+            .unwrap_or_else(|_| panic!("find_storage_key"))
+            .expect("not in lockout");
+        assert_eq!(found.transient, !persist);
+        let real_name = run.ctx.read_public(found.handle).unwrap().1;
+        assert_eq!(found.name.value(), real_name.value());
+
+        // activate() must use found.name without issuing read_public:
+        // PolicyRoute::Secret sends start_auth_session + policy_secret + activate_credential (3).
+        let before_pass = commands.get();
+        let passed = activate(
+            &mut run,
+            &ek,
+            &found,
+            &target,
+            &policies,
+            PolicyRoute::Secret,
+        )
+        .unwrap_or_else(|_| panic!("activate"));
+        assert!(
+            matches!(passed, SameTpm::Passed),
+            "expected SameTpm::Passed from cached storage key Name"
+        );
+        assert_eq!(
+            commands.get() - before_pass,
+            3,
+            "activate() must not re-read storage key public area"
+        );
+
+        // Flipping a bit in the cached name must cause TPM_RC_INTEGRITY, proving activate()
+        // consumed the cached Name rather than re-reading storage.handle from the TPM.
+        let mut bad_bytes = found.name.value().to_vec();
+        *bad_bytes.last_mut().unwrap() ^= 1;
+        let tampered = StorageKey {
+            handle: found.handle,
+            name: Name::try_from(bad_bytes).unwrap(),
+            transient: false,
+        };
+        let before_fail = commands.get();
+        let failed = activate(
+            &mut run,
+            &ek,
+            &tampered,
+            &target,
+            &policies,
+            PolicyRoute::Secret,
+        )
+        .unwrap_or_else(|_| panic!("activate tampered"));
+        assert!(
+            matches!(failed, SameTpm::Failed(ref why) if why.contains("TPM_RC_INTEGRITY")),
+            "expected TPM_RC_INTEGRITY from tampered cached name"
+        );
+        assert_eq!(commands.get() - before_fail, 3);
+
+        found.release(run.ctx);
+        for (_, mut handle) in run.persistent.drain(..) {
+            let _ = run.ctx.tr_close(&mut handle);
+        }
+    }
+    let _ = ctx.flush_context(ek.handle.into());
 }

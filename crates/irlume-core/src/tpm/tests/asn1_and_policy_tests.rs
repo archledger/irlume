@@ -1808,3 +1808,108 @@ fn tpm_uninstall_evicts_both_keys_through_the_transport_irlumed_names() {
         "the test leaves the TPM's handles as it found them"
     );
 }
+
+#[test]
+fn parse_envelope_fields_exercises_valid_and_malformed_envelope_parsers() {
+    let valid_public = sealed_template(Digest::try_from(vec![0x11u8; 32]).unwrap())
+        .expect("sealed template")
+        .marshall()
+        .expect("marshall public");
+    let valid = SealedEnvelope {
+        version: crate::envelope::CURRENT_VERSION,
+        policy: PolicyKind::Authorized {
+            pubkey_pem: RSA_PUB_FIXTURE.to_owned(),
+            policy_ref: vec![0x01, 0x02],
+        },
+        secret: crate::envelope::SecretKind::LoginPassword,
+        pcrs: vec![11],
+        public: valid_public.clone(),
+        private: vec![0xaa, 0xbb, 0xcc],
+        pcr_values: Vec::new(),
+        password_wrap: None,
+        uid: Some(1000),
+        parent: Some(crate::envelope::ParentKey {
+            handle: 0x8100_0010,
+            name: format!("000b{}", "22".repeat(32)),
+        }),
+    };
+
+    let json = serde_json::to_vec(&valid).expect("serialize envelope");
+    let parsed: SealedEnvelope = serde_json::from_slice(&json).expect("deserialize slice");
+    let (res, opened) = contexts_opened_during(|| {
+        parsed.validate_version()?;
+        let _ = parsed.strength_rank();
+        parse_envelope_fields(&parsed)
+    });
+    assert_eq!(opened, 0, "pure envelope parser must never open a TPM");
+    res.expect("valid Authorized envelope passes every pure parser");
+
+    // Bad version.
+    let mut bad_ver = serde_json::from_slice::<SealedEnvelope>(&json).unwrap();
+    bad_ver.version = 99;
+    assert!(matches!(
+        parse_envelope_fields(&bad_ver),
+        Err(Error::Protocol(_))
+    ));
+
+    // Bad TPM2B_PUBLIC bytes.
+    let mut bad_pub = serde_json::from_slice::<SealedEnvelope>(&json).unwrap();
+    bad_pub.public = vec![0xff, 0x00, 0x01];
+    assert!(matches!(
+        parse_envelope_fields(&bad_pub),
+        Err(Error::Tpm(_))
+    ));
+
+    // Oversized TPM2B_PRIVATE bytes rejected by Private::try_from.
+    let mut bad_priv = serde_json::from_slice::<SealedEnvelope>(&json).unwrap();
+    bad_priv.private = vec![0xaa; 4096];
+    assert!(matches!(
+        parse_envelope_fields(&bad_priv),
+        Err(Error::Tpm(_))
+    ));
+
+    // Bad parent.name hex.
+    let mut bad_parent = serde_json::from_slice::<SealedEnvelope>(&json).unwrap();
+    bad_parent.parent.as_mut().unwrap().name = "not-hex!".into();
+    assert!(matches!(
+        parse_envelope_fields(&bad_parent),
+        Err(Error::Protocol(_))
+    ));
+
+    // Non-RSA SPKI PEM (EC P-256) and garbage PEM.
+    const EC_P256_PEM: &str = "-----BEGIN PUBLIC KEY-----\n\
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEV3L0Z1N2w5f8+8n3y4l9v7nQ6zX2\n\
+u1q0Q9K3x9t2o1p8Z7s4x5v2c6b9m0n1r2t3y4u5i6o7p8a9s0d1f2g3h4j5k6l7\n\
+mw==\n\
+-----END PUBLIC KEY-----\n";
+    let mut ec_pem = serde_json::from_slice::<SealedEnvelope>(&json).unwrap();
+    ec_pem.policy = PolicyKind::Authorized {
+        pubkey_pem: EC_P256_PEM.to_owned(),
+        policy_ref: Vec::new(),
+    };
+    assert!(matches!(
+        parse_envelope_fields(&ec_pem),
+        Err(Error::Policy(_))
+    ));
+
+    // Combined malformed public + parent + PEM must still exercise all parsers without panicking.
+    let mut all_bad = serde_json::from_slice::<SealedEnvelope>(&json).unwrap();
+    all_bad.public = vec![0x00];
+    all_bad.parent.as_mut().unwrap().name = "abc".into();
+    all_bad.policy = PolicyKind::Authorized {
+        pubkey_pem: "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n".into(),
+        policy_ref: Vec::new(),
+    };
+    let (res, opened) = contexts_opened_during(|| parse_envelope_fields(&all_bad));
+    assert_eq!(opened, 0);
+    assert!(res.is_err());
+
+    // Shipped fuzz seeds for Authorized and PcrlockNv must parse cleanly through every field parser.
+    for seed in [
+        include_bytes!("../../../../../fuzz/seeds/sealed_envelope/authorized.json").as_slice(),
+        include_bytes!("../../../../../fuzz/seeds/sealed_envelope/pcrlock.json").as_slice(),
+    ] {
+        let env: SealedEnvelope = serde_json::from_slice(seed).expect("seed json");
+        parse_envelope_fields(&env).expect("shipped fuzz seed passes pure parsers");
+    }
+}

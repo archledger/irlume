@@ -1279,7 +1279,7 @@ fn mark_superseded(next: &mut Record, boot: Option<&str>) -> Result<()> {
 /// Every storage key irlume knows of, for doctor's `tpm-firmware` check
 /// (ADR-0034, Phase 3 amendment, #1073 item 2): the original key at its
 /// handle with `original`, the check the same request already made of it
-/// (`tpm::storage_key_check`, left out when that failed), then the recorded
+/// (the original-key check from `tpm::readiness_snapshot`, left out when that failed), then the recorded
 /// DA-exempt key and each key it superseded, each checked for the ROCA
 /// fingerprint with nothing derived, with the envelopes that still name
 /// them. A superseded key is unused across boots only while no envelope

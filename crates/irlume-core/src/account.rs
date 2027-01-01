@@ -88,20 +88,42 @@ pub fn install_resolver(resolver: fn(&str) -> Resolution) -> bool {
     RESOLVER.set(resolver).is_ok()
 }
 
+fn lookup_with(mut getpwnam: impl FnMut(usize) -> (libc::c_int, Option<u32>)) -> Resolution {
+    let mut size = 4096usize;
+    loop {
+        let (rc, uid) = getpwnam(size);
+        if rc == libc::EINTR {
+            continue;
+        }
+        if rc == libc::ERANGE && size < 1 << 20 {
+            size *= 4;
+            continue;
+        }
+        return match (rc, uid) {
+            (0, Some(uid)) => Resolution::Uid(uid),
+            // POSIX: no entry is a zero return with a null result. A nonzero
+            // return may also mean "not found" for some NSS modules, but it
+            // cannot be told apart from a failed lookup, so it is unknown.
+            (0, None) => Resolution::NoAccount,
+            _ => Resolution::Unknown,
+        };
+    }
+}
+
 fn lookup(user: &str) -> Resolution {
     let Ok(name) = std::ffi::CString::new(user) else {
         // No account name contains a NUL byte.
         return Resolution::NoAccount;
     };
-    let mut size = 4096usize;
-    loop {
-        let mut buf = vec![0 as libc::c_char; size];
+    let mut buf = Vec::new();
+    lookup_with(|size| {
+        buf.resize(size, 0 as libc::c_char);
         // SAFETY: an all-zero `passwd` is a valid value for this plain C
         // struct; getpwnam_r fills it in on success.
         let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
         let mut result: *mut libc::passwd = std::ptr::null_mut();
         // SAFETY: every pointer is valid for the call, `buf` is owned here and
-        // `size` bytes long, and `result` points into `pwd` on success.
+        // `buf.len()` bytes long, and `result` points into `pwd` on success.
         let rc = unsafe {
             libc::getpwnam_r(
                 name.as_ptr(),
@@ -111,19 +133,9 @@ fn lookup(user: &str) -> Resolution {
                 &mut result,
             )
         };
-        if rc == libc::ERANGE && size < 1 << 20 {
-            size *= 4;
-            continue;
-        }
-        return match (rc, result.is_null()) {
-            (0, false) => Resolution::Uid(pwd.pw_uid),
-            // POSIX: no entry is a zero return with a null result. A nonzero
-            // return may also mean "not found" for some NSS modules, but it
-            // cannot be told apart from a failed lookup, so it is unknown.
-            (0, true) => Resolution::NoAccount,
-            _ => Resolution::Unknown,
-        };
-    }
+        let uid = (rc == 0 && !result.is_null()).then_some(pwd.pw_uid);
+        (rc, uid)
+    })
 }
 
 /// How a registered answer for a name was made.
@@ -747,5 +759,63 @@ mod tests {
             "{error}"
         );
         assert!(!error.contains('\u{2014}'));
+    }
+
+    #[test]
+    fn lookup_with_retries_on_eintr_and_grows_on_erange() {
+        // EINTR retries without growing the buffer and returns the resolved UID.
+        let mut eintr_sizes = Vec::new();
+        let mut calls = 0usize;
+        let res = lookup_with(|size| {
+            eintr_sizes.push(size);
+            calls += 1;
+            if calls <= 2 {
+                (libc::EINTR, None)
+            } else {
+                (0, Some(1000))
+            }
+        });
+        assert_eq!(res, Resolution::Uid(1000));
+        assert_eq!(eintr_sizes, vec![4096, 4096, 4096]);
+
+        // EINTR interleaved with ERANGE retries EINTR in place and grows 4x on ERANGE.
+        let mut mixed_sizes = Vec::new();
+        let mut step = 0usize;
+        let res = lookup_with(|size| {
+            mixed_sizes.push(size);
+            step += 1;
+            match step {
+                1 => (libc::EINTR, None),
+                2 => (libc::ERANGE, None),
+                3 => (libc::EINTR, None),
+                _ => (0, Some(2000)),
+            }
+        });
+        assert_eq!(res, Resolution::Uid(2000));
+        assert_eq!(mixed_sizes, vec![4096, 4096, 16384, 16384]);
+
+        // EINTR followed by missing entry returns NoAccount.
+        let mut seen = false;
+        let res = lookup_with(|_| {
+            if !seen {
+                seen = true;
+                (libc::EINTR, None)
+            } else {
+                (0, None)
+            }
+        });
+        assert_eq!(res, Resolution::NoAccount);
+
+        // Non-retryable error returns Unknown.
+        assert_eq!(lookup_with(|_| (libc::EIO, None)), Resolution::Unknown);
+
+        // Unbounded ERANGE stops at the 1 MiB ceiling and returns Unknown.
+        let mut cap_sizes = Vec::new();
+        let res = lookup_with(|size| {
+            cap_sizes.push(size);
+            (libc::ERANGE, None)
+        });
+        assert_eq!(res, Resolution::Unknown);
+        assert_eq!(*cap_sizes.last().unwrap(), 1 << 20);
     }
 }

@@ -184,16 +184,6 @@ pub fn all_for_policy<'a, 'b>(
         .filter(move |s| s.pol == policy_digest && s.pcrs == pcrs)
 }
 
-/// Find a signature whose authorized policy digest equals `policy_digest`
-/// (and that covers exactly `pcrs`). Returns the first match.
-pub fn find_for_policy<'a>(
-    sigs: &'a [PcrSignature],
-    pcrs: &[u32],
-    policy_digest: &[u8],
-) -> Option<&'a PcrSignature> {
-    all_for_policy(sigs, pcrs, policy_digest).next()
-}
-
 /// The PCR set covered by the discovered signatures (e.g. `[11]`). Used to seal
 /// against exactly the PCRs systemd signs, rather than guessing. Returns the
 /// first entry's `pcrs` for the requested bank; `None` if no signatures.
@@ -242,9 +232,13 @@ mod tests {
     #[test]
     fn find_matches_policy_and_pcrs() {
         let sigs = parse_signatures(FIXTURE, "sha256").unwrap();
-        assert!(find_for_policy(&sigs, &[11], &[0xde, 0xad, 0xbe, 0xef]).is_some());
-        assert!(find_for_policy(&sigs, &[7, 11], &[0xde, 0xad, 0xbe, 0xef]).is_none());
-        assert!(find_for_policy(&sigs, &[11], &[0x00]).is_none());
+        assert!(all_for_policy(&sigs, &[11], &[0xde, 0xad, 0xbe, 0xef])
+            .next()
+            .is_some());
+        assert!(all_for_policy(&sigs, &[7, 11], &[0xde, 0xad, 0xbe, 0xef])
+            .next()
+            .is_none());
+        assert!(all_for_policy(&sigs, &[11], &[0x00]).next().is_none());
 
         let dual = r#"{
           "sha256": [

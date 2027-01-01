@@ -111,11 +111,11 @@ Before confirming a destructive uninstall, save non-secret configuration and sto
 
 `irlume uninstall` adapts to the host's immutable origin (see [Immutable and atomic Linux](IMMUTABLE.md)):
 
-- **Fedora Atomic / Universal Blue (`rpm-ostree` layered):** checks the GNOME keyring token guard upfront, completes PAM unwiring, daemon stop, and state cleanup, runs `rpm-ostree uninstall` across all layered `irlume*` packages, deletes verified single-section `archledger/irlume` (or `archledger/irlume-nightly`) Copr `.repo` files (leaving multi-repo or symlinked files untouched), and requires `systemctl reboot` to finish removal.
+- **Fedora Atomic / Universal Blue (`rpm-ostree` layered):** checks the GNOME keyring token guard upfront, completes PAM unwiring, daemon stop, and state cleanup, runs `rpm-ostree uninstall` across the layered `irlume*` packages (intentionally preserving `irlume-bitwarden-polkit`, which serves Bitwarden rather than `irlume`), deletes verified single-section `archledger/irlume` (or `archledger/irlume-nightly`) Copr `.repo` files (leaving multi-repo or symlinked files untouched), and requires `systemctl reboot` to finish removal.
 - **Custom `bootc` / base OCI image (`bootc OCI image`):** refuses upfront before mutating anything. Run `sudo irlume login disable --apply`, remove `irlume` from your Containerfile (or rebase to an image without it), run `sudo bootc upgrade`, reboot, and remove `/var/lib/irlume` and `/etc/irlume` manually if desired.
 - **NixOS:** refuses upfront. Set `services.irlume.enable = false`, run `sudo nixos-rebuild switch`, and remove leftover local state under `/var/lib/irlume` and `/etc/irlume` manually ([NIXOS.md](NIXOS.md)).
 - **openSUSE Atomic (`openSUSE transactional-update RPM`):** completes PAM/state teardown, runs `sudo transactional-update --non-interactive pkg rm irlume`, and requires `systemctl reboot` to activate the new snapshot.
-- **`systemd-sysext`, SteamOS, Vanilla OS (`abroot`), and generic read-only `/usr`:** refuses upfront before touching `/usr`. Run `sudo irlume login disable --apply`, delete `/var/lib/extensions/irlume*`, and run `sudo systemd-sysext refresh` (or remove manually placed files via `abroot shell` or `steamos-readonly`).
+- **`systemd-sysext`, SteamOS, Vanilla OS (`abroot`), and generic read-only `/usr`:** refuses upfront before touching `/usr`. Run `sudo irlume login disable --apply`, delete the exact detected extension image or directory under `/run/extensions/` or `/var/lib/extensions/` reported by `irlume uninstall`, and run `sudo systemd-sysext refresh` (or remove manually placed files via `abroot shell` or `steamos-readonly`).
 
 ### Manual uninstall recovery
 

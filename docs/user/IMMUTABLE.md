@@ -93,7 +93,7 @@ sudo irlume uninstall --keep-data  # keeps enrollment and /etc/irlume
 systemctl reboot
 ```
 
-`irlume uninstall` checks the GNOME keyring token guard upfront before confirmation, PAM unwiring, daemon teardown, and eligible TPM SRK eviction, then runs `rpm-ostree uninstall` across every layered `irlume*` package listed in `requested-packages` / `requested-local-packages` (`irlume`, `irlume-selinux`, `irlume-kcm`, `irlume-bitwarden-polkit`). Afterward, it deletes verified regular, non-symlink, single-section `archledger/irlume` (or `archledger/irlume-nightly`) Copr `.repo` files under `/etc/yum.repos.d/` while leaving any multi-section or symlinked `.repo` files untouched and reporting them for manual cleanup. Reboot to finish removing the layered packages.
+`irlume uninstall` checks the GNOME keyring token guard upfront before confirmation, PAM unwiring, daemon teardown, and eligible TPM SRK eviction, then runs `rpm-ostree uninstall` across the layered `irlume*` packages listed in `requested-packages`, `requested-local-packages`, or `requested-local-fileoverride-packages` (`irlume`, `irlume-selinux`, `irlume-kcm`) while intentionally leaving `irlume-bitwarden-polkit` in place because it serves Bitwarden rather than `irlume` (matching `dnf remove irlume`). Afterward, it deletes verified regular, non-symlink, single-section `archledger/irlume` (or `archledger/irlume-nightly`) Copr `.repo` files under `/etc/yum.repos.d/` while leaving any multi-section or symlinked `.repo` files untouched and reporting them for manual cleanup. Reboot to finish removing the layered packages.
 
 ## Universal Blue and custom `bootc` images
 
@@ -230,12 +230,12 @@ Check `systemd-sysext status` and `irlume doctor`, then run `irlume tui` or `sud
 
 ### Updating, removing, and OS-update caveats
 
-- **Update:** replace `/var/lib/extensions/irlume*.raw` with the new image and run `sudo systemd-sysext refresh && sudo systemctl restart irlumed`.
-- **Remove:** `irlume uninstall` detects active or installed extensions (`/run/extensions/irlume`, `/var/lib/extensions/irlume.raw`, `/var/lib/extensions/irlume-<ver>.raw`, `/var/lib/extensions/irlume_<ver>.raw`, or `/var/lib/extensions/irlume/`) and refuses package-manager removal cleanly upfront. Run:
+- **Update:** replace your installed `irlume` extension image (under `/var/lib/extensions/` or `/run/extensions/`, matching the path reported by `irlume doctor` / `irlume update --check`) with the new image and run `sudo systemd-sysext refresh && sudo systemctl restart irlumed`.
+- **Remove:** `irlume uninstall` detects active or installed extensions (`/run/extensions/irlume`, `/run/extensions/irlume.raw`, `/var/lib/extensions/irlume.raw`, `/var/lib/extensions/irlume-<ver>.raw`, `/var/lib/extensions/irlume_<ver>.raw`, or `/var/lib/extensions/irlume/`) and refuses package-manager removal cleanly upfront, printing the exact detected path to remove. Run:
   ```sh
   sudo irlume login disable --apply
   sudo systemctl disable --now irlumed.socket irlumed.service
-  sudo rm -rf /var/lib/extensions/irlume*
+  sudo rm -f /var/lib/extensions/irlume.raw   # or the exact /run/extensions/... or /var/lib/extensions/... path reported by irlume uninstall (use -rf for an unpacked directory)
   sudo systemd-sysext refresh
   ```
   Then remove `/etc/pam.d/irlume-retry-reset`, `/var/lib/irlume`, and `/etc/irlume` manually if desired.

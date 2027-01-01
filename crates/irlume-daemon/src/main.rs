@@ -2346,7 +2346,7 @@ fn main() {
                             }
                             let capture_mode_before = capture_mode_changes();
                             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                dispatch_scoped_session_delivering(req, &peer, &mut engine, &scope, authorization, session.as_ref(), position.as_ref(), &mut delivery)
+                                dispatch_scoped_session_delivering_prechecked(req, &peer, &mut engine, &scope, authorization, session.as_ref(), position.as_ref(), &mut delivery)
                             }));
                             if scoped_cancel.is_some() {
                                 let cancel = arbiter.cancel_token();
@@ -3797,8 +3797,14 @@ fn password_matches_login(user: &str, password: &[u8]) -> Option<bool> {
 /// a dispatch test can pin a known hash without reading the host's file.
 fn shadow_text() -> Option<zeroize::Zeroizing<String>> {
     #[cfg(test)]
-    if let Some(text) = SHADOW_STAND_IN.with(|s| s.borrow().clone()) {
-        return Some(zeroize::Zeroizing::new(text));
+    {
+        let hook = SHADOW_READ_HOOK.with(|h| h.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+        if let Some(text) = SHADOW_STAND_IN.with(|s| s.borrow().clone()) {
+            return Some(zeroize::Zeroizing::new(text));
+        }
     }
     std::fs::read_to_string("/etc/shadow")
         .ok()
@@ -3810,6 +3816,92 @@ thread_local! {
     /// What [`shadow_text`] returns on this thread while a test has set it.
     static SHADOW_STAND_IN: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    /// Optional one-shot callback invoked when [`shadow_text`] runs, allowing
+    /// tests to simulate an NSS account remap during login-password checking.
+    static SHADOW_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// How one secret-verification attempt settles its per-account throttle gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SecretSettlement {
+    /// Non-root caller proved knowledge of the secret before final completion
+    /// (clears the caller's gate without running root admin-clear).
+    Verified,
+    /// Operation completed successfully (clears the caller's gate, or runs
+    /// root admin-clear for the pinned account UID).
+    Completed,
+    /// Verification failed: record a failure strike and charge peer refusal.
+    Failure,
+    /// Policy refusal before completion: record a failure strike without
+    /// charging peer refusal.
+    FailureQuiet,
+    /// Non-verification backend abort: release only the pending reservation
+    /// while preserving any prior settled failures.
+    Release,
+}
+
+fn settle_secret_gate(
+    gate: Option<retry_throttle::recovery::SecretVerification>,
+    operation: &'static str,
+    scope: retry_throttle::recovery::SecretScope,
+    outcome: SecretSettlement,
+    peer_uid: u32,
+    account_uid: Option<u32>,
+) {
+    if let Some(gate) = gate {
+        match outcome {
+            SecretSettlement::Verified | SecretSettlement::Completed => {
+                if let Err(stage) = gate.record_success() {
+                    retry_throttle::recovery::warn_settlement_failure(
+                        operation, "clear", scope, stage,
+                    );
+                }
+            }
+            SecretSettlement::Failure => {
+                if let Err(stage) = gate.record_failure() {
+                    retry_throttle::recovery::warn_settlement_failure(
+                        operation,
+                        "failure-settlement",
+                        scope,
+                        stage,
+                    );
+                }
+                record_refusal(peer_uid);
+            }
+            SecretSettlement::FailureQuiet => {
+                if let Err(stage) = gate.record_failure() {
+                    retry_throttle::recovery::warn_settlement_failure(
+                        operation,
+                        "failure-settlement",
+                        scope,
+                        stage,
+                    );
+                }
+            }
+            SecretSettlement::Release => {
+                if let Err(stage) = gate.release_reservation() {
+                    retry_throttle::recovery::warn_settlement_failure(
+                        operation,
+                        "release-reservation",
+                        scope,
+                        stage,
+                    );
+                }
+            }
+        }
+    } else if peer_uid == 0 && outcome == SecretSettlement::Completed {
+        if let Err(stage) =
+            retry_throttle::recovery::SecretVerification::clear_for_account(account_uid, scope)
+        {
+            retry_throttle::recovery::warn_settlement_failure(
+                operation,
+                "admin-clear",
+                scope,
+                stage,
+            );
+        }
+    }
 }
 
 /// The user's VERIFIABLE `/etc/shadow` hash, or `None` when there is nothing to
@@ -5942,10 +6034,11 @@ fn unseal_keyring(
     // session-phase GNOME keyring token delivery of a typed-password login,
     // whose own desktop logind lists as live already (a lock screen
     // authenticates and never opens a session), and a module from before
-    // the flag. An auth-phase request is withheld too when irlumed cannot
-    // tell (logind's session state or the account cannot be read): the
-    // typed password still opens a password- or wallet-key-keyed keyring,
-    // and a GNOME keyring token still reaches the session phase.
+    // the flag. An auth-phase request is withheld too when logind's session
+    // state cannot be read (the typed password still opens a password- or
+    // wallet-key-keyed keyring, and a GNOME keyring token still reaches the
+    // session phase), while an account that does not resolve fails closed with
+    // `Response::Error` regardless of `auth_phase`.
     // Every request resolves the account here and holds the answer; the
     // release below checks the envelope's uid against it, and an auth-phase
     // request also asks logind about it. On the worker the answer is the uid
@@ -5954,20 +6047,24 @@ fn unseal_keyring(
     // holding it is refused while another request holds another uid for the
     // name, so the request never acts for that request's uid.
     let resolved = match resolve_account(&user) {
-        irlume_core::account::Resolution::Uid(uid) => Some(uid),
+        irlume_core::account::Resolution::Uid(uid) => uid,
         irlume_core::account::Resolution::NoAccount | irlume_core::account::Resolution::Unknown => {
-            None
+            return Response::Error(
+                irlume_common::Error::Policy(
+                    "the keyring account did not resolve when this request was registered, so \
+                     nothing was released; retry when the account resolves"
+                        .into(),
+                )
+                .to_string(),
+            );
         }
     };
-    let _account_uid = match resolved
-        .map(|uid| irlume_core::account::hold(&user, uid))
-        .transpose()
-    {
+    let _account_uid = match irlume_core::account::hold(&user, resolved) {
         Ok(held) => held,
         Err(error) => return Response::Error(error.to_string()),
     };
     if auth_phase {
-        let live = resolved.and_then(attempt_record::local_graphical_session);
+        let live = attempt_record::local_graphical_session(resolved);
         if live != Some(false) {
             let why = if live == Some(true) {
                 "has a live local graphical session"
@@ -6012,7 +6109,7 @@ fn unseal_keyring(
             Response::PasswordUnsealed {
                 kind: crate::users::core_to_wire_kind(unsealed.kind),
                 secret: irlume_common::SecretBytes::new(unsealed.secret.to_vec()),
-                uid: resolved,
+                uid: Some(resolved),
             }
         }
         Err(e) => {
@@ -6042,6 +6139,10 @@ fn dispatch_before_engine(req: Request, peer: &Peer) -> Response {
     if let Some(resp) = pregate(&req, peer) {
         return resp;
     }
+    dispatch_before_engine_prechecked(req, peer)
+}
+
+fn dispatch_before_engine_prechecked(req: Request, peer: &Peer) -> Response {
     match req {
         Request::UnsealKeyring {
             user,
@@ -6326,6 +6427,7 @@ fn serve_peer_until(
             // The recent-event ring and saved sensor policy exist independently
             // of model/camera readiness. Keep those observations available during
             // startup instead of replacing them with a generic starting reply.
+            let mut pregate_checked = false;
             if matches!(
                 req,
                 Request::LiveStatus
@@ -6342,8 +6444,9 @@ fn serve_peer_until(
                 if let Some(resp) = pregate(&req, &peer) {
                     return respond(stream, &resp);
                 }
+                pregate_checked = true;
                 if let Some(resp) =
-                    dispatch_status_with_diagnostics(&req, &peer, Some(diagnostic_state))
+                    dispatch_status_with_diagnostics_prechecked(&req, &peer, Some(diagnostic_state))
                 {
                     return respond(stream, &resp);
                 }
@@ -6355,35 +6458,42 @@ fn serve_peer_until(
                 if let Some(response) = pregate(&req, &peer) {
                     return respond(stream, &response);
                 }
-                let response = retry_recovery::dispatch(&req, &peer, &stream);
+                let response = retry_recovery::dispatch_prechecked(&req, &peer, &stream);
                 return respond(stream, &response);
             }
             // No engine yet means no worker to queue for.
             if !engine_ready.load(std::sync::atomic::Ordering::Acquire) {
-                return respond(stream, &dispatch_before_engine(req, &peer));
+                let response = if pregate_checked {
+                    dispatch_before_engine_prechecked(req, &peer)
+                } else {
+                    dispatch_before_engine(req, &peer)
+                };
+                return respond(stream, &response);
             }
-            if let Some(resp) = pregate(&req, &peer) {
-                // This is a completed production request even though it never
-                // queues: retain its failed Status diagnostic before replying,
-                // and file a refused face attempt (ADR-0030 §5) — it named
-                // no camera.
-                let scope = diagnostic_state.begin_for(
-                    diagnostic_operation_class(&req),
-                    diagnostic_owner(&req, &peer),
-                );
-                scope.finish(categorical_outcome(&resp));
-                if peer_may_file_for(&req, &peer) {
-                    if let Some(attempt) =
-                        AttemptContext::for_request(&req, &peer, scope.owner(), || None)
-                    {
-                        // Whatever the reply shape, an authority or
-                        // confirmation refusal is a policy decision before
-                        // any camera.
-                        note_pre_camera(irlume_common::OutcomeCause::Policy);
-                        attempt.file(&resp, diagnostics::CaptureEvidence::NONE);
+            if !pregate_checked {
+                if let Some(resp) = pregate(&req, &peer) {
+                    // This is a completed production request even though it never
+                    // queues: retain its failed Status diagnostic before replying,
+                    // and file a refused face attempt (ADR-0030 §5): it named
+                    // no camera.
+                    let scope = diagnostic_state.begin_for(
+                        diagnostic_operation_class(&req),
+                        diagnostic_owner(&req, &peer),
+                    );
+                    scope.finish(categorical_outcome(&resp));
+                    if peer_may_file_for(&req, &peer) {
+                        if let Some(attempt) =
+                            AttemptContext::for_request(&req, &peer, scope.owner(), || None)
+                        {
+                            // Whatever the reply shape, an authority or
+                            // confirmation refusal is a policy decision before
+                            // any camera.
+                            note_pre_camera(irlume_common::OutcomeCause::Policy);
+                            attempt.file(&resp, diagnostics::CaptureEvidence::NONE);
+                        }
                     }
+                    return respond(stream, &resp);
                 }
-                return respond(stream, &resp);
             }
             let authorization = match operation_authorization::authorize(&req, &peer, &stream) {
                 Ok(grant) => grant,
@@ -6405,7 +6515,7 @@ fn serve_peer_until(
             // published, so every later listing missed too.
             if class == arbiter::Class::Status {
                 if let Some(resp) =
-                    dispatch_status_with_diagnostics(&req, &peer, Some(diagnostic_state))
+                    dispatch_status_with_diagnostics_prechecked(&req, &peer, Some(diagnostic_state))
                 {
                     return respond(stream, &resp);
                 }
@@ -8966,10 +9076,12 @@ fn redact_model_cache_status(
 /// EXCEPT that the shared [`pregate`] answers a bad username or an
 /// unauthorized peer here whatever the request is: `serve`
 /// only routes status requests here, and `dispatch` wants that answer anyway.
+#[cfg(test)]
 fn dispatch_status(req: &Request, peer: &Peer) -> Option<Response> {
     dispatch_status_with_diagnostics(req, peer, None)
 }
 
+#[cfg(test)]
 fn dispatch_status_with_diagnostics(
     req: &Request,
     peer: &Peer,
@@ -8978,6 +9090,16 @@ fn dispatch_status_with_diagnostics(
     if let Some(resp) = pregate(req, peer) {
         return Some(resp);
     }
+    dispatch_status_with_diagnostics_prechecked(req, peer, diagnostic_state)
+}
+
+/// Status dispatch for callers that have already enforced
+/// [`pregate`], avoiding redundant NSS lookups.
+fn dispatch_status_with_diagnostics_prechecked(
+    req: &Request,
+    peer: &Peer,
+    diagnostic_state: Option<&diagnostics::DiagnosticState>,
+) -> Option<Response> {
     if matches!(req, Request::BackendStatus) {
         return Some(Response::Error(
             "backend status requires the passive listener".into(),
@@ -11776,6 +11898,7 @@ fn dispatch_scoped_session(
 /// an authentication decision can be delivered before the camera pair is
 /// released (ADR-0027). When that happened, `delivery.delivered` is set and
 /// the returned reply must not be sent again.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn dispatch_scoped_session_delivering(
     req: Request,
@@ -11786,6 +11909,55 @@ fn dispatch_scoped_session_delivering(
     session: Option<&enrollment_session::Worker>,
     position: Option<&position_session::Worker>,
     delivery: &mut Delivery<'_>,
+) -> WorkerReply {
+    dispatch_scoped_session_delivering_with_gate(
+        req,
+        peer,
+        engine,
+        scope,
+        authorization,
+        session,
+        position,
+        delivery,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_scoped_session_delivering_prechecked(
+    req: Request,
+    peer: &Peer,
+    engine: &mut irlume_auth::Engine,
+    scope: &diagnostics::OperationScope,
+    authorization: Option<operation_authorization::Grant>,
+    session: Option<&enrollment_session::Worker>,
+    position: Option<&position_session::Worker>,
+    delivery: &mut Delivery<'_>,
+) -> WorkerReply {
+    dispatch_scoped_session_delivering_with_gate(
+        req,
+        peer,
+        engine,
+        scope,
+        authorization,
+        session,
+        position,
+        delivery,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_scoped_session_delivering_with_gate(
+    req: Request,
+    peer: &Peer,
+    engine: &mut irlume_auth::Engine,
+    scope: &diagnostics::OperationScope,
+    authorization: Option<operation_authorization::Grant>,
+    session: Option<&enrollment_session::Worker>,
+    position: Option<&position_session::Worker>,
+    delivery: &mut Delivery<'_>,
+    prechecked: bool,
 ) -> WorkerReply {
     let mut completion = None;
     // Armed on the delivery, outside the arms: whichever path sends the
@@ -11813,6 +11985,7 @@ fn dispatch_scoped_session_delivering(
         position,
         &mut completion,
         delivery,
+        prechecked,
     );
     engine.expect_profile_generation(None);
     if !is_face_grant(&response) {
@@ -12408,25 +12581,31 @@ fn dispatch_scoped_session_inner(
     position: Option<&position_session::Worker>,
     completion: &mut Option<FaceCompletion>,
     delivery: &mut Delivery<'_>,
+    prechecked: bool,
 ) -> Response {
+    // Every arm below runs with the posture table already enforced: the
+    // username screened for traversal, and the declared privilege satisfied
+    // (#344). Production worker jobs already passed `pregate` on their
+    // connection thread; direct test callers still run it once here.
+    if !prechecked {
+        if let Some(resp) = pregate(&req, peer) {
+            return resp;
+        }
+    }
     // Status requests are normally answered on the connection thread and
-    // never reach here; delegating keeps this dispatch total (and identical
-    // in behavior) if one is ever submitted anyway. The pregate rides inside.
+    // never reach here; delegating only `Class::Status` keeps this dispatch
+    // total without making non-status requests pay `dispatch_status` overhead.
     // A `ListProfiles` here is one the connection thread could not answer
     // from the cached summary, and the worker loads it for the uid the
     // request was registered for ([`worker_account_uid`]): a summary cached
     // since then can belong to the uid the name resolves to now, which is
     // another account when the name moved while the request waited.
-    if !matches!(req, Request::ListProfiles { .. }) {
-        if let Some(resp) = dispatch_status(&req, peer) {
+    if arbiter::classify(&req) == arbiter::Class::Status
+        && !matches!(req, Request::ListProfiles { .. })
+    {
+        if let Some(resp) = dispatch_status_with_diagnostics_prechecked(&req, peer, None) {
             return resp;
         }
-    }
-    // Every arm below runs with the posture table already enforced: the
-    // username screened for traversal, and the declared privilege satisfied
-    // (#344). No arm re-checks either.
-    if let Some(resp) = pregate(&req, peer) {
-        return resp;
     }
     let _account_uid = match worker_account_uid(&req, peer, scope.owner()) {
         Ok(held) => held,
@@ -13637,9 +13816,10 @@ fn dispatch_after_authorization(
             }
             // Durable per-account secret-verification rate limit for non-root
             // callers before touching /etc/shadow or token-wrap decryption.
+            let account_uid = request_account_uid(peer, scope.owner());
             let mut secret_throttle = if peer.uid != 0 {
-                match retry_throttle::recovery::SecretVerification::for_user(
-                    &user,
+                match retry_throttle::recovery::SecretVerification::for_account(
+                    account_uid,
                     retry_throttle::recovery::SecretScope::Seal,
                 )
                 .and_then(|gate| gate.reserve_attempt().map(|()| gate))
@@ -13654,18 +13834,29 @@ fn dispatch_after_authorization(
                 None
             };
             let verified = password_matches_login(&user, password.expose());
+            // Re-check NSS immediately after login-password verification for
+            // every secret kind (LoginPassword, KdeWalletKey and token), so a
+            // remap during /etc/shadow verification never proceeds to seal.
+            if let Some(refusal) = refuse_moved_account("SealPassword", &user) {
+                settle_secret_gate(
+                    secret_throttle.take(),
+                    "SealPassword",
+                    retry_throttle::recovery::SecretScope::Seal,
+                    SecretSettlement::Release,
+                    peer.uid,
+                    account_uid,
+                );
+                return refusal;
+            }
             if verified == Some(false) {
-                if let Some(gate) = secret_throttle.take() {
-                    if let Err(stage) = gate.record_failure() {
-                        retry_throttle::recovery::warn_settlement_failure(
-                            "SealPassword",
-                            "failure-settlement",
-                            retry_throttle::recovery::SecretScope::Seal,
-                            stage,
-                        );
-                    }
-                    record_refusal(peer.uid);
-                }
+                settle_secret_gate(
+                    secret_throttle.take(),
+                    "SealPassword",
+                    retry_throttle::recovery::SecretScope::Seal,
+                    SecretSettlement::Failure,
+                    peer.uid,
+                    account_uid,
+                );
                 jout_notice!(
                     "irlumed: SealPassword: '{user}': the password does not match the login \
                      password; nothing was changed"
@@ -13677,17 +13868,14 @@ fn dispatch_after_authorization(
             }
             if verified.is_none() {
                 if let Some(refusal) = refuse_unverified_token_rearm(&user, &armed_kind) {
-                    if let Some(gate) = secret_throttle.take() {
-                        if let Err(stage) = gate.record_failure() {
-                            retry_throttle::recovery::warn_settlement_failure(
-                                "SealPassword",
-                                "failure-settlement",
-                                retry_throttle::recovery::SecretScope::Seal,
-                                stage,
-                            );
-                        }
-                        record_refusal(peer.uid);
-                    }
+                    settle_secret_gate(
+                        secret_throttle.take(),
+                        "SealPassword",
+                        retry_throttle::recovery::SecretScope::Seal,
+                        SecretSettlement::Failure,
+                        peer.uid,
+                        account_uid,
+                    );
                     return refusal;
                 }
             }
@@ -13698,29 +13886,25 @@ fn dispatch_after_authorization(
             if let Some(refusal) =
                 refuse_irreversible_seal(&user, &armed_kind, core_kind, forced_kind.is_some())
             {
-                if let Some(gate) = secret_throttle.take() {
-                    if let Err(stage) = gate.record_failure() {
-                        retry_throttle::recovery::warn_settlement_failure(
-                            "SealPassword",
-                            "failure-settlement",
-                            retry_throttle::recovery::SecretScope::Seal,
-                            stage,
-                        );
-                    }
-                }
+                settle_secret_gate(
+                    secret_throttle.take(),
+                    "SealPassword",
+                    retry_throttle::recovery::SecretScope::Seal,
+                    SecretSettlement::FailureQuiet,
+                    peer.uid,
+                    account_uid,
+                );
                 return refusal;
             }
             if verified == Some(true) && !already_token {
-                if let Some(gate) = secret_throttle.take() {
-                    if let Err(stage) = gate.record_success() {
-                        retry_throttle::recovery::warn_settlement_failure(
-                            "SealPassword",
-                            "clear",
-                            retry_throttle::recovery::SecretScope::Seal,
-                            stage,
-                        );
-                    }
-                }
+                settle_secret_gate(
+                    secret_throttle.take(),
+                    "SealPassword",
+                    retry_throttle::recovery::SecretScope::Seal,
+                    SecretSettlement::Verified,
+                    peer.uid,
+                    account_uid,
+                );
             }
             if core_kind == irlume_core::envelope::SecretKind::GnomeKeyringToken {
                 // The CLI helper checks the exact delivery stack under the same
@@ -13731,52 +13915,26 @@ fn dispatch_after_authorization(
                     match token_delivery::acquire_cancellable(&user, &|| engine.stop_requested()) {
                         Ok(guard) => guard,
                         Err(reason) => {
-                            if let Some(gate) = secret_throttle.take() {
-                                if verified == Some(true) {
-                                    if let Err(stage) = gate.release_reservation() {
-                                        retry_throttle::recovery::warn_settlement_failure(
-                                            "SealPassword",
-                                            "release-reservation",
-                                            retry_throttle::recovery::SecretScope::Seal,
-                                            stage,
-                                        );
-                                    }
-                                } else if verified.is_none() {
-                                    if let Err(stage) = gate.record_failure() {
-                                        retry_throttle::recovery::warn_settlement_failure(
-                                            "SealPassword",
-                                            "failure-settlement",
-                                            retry_throttle::recovery::SecretScope::Seal,
-                                            stage,
-                                        );
-                                    }
-                                }
-                            }
+                            settle_secret_gate(
+                                secret_throttle.take(),
+                                "SealPassword",
+                                retry_throttle::recovery::SecretScope::Seal,
+                                SecretSettlement::Release,
+                                peer.uid,
+                                account_uid,
+                            );
                             return Response::Error(reason.into());
                         }
                     };
                 if let Some(refusal) = refuse_moved_account("SealPassword", &user) {
-                    if let Some(gate) = secret_throttle.take() {
-                        if verified == Some(true) {
-                            if let Err(stage) = gate.release_reservation() {
-                                retry_throttle::recovery::warn_settlement_failure(
-                                    "SealPassword",
-                                    "release-reservation",
-                                    retry_throttle::recovery::SecretScope::Seal,
-                                    stage,
-                                );
-                            }
-                        } else if verified.is_none() {
-                            if let Err(stage) = gate.record_failure() {
-                                retry_throttle::recovery::warn_settlement_failure(
-                                    "SealPassword",
-                                    "failure-settlement",
-                                    retry_throttle::recovery::SecretScope::Seal,
-                                    stage,
-                                );
-                            }
-                        }
-                    }
+                    settle_secret_gate(
+                        secret_throttle.take(),
+                        "SealPassword",
+                        retry_throttle::recovery::SecretScope::Seal,
+                        SecretSettlement::Release,
+                        peer.uid,
+                        account_uid,
+                    );
                     return refusal;
                 }
                 let armed = if already_token {
@@ -13787,30 +13945,14 @@ fn dispatch_after_authorization(
                 };
                 return match armed {
                     Ok(token) => {
-                        if let Some(gate) = secret_throttle.take() {
-                            if let Err(stage) = gate.record_success() {
-                                retry_throttle::recovery::warn_settlement_failure(
-                                    "SealPassword",
-                                    "clear",
-                                    retry_throttle::recovery::SecretScope::Seal,
-                                    stage,
-                                );
-                            }
-                        } else if peer.uid == 0 {
-                            if let Err(stage) =
-                                retry_throttle::recovery::SecretVerification::clear_for_user(
-                                    &user,
-                                    retry_throttle::recovery::SecretScope::Seal,
-                                )
-                            {
-                                retry_throttle::recovery::warn_settlement_failure(
-                                    "SealPassword",
-                                    "admin-clear",
-                                    retry_throttle::recovery::SecretScope::Seal,
-                                    stage,
-                                );
-                            }
-                        }
+                        settle_secret_gate(
+                            secret_throttle.take(),
+                            "SealPassword",
+                            retry_throttle::recovery::SecretScope::Seal,
+                            SecretSettlement::Completed,
+                            peer.uid,
+                            account_uid,
+                        );
                         jout_notice!(
                             "irlumed: SealPassword: sealed a GNOME keyring token for '{user}' \
                              ({}); caller must now re-key the login keyring",
@@ -13826,43 +13968,25 @@ fn dispatch_after_authorization(
                         }
                     }
                     Err(e) => {
-                        if let Some(gate) = secret_throttle.take() {
-                            let wrong_wrap_password = already_token
-                                && matches!(
-                                    &e,
-                                    irlume_common::Error::Policy(msg)
-                                        if msg.contains("does not open the recovery wrap")
-                                );
-                            if wrong_wrap_password {
-                                if let Err(stage) = gate.record_failure() {
-                                    retry_throttle::recovery::warn_settlement_failure(
-                                        "SealPassword",
-                                        "failure-settlement",
-                                        retry_throttle::recovery::SecretScope::Seal,
-                                        stage,
-                                    );
-                                }
-                                record_refusal(peer.uid);
-                            } else if verified == Some(true) {
-                                if let Err(stage) = gate.release_reservation() {
-                                    retry_throttle::recovery::warn_settlement_failure(
-                                        "SealPassword",
-                                        "release-reservation",
-                                        retry_throttle::recovery::SecretScope::Seal,
-                                        stage,
-                                    );
-                                }
-                            } else if verified.is_none() {
-                                if let Err(stage) = gate.record_failure() {
-                                    retry_throttle::recovery::warn_settlement_failure(
-                                        "SealPassword",
-                                        "failure-settlement",
-                                        retry_throttle::recovery::SecretScope::Seal,
-                                        stage,
-                                    );
-                                }
-                            }
-                        }
+                        let wrong_wrap_password = already_token
+                            && matches!(
+                                &e,
+                                irlume_common::Error::Policy(msg)
+                                    if msg.contains("does not open the recovery wrap")
+                            );
+                        let settlement = if wrong_wrap_password {
+                            SecretSettlement::Failure
+                        } else {
+                            SecretSettlement::Release
+                        };
+                        settle_secret_gate(
+                            secret_throttle.take(),
+                            "SealPassword",
+                            retry_throttle::recovery::SecretScope::Seal,
+                            settlement,
+                            peer.uid,
+                            account_uid,
+                        );
                         Response::Error(e.to_string())
                     }
                 };
@@ -13883,47 +14007,27 @@ fn dispatch_after_authorization(
             let secret = match secret {
                 Ok(s) => s,
                 Err(e) => {
-                    if verified.is_none() {
-                        if let Some(gate) = secret_throttle.take() {
-                            if let Err(stage) = gate.record_failure() {
-                                retry_throttle::recovery::warn_settlement_failure(
-                                    "SealPassword",
-                                    "failure-settlement",
-                                    retry_throttle::recovery::SecretScope::Seal,
-                                    stage,
-                                );
-                            }
-                        }
-                    }
+                    settle_secret_gate(
+                        secret_throttle.take(),
+                        "SealPassword",
+                        retry_throttle::recovery::SecretScope::Seal,
+                        SecretSettlement::Release,
+                        peer.uid,
+                        account_uid,
+                    );
                     return Response::Error(e.to_string());
                 }
             };
             match irlume_core::keyring::seal_secret(&user, &secret, core_kind) {
                 Ok(()) => {
-                    if let Some(gate) = secret_throttle.take() {
-                        if let Err(stage) = gate.record_success() {
-                            retry_throttle::recovery::warn_settlement_failure(
-                                "SealPassword",
-                                "clear",
-                                retry_throttle::recovery::SecretScope::Seal,
-                                stage,
-                            );
-                        }
-                    } else if peer.uid == 0 {
-                        if let Err(stage) =
-                            retry_throttle::recovery::SecretVerification::clear_for_user(
-                                &user,
-                                retry_throttle::recovery::SecretScope::Seal,
-                            )
-                        {
-                            retry_throttle::recovery::warn_settlement_failure(
-                                "SealPassword",
-                                "admin-clear",
-                                retry_throttle::recovery::SecretScope::Seal,
-                                stage,
-                            );
-                        }
-                    }
+                    settle_secret_gate(
+                        secret_throttle.take(),
+                        "SealPassword",
+                        retry_throttle::recovery::SecretScope::Seal,
+                        SecretSettlement::Completed,
+                        peer.uid,
+                        account_uid,
+                    );
                     jout_notice!(
                         "irlumed: SealPassword: armed keyring unlock for '{user}' ({})",
                         core_kind.describe()
@@ -13931,18 +14035,14 @@ fn dispatch_after_authorization(
                     Response::PasswordSealed
                 }
                 Err(e) => {
-                    if verified.is_none() {
-                        if let Some(gate) = secret_throttle.take() {
-                            if let Err(stage) = gate.record_failure() {
-                                retry_throttle::recovery::warn_settlement_failure(
-                                    "SealPassword",
-                                    "failure-settlement",
-                                    retry_throttle::recovery::SecretScope::Seal,
-                                    stage,
-                                );
-                            }
-                        }
-                    }
+                    settle_secret_gate(
+                        secret_throttle.take(),
+                        "SealPassword",
+                        retry_throttle::recovery::SecretScope::Seal,
+                        SecretSettlement::Release,
+                        peer.uid,
+                        account_uid,
+                    );
                     Response::Error(e.to_string())
                 }
             }
@@ -14041,9 +14141,10 @@ fn dispatch_after_authorization(
             // release, so a root caller still has to present the user's
             // password. `password` zeroizes on drop. Non-root callers are
             // durably rate-limited against offline-style local brute-forcing.
+            let account_uid = request_account_uid(peer, scope.owner());
             let secret_throttle = if peer.uid != 0 {
-                match retry_throttle::recovery::SecretVerification::for_user(
-                    &user,
+                match retry_throttle::recovery::SecretVerification::for_account(
+                    account_uid,
                     retry_throttle::recovery::SecretScope::Disarm,
                 )
                 .and_then(|gate| gate.reserve_attempt().map(|()| gate))
@@ -14059,30 +14160,14 @@ fn dispatch_after_authorization(
             };
             match irlume_core::keyring::release_token_with_password(&user, password.expose()) {
                 Ok(token) => {
-                    if let Some(gate) = secret_throttle.as_ref() {
-                        if let Err(stage) = gate.record_success() {
-                            retry_throttle::recovery::warn_settlement_failure(
-                                "ReleaseTokenForDisarm",
-                                "clear",
-                                retry_throttle::recovery::SecretScope::Disarm,
-                                stage,
-                            );
-                        }
-                    } else if peer.uid == 0 {
-                        if let Err(stage) =
-                            retry_throttle::recovery::SecretVerification::clear_for_user(
-                                &user,
-                                retry_throttle::recovery::SecretScope::Disarm,
-                            )
-                        {
-                            retry_throttle::recovery::warn_settlement_failure(
-                                "ReleaseTokenForDisarm",
-                                "admin-clear",
-                                retry_throttle::recovery::SecretScope::Disarm,
-                                stage,
-                            );
-                        }
-                    }
+                    settle_secret_gate(
+                        secret_throttle,
+                        "ReleaseTokenForDisarm",
+                        retry_throttle::recovery::SecretScope::Disarm,
+                        SecretSettlement::Completed,
+                        peer.uid,
+                        account_uid,
+                    );
                     jout_notice!(
                         "irlumed: ReleaseTokenForDisarm: released '{user}'s keyring token \
                          (password verified against the recovery wrap)"
@@ -14094,17 +14179,19 @@ fn dispatch_after_authorization(
                     }
                 }
                 Err(e) => {
-                    if let Some(gate) = secret_throttle.as_ref() {
-                        if let Err(stage) = gate.record_failure() {
-                            retry_throttle::recovery::warn_settlement_failure(
-                                "ReleaseTokenForDisarm",
-                                "failure-settlement",
-                                retry_throttle::recovery::SecretScope::Disarm,
-                                stage,
-                            );
-                        }
-                        record_refusal(peer.uid);
-                    }
+                    let settlement = if matches!(&e, irlume_common::Error::Io(_)) {
+                        SecretSettlement::Release
+                    } else {
+                        SecretSettlement::Failure
+                    };
+                    settle_secret_gate(
+                        secret_throttle,
+                        "ReleaseTokenForDisarm",
+                        retry_throttle::recovery::SecretScope::Disarm,
+                        settlement,
+                        peer.uid,
+                        account_uid,
+                    );
                     Response::Error(e.to_string())
                 }
             }
@@ -14318,9 +14405,10 @@ fn dispatch_after_authorization(
             }
         }
         Request::RecoveryRestore { user, passphrase } => {
+            let account_uid = request_account_uid(peer, scope.owner());
             let secret_throttle = if peer.uid != 0 {
-                match retry_throttle::recovery::SecretVerification::for_user(
-                    &user,
+                match retry_throttle::recovery::SecretVerification::for_account(
+                    account_uid,
                     retry_throttle::recovery::SecretScope::Recovery,
                 )
                 .and_then(|gate| gate.reserve_attempt().map(|()| gate))
@@ -14340,47 +14428,36 @@ fn dispatch_after_authorization(
                 || engine.validate_profile_publication(),
             ) {
                 Ok(()) => {
-                    if let Some(gate) = secret_throttle.as_ref() {
-                        if let Err(stage) = gate.record_success() {
-                            retry_throttle::recovery::warn_settlement_failure(
-                                "RecoveryRestore",
-                                "clear",
-                                retry_throttle::recovery::SecretScope::Recovery,
-                                stage,
-                            );
-                        }
-                    } else if peer.uid == 0 {
-                        if let Err(stage) =
-                            retry_throttle::recovery::SecretVerification::clear_for_user(
-                                &user,
-                                retry_throttle::recovery::SecretScope::Recovery,
-                            )
-                        {
-                            retry_throttle::recovery::warn_settlement_failure(
-                                "RecoveryRestore",
-                                "admin-clear",
-                                retry_throttle::recovery::SecretScope::Recovery,
-                                stage,
-                            );
-                        }
-                    }
+                    settle_secret_gate(
+                        secret_throttle,
+                        "RecoveryRestore",
+                        retry_throttle::recovery::SecretScope::Recovery,
+                        SecretSettlement::Completed,
+                        peer.uid,
+                        account_uid,
+                    );
                     jout_notice!(
                         "irlumed: RecoveryRestore: re-sealed '{user}' template key to current PCRs"
                     );
                     Response::Ok(format!("template key restored and re-sealed for '{user}'"))
                 }
                 Err(e) => {
-                    if let Some(gate) = secret_throttle.as_ref() {
-                        if let Err(stage) = gate.record_failure() {
-                            retry_throttle::recovery::warn_settlement_failure(
-                                "RecoveryRestore",
-                                "failure-settlement",
-                                retry_throttle::recovery::SecretScope::Recovery,
-                                stage,
-                            );
-                        }
-                        record_refusal(peer.uid);
-                    }
+                    let settlement = if matches!(
+                        &e,
+                        irlume_common::Error::Tpm(_) | irlume_common::Error::Io(_)
+                    ) {
+                        SecretSettlement::Release
+                    } else {
+                        SecretSettlement::Failure
+                    };
+                    settle_secret_gate(
+                        secret_throttle,
+                        "RecoveryRestore",
+                        retry_throttle::recovery::SecretScope::Recovery,
+                        settlement,
+                        peer.uid,
+                        account_uid,
+                    );
                     Response::Error(e.to_string())
                 }
             }
@@ -15525,7 +15602,7 @@ fn admit_unseal_password_request(
     now: std::time::Instant,
 ) -> Result<retry_throttle::FaceAttempt, Box<Response>> {
     irlume_common::dlog!("UnsealPassword: request for '{}'", journal_safe(user));
-    match irlume_core::keyring::sealed_password_present(user) {
+    match has_sealed_password_for_account(user, irlume_core::account::resolve) {
         Ok(true) => {}
         Ok(false) => {
             note_pre_camera(irlume_common::OutcomeCause::Configuration);
@@ -19360,8 +19437,13 @@ mod tests {
             "authorized_for(",
             "uid_of(",
             "FaceAttempt::for_account(",
-            "Recovery::for_user(",
+            "Recovery::for_account(",
+            "SecretVerification::for_account(",
+            "SecretVerification::clear_for_account(",
             "dispatch_using(",
+            "dispatch_prechecked(",
+            "dispatch_status_with_diagnostics_prechecked(",
+            "admit_unseal_password_request(",
             "retry_throttle::record(",
             "retry_throttle::record_if(",
             // Files on the caller's thread in test builds.
@@ -34871,6 +34953,7 @@ mod tests {
     #[test]
     fn password_present_skips_kde_key_release_before_tpm_access() {
         let _g = env_lock();
+        let _account = irlume_core::account::remember("carol", 4100);
         let _sb = sandbox("password-present-kde");
         let path = irlume_core::keyring::envelope_path("carol");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -36106,6 +36189,631 @@ mod tests {
             "wrong recovery wrap password must charge refusal bucket"
         );
         refusal_state().lock().unwrap().clear();
+    }
+
+    /// TPM #8: a sealed keyring envelope left behind by a previous account
+    /// with a recycled UID must return `UnsealUnavailable` during admission
+    /// without reserving or burning a `FaceAttempt` retry strike.
+    #[test]
+    fn admit_unseal_password_returns_unseal_unavailable_for_recycled_uid_without_charging_retry() {
+        let _g = env_lock();
+        let _sb = sandbox("admit-unseal-recycled-uid");
+        let (me, owner) = own_account();
+        let stale_uid = owner.uid.wrapping_add(1);
+        let envelope = irlume_core::envelope::SealedEnvelope {
+            version: 1,
+            policy: irlume_core::envelope::PolicyKind::PcrLiteral,
+            secret: irlume_core::envelope::SecretKind::LoginPassword,
+            pcrs: vec![7],
+            public: Vec::new(),
+            private: Vec::new(),
+            pcr_values: Vec::new(),
+            password_wrap: None,
+            uid: Some(stale_uid),
+            parent: None,
+        };
+        envelope
+            .save(&irlume_core::keyring::envelope_path(&me))
+            .unwrap();
+
+        let _held = irlume_core::account::hold(&me, owner.uid).unwrap();
+        let mut limiter = FailureLineLimiter::default();
+        let err = admit_unseal_password_request(
+            &me,
+            Some(owner.uid),
+            &mut limiter,
+            std::time::Instant::now(),
+        )
+        .err()
+        .expect("recycled-UID envelope must be rejected at admission");
+        assert!(
+            matches!(*err, Response::UnsealUnavailable { .. }),
+            "expected UnsealUnavailable for recycled-UID envelope, got {err:?}"
+        );
+        let retry_file = irlume_common::state_dir()
+            .join("retry")
+            .join(format!("{}.json", owner.uid));
+        assert!(
+            !retry_file.exists(),
+            "recycled-UID UnsealUnavailable must not create or charge a FaceAttempt retry record"
+        );
+    }
+
+    /// TPM #9: `Recovery` and `SecretVerification` operate on a pinned numeric
+    /// UID rather than re-resolving usernames through NSS, and
+    /// `retry_recovery::dispatch` refuses when another request holds another UID.
+    #[test]
+    fn recovery_and_secret_verification_pin_numeric_uid_and_hold_account_conflict() {
+        use retry_throttle::recovery::{
+            Recovery, SecretScope, SecretVerification, SettlementStage,
+        };
+
+        let _g = env_lock();
+        let _sb = sandbox("pin-numeric-uid-recovery");
+        let (me, owner) = own_account();
+
+        assert!(Recovery::for_account(None).is_err());
+        assert!(SecretVerification::for_account(None, SecretScope::Seal).is_err());
+        assert_eq!(
+            SecretVerification::clear_for_account(None, SecretScope::Seal),
+            Err(SettlementStage::Open)
+        );
+
+        // Pin a stand-in remapping the username to another UID: opening by the
+        // already-pinned numeric UID still operates on `owner.uid`'s state.
+        let moved_uid = owner.uid.wrapping_add(17);
+        let _remap = irlume_core::account::remember(&me, moved_uid);
+        let gate = SecretVerification::for_account(Some(owner.uid), SecretScope::Recovery)
+            .expect("pinned numeric UID opens without following username remap");
+        gate.reserve_attempt().unwrap();
+        gate.record_failure().unwrap();
+        drop(gate);
+        assert!(
+            irlume_common::state_dir()
+                .join("retry")
+                .join(format!("{}.secret-recovery.json", owner.uid))
+                .is_file(),
+            "secret throttle state must be stored under the pinned numeric UID"
+        );
+        assert_eq!(
+            SecretVerification::clear_for_account(Some(owner.uid), SecretScope::Recovery),
+            Ok(())
+        );
+        drop(_remap);
+
+        // When another request holds a different UID for `me`, non-root
+        // `retry_recovery::dispatch` refuses via `gate_account_uid`.
+        if !owner_is_root() {
+            let _other = irlume_core::account::hold(&me, moved_uid).unwrap();
+            let (_client, server) = UnixStream::pair().unwrap();
+            let resp = retry_recovery::dispatch(
+                &Request::RetryStatus { user: me.clone() },
+                &owner,
+                &server,
+            );
+            assert!(
+                matches!(resp, Response::Error(ref msg) if msg.contains("holds another uid")),
+                "expected held-UID refusal from retry_recovery, got {resp:?}"
+            );
+        }
+    }
+
+    /// TPM #10: startup `UnsealKeyring` (`dispatch_before_engine` /
+    /// `unseal_keyring`) fails closed with `Response::Error` whenever the
+    /// account does not resolve (`NoAccount` or `Unknown`), never falling
+    /// through to `keyring::unseal_secret` even for an unbound envelope or
+    /// while another request holds a UID for that name.
+    #[test]
+    fn startup_unseal_keyring_fails_closed_on_unresolved_accounts() {
+        let _g = env_lock();
+        let _sb = sandbox("startup-unseal-unresolved");
+        let _tpm = NoTpm::install();
+        let missing = "irlume-no-such-account";
+
+        // Plant a legacy unbound envelope (`uid: None`) to prove refusal comes
+        // from the unresolved-account gate, not envelope UID checking.
+        let unbound = irlume_core::envelope::SealedEnvelope {
+            version: 1,
+            policy: irlume_core::envelope::PolicyKind::PcrLiteral,
+            secret: irlume_core::envelope::SecretKind::GnomeKeyringToken,
+            pcrs: vec![7],
+            public: Vec::new(),
+            private: Vec::new(),
+            pcr_values: Vec::new(),
+            password_wrap: None,
+            uid: None,
+            parent: None,
+        };
+        unbound
+            .save(&irlume_core::keyring::envelope_path(missing))
+            .unwrap();
+
+        // 1. Direct `unseal_keyring` with both NoAccount and Unknown resolvers.
+        for (label, resolver) in [
+            (
+                "NoAccount",
+                (|_: &str| irlume_core::account::Resolution::NoAccount)
+                    as fn(&str) -> irlume_core::account::Resolution,
+            ),
+            (
+                "Unknown",
+                (|_: &str| irlume_core::account::Resolution::Unknown)
+                    as fn(&str) -> irlume_core::account::Resolution,
+            ),
+        ] {
+            for auth_phase in [false, true] {
+                let resp = unseal_keyring(
+                    missing,
+                    Some("plasmalogin"),
+                    false,
+                    auth_phase,
+                    &peer(0),
+                    resolver,
+                );
+                assert!(
+                    matches!(resp, Response::Error(ref msg) if msg.contains("did not resolve")),
+                    "{label} auth_phase={auth_phase} must fail closed, got {resp:?}"
+                );
+            }
+        }
+
+        // 2. Startup `dispatch_before_engine` refuses an absent account even
+        // when another request holds a UID for the same name.
+        let _held = irlume_core::account::hold(missing, 4242).unwrap();
+        let resp = dispatch_before_engine(
+            Request::UnsealKeyring {
+                user: missing.into(),
+                service: Some("plasmalogin".into()),
+                have_password: false,
+                auth_phase: false,
+            },
+            &peer(0),
+        );
+        assert!(
+            matches!(resp, Response::Error(ref msg) if msg.contains("did not resolve")),
+            "dispatch_before_engine must fail closed on unresolved account, got {resp:?}"
+        );
+    }
+
+    /// TPM #17: non-verification backend aborts release only the pending
+    /// `SecretVerification` reservation instead of burning strikes or charging
+    /// peer refusals across `SealPassword` (with `verified.is_none()`),
+    /// `RecoveryRestore` (`Error::Tpm`/`Error::Io`), and `ReleaseTokenForDisarm`
+    /// (`Error::Io`), while genuine wrong secrets still throttle after 5 strikes.
+    #[test]
+    fn secret_verification_releases_reservation_on_non_verification_backend_aborts() {
+        if owner_is_root() {
+            return;
+        }
+        let _g = env_lock();
+        let mut e = engine();
+        let sb = sandbox("secret-throttle-release-aborts");
+        let _tpm = NoTpm::install();
+        let (me, owner) = own_account();
+        let _unverifiable = ShadowStandIn::unverifiable();
+        refusal_state().lock().unwrap().clear();
+
+        // 1. SealPassword with unverifiable /etc/shadow (`verified.is_none()`):
+        //    (a) LoginPassword failing with Error::Tpm.
+        for i in 0..6 {
+            let resp = dispatch(
+                Request::SealPassword {
+                    user: me.clone(),
+                    password: irlume_common::SecretBytes::new(b"some-password".to_vec()),
+                    kind: Some(irlume_common::KeyringSecretKind::LoginPassword),
+                    wallet_salt: None,
+                    wallet_salt_checked: true,
+                },
+                &owner,
+                &mut e,
+            );
+            assert!(
+                matches!(&resp, Response::Error(m) if m.starts_with("tpm:")),
+                "unverifiable LoginPassword TPM abort {i} must not throttle: {resp:?}"
+            );
+        }
+        //    (b) KdeWalletKey failing with Error::Tpm.
+        let wallet_salt =
+            irlume_common::WalletSalt::new(vec![0x33u8; irlume_common::kwallet_wire::SALT_LEN])
+                .unwrap();
+        for i in 0..6 {
+            let resp = dispatch(
+                Request::SealPassword {
+                    user: me.clone(),
+                    password: irlume_common::SecretBytes::new(b"some-password".to_vec()),
+                    kind: Some(irlume_common::KeyringSecretKind::KdeWalletKey),
+                    wallet_salt: Some(wallet_salt.clone()),
+                    wallet_salt_checked: true,
+                },
+                &owner,
+                &mut e,
+            );
+            assert!(
+                matches!(&resp, Response::Error(m) if m.starts_with("tpm:")),
+                "unverifiable KdeWalletKey TPM abort {i} must not throttle: {resp:?}"
+            );
+        }
+        //    (c) GnomeKeyringToken failing on token_delivery contention and TPM error.
+        let _home = GnomeHome::plant(&me, &sb);
+        {
+            struct RestoreHelper(Option<std::path::PathBuf>);
+            impl Drop for RestoreHelper {
+                fn drop(&mut self) {
+                    token_delivery::tests::HELPER_PATH.with(|p| *p.borrow_mut() = self.0.take());
+                }
+            }
+            let _saved_helper =
+                RestoreHelper(token_delivery::tests::HELPER_PATH.with(|p| p.borrow_mut().take()));
+            for i in 0..6 {
+                let resp = dispatch(seal_request(&me, b"some-password"), &owner, &mut e);
+                assert!(
+                    matches!(&resp, Response::Error(m) if m.contains("holding the PAM lock")),
+                    "unverifiable delivery contention {i} must not throttle: {resp:?}"
+                );
+            }
+        }
+        for i in 0..6 {
+            let resp = dispatch(seal_request(&me, b"some-password"), &owner, &mut e);
+            assert!(
+                matches!(&resp, Response::Error(m) if m.starts_with("tpm:")),
+                "unverifiable token arm TPM abort {i} must not throttle: {resp:?}"
+            );
+        }
+        assert!(
+            !refusal_state().lock().unwrap().contains_key(&owner.uid),
+            "non-verification SealPassword aborts must not charge refusal bucket"
+        );
+        drop(_home);
+
+        // 2. RecoveryRestore: wrong passphrases burn strikes (4), intervening
+        //    Error::Tpm aborts with the RIGHT passphrase release their
+        //    reservation without burning strikes or clearing the prior 4, and
+        //    a 5th wrong passphrase arms the cooldown.
+        let recovery_pass = b"correct-recovery-passphrase-1234";
+        let mut wrapped = irlume_core::recovery::wrap(recovery_pass, &[0x42u8; 32]).unwrap();
+        wrapped.uid = Some(owner.uid);
+        let rec_path = e.enrollment_store().recovery_path(&me);
+        std::fs::create_dir_all(rec_path.parent().unwrap()).unwrap();
+        std::fs::write(&rec_path, serde_json::to_vec(&wrapped).unwrap()).unwrap();
+
+        for i in 0..4 {
+            let resp = dispatch(
+                Request::RecoveryRestore {
+                    user: me.clone(),
+                    passphrase: irlume_common::SecretBytes::new(b"wrong-passphrase-1234".to_vec()),
+                },
+                &owner,
+                &mut e,
+            );
+            assert!(
+                matches!(&resp, Response::Error(m) if m.contains("wrong recovery passphrase")),
+                "wrong recovery passphrase {i}: {resp:?}"
+            );
+        }
+        refusal_state().lock().unwrap().clear();
+        for i in 0..6 {
+            let resp = dispatch(
+                Request::RecoveryRestore {
+                    user: me.clone(),
+                    passphrase: irlume_common::SecretBytes::new(recovery_pass.to_vec()),
+                },
+                &owner,
+                &mut e,
+            );
+            assert!(
+                matches!(&resp, Response::Error(m) if m.starts_with("tpm:")),
+                "RecoveryRestore TPM reseal abort {i} must release reservation without throttling: {resp:?}"
+            );
+        }
+        assert!(
+            !refusal_state().lock().unwrap().contains_key(&owner.uid),
+            "RecoveryRestore TPM abort must not charge refusal bucket"
+        );
+        let fifth_wrong = dispatch(
+            Request::RecoveryRestore {
+                user: me.clone(),
+                passphrase: irlume_common::SecretBytes::new(b"wrong-passphrase-1234".to_vec()),
+            },
+            &owner,
+            &mut e,
+        );
+        assert!(
+            matches!(&fifth_wrong, Response::Error(m) if m.contains("wrong recovery passphrase")),
+            "5th wrong passphrase must still run: {fifth_wrong:?}"
+        );
+        let blocked = dispatch(
+            Request::RecoveryRestore {
+                user: me.clone(),
+                passphrase: irlume_common::SecretBytes::new(recovery_pass.to_vec()),
+            },
+            &owner,
+            &mut e,
+        );
+        assert!(
+            matches!(&blocked, Response::Error(m) if m.contains("too many recent password")),
+            "6th attempt after 5 wrong passphrases must be throttled, got {blocked:?}"
+        );
+        refusal_state().lock().unwrap().clear();
+
+        // 3. ReleaseTokenForDisarm: Error::Io (envelope path is a directory)
+        //    releases its reservation instead of burning strikes, while wrong
+        //    password (Error::Policy) still throttles after 5 attempts.
+        let env_path = irlume_core::keyring::envelope_path(&me);
+        let _ = std::fs::remove_file(&env_path);
+        std::fs::create_dir_all(&env_path).unwrap();
+        for i in 0..6 {
+            let resp = dispatch(
+                Request::ReleaseTokenForDisarm {
+                    user: me.clone(),
+                    password: irlume_common::SecretBytes::new(b"any-password".to_vec()),
+                },
+                &owner,
+                &mut e,
+            );
+            assert!(
+                matches!(&resp, Response::Error(m) if m.starts_with("io:")),
+                "ReleaseTokenForDisarm Error::Io {i} must release reservation without throttling: {resp:?}"
+            );
+        }
+        assert!(
+            !refusal_state().lock().unwrap().contains_key(&owner.uid),
+            "ReleaseTokenForDisarm Error::Io must not charge refusal bucket"
+        );
+        std::fs::remove_dir_all(&env_path).unwrap();
+
+        plant_token_envelope(&me, b"actual-wrap-password");
+        for i in 0..5 {
+            let resp = dispatch(
+                Request::ReleaseTokenForDisarm {
+                    user: me.clone(),
+                    password: irlume_common::SecretBytes::new(b"wrong-wrap-password".to_vec()),
+                },
+                &owner,
+                &mut e,
+            );
+            assert!(
+                matches!(&resp, Response::Error(m) if m.contains("does not open")),
+                "wrong disarm wrap password {i}: {resp:?}"
+            );
+        }
+        let disarm_blocked = dispatch(
+            Request::ReleaseTokenForDisarm {
+                user: me.clone(),
+                password: irlume_common::SecretBytes::new(b"actual-wrap-password".to_vec()),
+            },
+            &owner,
+            &mut e,
+        );
+        assert!(
+            matches!(&disarm_blocked, Response::Error(m) if m.contains("too many recent password")),
+            "6th disarm attempt after 5 wrong wrap passwords must be throttled, got {disarm_blocked:?}"
+        );
+        refusal_state().lock().unwrap().clear();
+    }
+
+    /// TPM #18: if an account moves in NSS during `password_matches_login`,
+    /// `SealPassword` refuses `LoginPassword` and `KdeWalletKey` immediately
+    /// after login-password checking (before deriving or sealing) and releases
+    /// any pending `SecretVerification` reservation.
+    #[test]
+    fn seal_password_refuses_account_moved_during_login_password_check_for_all_kinds() {
+        if owner_is_root() {
+            return;
+        }
+        let _g = env_lock();
+        let mut e = engine();
+        let sb = sandbox("seal-moved-post-shadow");
+        let _tpm = NoTpm::install();
+        let (me, owner) = own_account();
+        let _shadow = ShadowStandIn::hash_for(&me);
+        let moved_uid = owner.uid.wrapping_add(99);
+        refusal_state().lock().unwrap().clear();
+
+        struct ClearShadowHook;
+        impl Drop for ClearShadowHook {
+            fn drop(&mut self) {
+                SHADOW_READ_HOOK.with(|h| *h.borrow_mut() = None);
+            }
+        }
+
+        let wallet_salt =
+            irlume_common::WalletSalt::new(vec![0x33u8; irlume_common::kwallet_wire::SALT_LEN])
+                .unwrap();
+
+        for (label, kind, salt, plant_gnome) in [
+            (
+                "LoginPassword",
+                Some(irlume_common::KeyringSecretKind::LoginPassword),
+                None,
+                false,
+            ),
+            (
+                "KdeWalletKey",
+                Some(irlume_common::KeyringSecretKind::KdeWalletKey),
+                Some(wallet_salt),
+                false,
+            ),
+            (
+                "GnomeKeyringToken",
+                Some(irlume_common::KeyringSecretKind::GnomeKeyringToken),
+                None,
+                true,
+            ),
+        ] {
+            let _gnome = plant_gnome.then(|| GnomeHome::plant(&me, &sb));
+            // Run 6 times to confirm moved-account refusal also releases the
+            // pending SecretVerification reservation instead of throttling.
+            for attempt in 0..6 {
+                let guard_slot: std::rc::Rc<
+                    std::cell::RefCell<Option<irlume_core::account::RememberedUid>>,
+                > = std::rc::Rc::new(std::cell::RefCell::new(None));
+                let slot_for_hook = std::rc::Rc::clone(&guard_slot);
+                let user_for_hook = me.clone();
+                let _clear_hook = ClearShadowHook;
+                SHADOW_READ_HOOK.with(|h| {
+                    *h.borrow_mut() = Some(Box::new(move || {
+                        *slot_for_hook.borrow_mut() =
+                            Some(irlume_core::account::remember(&user_for_hook, moved_uid));
+                    }));
+                });
+                let resp = dispatch(
+                    Request::SealPassword {
+                        user: me.clone(),
+                        password: irlume_common::SecretBytes::new(SHADOW_PASSWORD.to_vec()),
+                        kind,
+                        wallet_salt: salt.clone(),
+                        wallet_salt_checked: true,
+                    },
+                    &owner,
+                    &mut e,
+                );
+                drop(guard_slot.borrow_mut().take());
+                assert!(
+                    matches!(&resp, Response::Error(m) if m.contains("now resolves to another account")),
+                    "{label} attempt {attempt}: moved account during password check must be refused, got {resp:?}"
+                );
+                assert!(
+                    !irlume_core::keyring::has_sealed_password(&me),
+                    "{label} attempt {attempt}: nothing may be sealed for a moved account"
+                );
+            }
+        }
+        assert!(
+            !refusal_state().lock().unwrap().contains_key(&owner.uid),
+            "moved-account refusal after password check must not charge refusal bucket"
+        );
+    }
+
+    /// TPM #19: `serve_peer_until` runs `pregate` at most once per request,
+    /// `dispatch_scoped_session_delivering_prechecked` skips redundant `pregate`
+    /// and never calls `dispatch_status` for non-status requests.
+    #[test]
+    fn serve_and_worker_avoid_redundant_pregate_and_non_status_dispatch_status_nss_lookups() {
+        use std::io::BufRead as _;
+
+        if owner_is_root() {
+            return;
+        }
+        let _g = env_lock();
+        let mut e = engine();
+        let _sb = sandbox("no-redundant-pregate-nss");
+        let (me, owner) = own_account();
+
+        let send_via_serve = |req: &Request, ready_flag: bool| -> (Response, usize) {
+            let arbiter = arbiter::Arbiter::<Queued>::new();
+            let ready = std::sync::atomic::AtomicBool::new(ready_flag);
+            let diagnostics = diagnostics::DiagnosticState::default();
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let wire = serde_json::to_vec(req).unwrap();
+            client.write_all(&wire).unwrap();
+            client.write_all(b"\n").unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            let (serve_res, lookups) = users::probe_provider(false, || {
+                serve_peer(server, &arbiter, &ready, &diagnostics, owner.clone())
+            });
+            serve_res.unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(&client)
+                .read_line(&mut line)
+                .unwrap();
+            (serde_json::from_str::<Response>(&line).unwrap(), lookups)
+        };
+
+        // 1a. Startup-safe `FaceSensorStatus { user: Some(_) }`: runs pregate
+        //     once even though it falls through from status to startup dispatch
+        //     (down from 3 lookups previously).
+        let (resp, lookups) = send_via_serve(
+            &Request::FaceSensorStatus {
+                user: Some(me.clone()),
+            },
+            false,
+        );
+        assert!(
+            matches!(resp, Response::FaceSensorStatus { .. }),
+            "{resp:?}"
+        );
+        assert_eq!(lookups, 1, "startup FaceSensorStatus must run pregate once");
+
+        // 1b. Startup-safe `LastAttempts`: adds exactly 1 pregate lookup atop
+        //     the prechecked status handler (not 2).
+        let last_req = Request::LastAttempts { user: me.clone() };
+        let (_, prechecked_lookups) = users::probe_provider(false, || {
+            dispatch_status_with_diagnostics_prechecked(&last_req, &owner, None)
+        });
+        let (resp, serve_lookups) = send_via_serve(&last_req, false);
+        assert!(matches!(resp, Response::LastAttempts(_)), "{resp:?}");
+        assert_eq!(
+            serve_lookups,
+            prechecked_lookups + 1,
+            "LastAttempts must run pregate once (not twice)"
+        );
+
+        // 2. Ready-engine status (`HasSealedPassword`): 1 pregate NSS lookup only.
+        let (resp, lookups) =
+            send_via_serve(&Request::HasSealedPassword { user: me.clone() }, true);
+        assert!(matches!(resp, Response::HasPassword(false)), "{resp:?}");
+        assert_eq!(lookups, 1, "HasSealedPassword must run pregate once");
+
+        // 3. RetryStatus: 1 pregate lookup + 1 reverse `account_of(peer.uid)`
+        //    lookup (down from 4 when pregate and Recovery::for_user duplicated it).
+        let (resp, lookups) = send_via_serve(&Request::RetryStatus { user: me.clone() }, true);
+        assert!(matches!(resp, Response::RetryStatus { .. }), "{resp:?}");
+        assert_eq!(
+            lookups, 2,
+            "RetryStatus must do 1 pregate + 1 account_of(peer.uid) lookup"
+        );
+
+        // 4. Prechecked worker dispatch on non-status `ForgetPassword`:
+        //    0 NSS lookups (no redundant pregate, no non-status dispatch_status).
+        let state = diagnostics::DiagnosticState::default();
+        let scope = state.begin_for(
+            irlume_common::diagnostics::OperationClass::Status,
+            diagnostics::Owner::Account(owner.uid),
+        );
+        let (worker_reply, lookups) = users::probe_provider(false, || {
+            dispatch_scoped_session_delivering_prechecked(
+                Request::ForgetPassword { user: me.clone() },
+                &owner,
+                &mut e,
+                &scope,
+                None,
+                None,
+                None,
+                &mut Delivery::none(),
+            )
+        });
+        assert!(
+            matches!(worker_reply.response, Response::PasswordForgotten),
+            "{:?}",
+            worker_reply.response
+        );
+        assert_eq!(
+            lookups, 0,
+            "prechecked worker dispatch of non-status request must perform 0 NSS lookups"
+        );
+
+        // 5. Direct test-facing `dispatch_scoped_session` (prechecked = false)
+        //    runs pregate exactly once (not twice via dispatch_status + inner).
+        let (test_reply, lookups) = users::probe_provider(false, || {
+            dispatch_scoped_session(
+                Request::ForgetPassword { user: me.clone() },
+                &owner,
+                &mut e,
+                &scope,
+                None,
+                None,
+                None,
+            )
+        });
+        assert!(
+            matches!(test_reply.response, Response::PasswordForgotten),
+            "{:?}",
+            test_reply.response
+        );
+        assert_eq!(
+            lookups, 1,
+            "direct test dispatch of non-status request must run pregate once"
+        );
     }
 
     /// The `reseal` session line is the only sender of `ResealPassword`, and

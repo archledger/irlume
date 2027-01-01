@@ -182,6 +182,31 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden PAM helper hand-off, secret IPC serialization, and daemon keyring/retry
+  account pinning: replace `Stdio::piped()` stdin in `pam_irlume`'s GNOME
+  keyring and KDE wallet helper launchers with `UnixStream::pair()` written via
+  explicit `send(..., MSG_NOSIGNAL)` so early helper exits return `Input` (or
+  preserve `WalletHandoff::NotReady` on `SESSION_NOT_READY_EXIT` `EPIPE`)
+  instead of terminating a `SIG_DFL` PAM host with `SIGPIPE`; share exact-size
+  two-pass zeroizing JSON serialization (`irlume_common::secret_json`) across
+  `client::serialize_request`, `reply_encoding`, and
+  `operation_authorization::request_binding` and deserialize `SecretBytes` via
+  a pre-sized 256-byte `Zeroizing<Vec<u8>>` visitor that grows by explicit
+  zeroized buffer replacement; validate envelope UID ownership in
+  `admit_unseal_password_request` so recycled-UID stale envelopes return
+  `Response::UnsealUnavailable` without charging `FaceAttempt`; fail closed on
+  unresolved accounts in startup `unseal_keyring`; pin numeric UIDs in
+  `Recovery::for_account`, `SecretVerification::{for_account,clear_for_account}`,
+  `retry_recovery`, and daemon secret handlers; deduplicate secret-throttle
+  settlement into `settle_secret_gate` and release pending reservations instead
+  of burning strikes on non-verification backend aborts across `SealPassword`
+  (including unverifiable `/etc/shadow`), `ReleaseTokenForDisarm` (`Error::Io`),
+  and `RecoveryRestore` (`Error::Tpm`/`Error::Io`); re-check
+  `refuse_moved_account` immediately after `password_matches_login` for all
+  `SealPassword` secret kinds; and skip redundant `pregate` and non-status
+  `dispatch_status` calls across `serve_peer_until`, `retry_recovery`, and
+  worker dispatch to eliminate unnecessary NSS helper forks.
+
 - Harden TUI startup theme probing, enrollment calibration feedback, and
   boot-time PAM reconciliation observed during live Fedora Kinoite 44 testing:
   raise the DA1-fenced OSC 11 probe ceiling in `crates/irlume-cli/src/tui/theme.rs`

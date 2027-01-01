@@ -9,7 +9,9 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::{operation_authorization::Subject, pregate, retry_throttle::recovery::Recovery, Peer};
+#[cfg(test)]
+use super::pregate;
+use super::{operation_authorization::Subject, retry_throttle::recovery::Recovery, Peer};
 use irlume_common::{Request, Response};
 
 const HELPER: &str = "/usr/libexec/irlume-password-verify";
@@ -167,6 +169,7 @@ fn reap_bounded(mut child: Child, bound: Duration, slot: &mut Option<Slot>) {
     }
 }
 
+#[cfg(test)]
 pub(super) fn dispatch(req: &Request, peer: &Peer, stream: &UnixStream) -> Response {
     dispatch_using(
         req,
@@ -177,6 +180,19 @@ pub(super) fn dispatch(req: &Request, peer: &Peer, stream: &UnixStream) -> Respo
     )
 }
 
+/// Dispatch `RetryStatus` / `RetryReset` when the caller has already enforced
+/// [`crate::pregate`], avoiding a second NSS lookup.
+pub(super) fn dispatch_prechecked(req: &Request, peer: &Peer, stream: &UnixStream) -> Response {
+    dispatch_using_prechecked(
+        req,
+        peer,
+        stream,
+        available(),
+        |user, password, active, slot| verify(user, password, active, slot),
+    )
+}
+
+#[cfg(test)]
 fn dispatch_using(
     req: &Request,
     peer: &Peer,
@@ -187,11 +203,45 @@ fn dispatch_using(
     if let Some(response) = pregate(req, peer) {
         return response;
     }
+    dispatch_using_prechecked(req, peer, stream, is_available, verifier)
+}
+
+fn dispatch_using_prechecked(
+    req: &Request,
+    peer: &Peer,
+    stream: &UnixStream,
+    is_available: bool,
+    verifier: impl FnOnce(&str, &[u8], &dyn Fn() -> bool, &mut Option<Slot>) -> Result<(), &'static str>,
+) -> Response {
     let user = match req {
         Request::RetryStatus { user } | Request::RetryReset { user, .. } => user,
         _ => return Response::Error(UNAVAILABLE.into()),
     };
-    let gate = match Recovery::for_user(user) {
+    let _gate_uid = match crate::gate_account_uid(req, peer) {
+        Ok(held) => held,
+        Err(error) => return Response::Error(error.to_string()),
+    };
+    let account_uid = if peer.uid != 0 {
+        Some(peer.uid)
+    } else {
+        match irlume_core::account::resolve_fresh(user) {
+            irlume_core::account::Resolution::Uid(uid) => Some(uid),
+            irlume_core::account::Resolution::NoAccount
+            | irlume_core::account::Resolution::Unknown => None,
+        }
+    };
+    let _root_uid = if peer.uid == 0 {
+        match account_uid
+            .map(|uid| irlume_core::account::hold(user, uid))
+            .transpose()
+        {
+            Ok(held) => held,
+            Err(error) => return Response::Error(error.to_string()),
+        }
+    } else {
+        None
+    };
+    let gate = match Recovery::for_account(account_uid) {
         Ok(gate) => gate,
         Err(e) => return Response::Error(e.into()),
     };

@@ -80,12 +80,298 @@ impl Clone for SecretBytes {
     }
 }
 
-// Manual impl (not derived) so deserialization routes through `new()`: a
-// secret received over IPC gets the same memlock treatment as one built
-// locally. The derive would construct the inner Vec directly and skip it.
+// Manual impl (not derived) so deserialization routes through `new()` for
+// memlock protection and builds the buffer inside `Zeroizing<Vec<u8>>` without
+// letting `Vec::push` reallocate raw secret memory on the heap.
 impl<'de> Deserialize<'de> for SecretBytes {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        Ok(SecretBytes::new(<Vec<u8> as Deserialize>::deserialize(d)?))
+        struct SecretBytesVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for SecretBytesVisitor {
+            type Value = SecretBytes;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a byte sequence")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                // Covers login passwords, 56-byte KDE wallet keys/salts and
+                // 64-byte GNOME tokens in one allocation with zero growth.
+                const INITIAL_CAPACITY: usize = 256;
+                const MAX_HINT_CAPACITY: usize = 4096;
+
+                let initial_cap = seq.size_hint().map_or(INITIAL_CAPACITY, |hint| {
+                    hint.clamp(INITIAL_CAPACITY, MAX_HINT_CAPACITY)
+                });
+                let mut buf = zeroize::Zeroizing::new(Vec::new());
+                buf.try_reserve_exact(initial_cap)
+                    .map_err(|_| serde::de::Error::custom("out of memory reading secret bytes"))?;
+
+                while let Some(byte) = seq.next_element::<u8>()? {
+                    if buf.len() == buf.capacity() {
+                        let next_cap = buf
+                            .capacity()
+                            .checked_mul(2)
+                            .ok_or_else(|| serde::de::Error::custom("secret payload too large"))?;
+                        let mut grown = zeroize::Zeroizing::new(Vec::new());
+                        grown.try_reserve_exact(next_cap).map_err(|_| {
+                            serde::de::Error::custom("out of memory growing secret bytes")
+                        })?;
+                        grown.extend_from_slice(&buf);
+                        // Replacing `buf` drops and zeroizes the previous
+                        // backing allocation instead of letting Vec::push copy
+                        // secret bytes and free the old raw buffer unwiped.
+                        buf = grown;
+                    }
+                    buf.push(byte);
+                }
+
+                Ok(SecretBytes::new(std::mem::take(&mut *buf)))
+            }
+
+            fn visit_bytes<E: serde::de::Error>(
+                self,
+                v: &[u8],
+            ) -> std::result::Result<Self::Value, E> {
+                let mut buf = zeroize::Zeroizing::new(Vec::new());
+                buf.try_reserve_exact(v.len())
+                    .map_err(|_| E::custom("out of memory reading secret bytes"))?;
+                buf.extend_from_slice(v);
+                Ok(SecretBytes::new(std::mem::take(&mut *buf)))
+            }
+
+            fn visit_byte_buf<E: serde::de::Error>(
+                self,
+                v: Vec<u8>,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(SecretBytes::new(v))
+            }
+        }
+
+        d.deserialize_seq(SecretBytesVisitor)
+    }
+}
+
+/// Exact-size two-pass JSON serialization into a [`zeroize::Zeroizing`] buffer.
+///
+/// Serializing a secret-bearing message via `serde_json::to_vec` grows a plain
+/// `Vec<u8>`, leaving unwiped copies in earlier heap allocations on every
+/// growth step. These helpers count the serialized length first, reserve the
+/// exact final capacity once inside `Zeroizing<Vec<u8>>`, and encode into a
+/// fixed `&mut [u8]` slice that can never reallocate.
+pub mod secret_json {
+    use serde::Serialize;
+    use std::io::{self, Write};
+    use zeroize::Zeroizing;
+
+    #[derive(Default)]
+    struct Counter {
+        bytes: usize,
+    }
+
+    impl Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.bytes = self
+                .bytes
+                .checked_add(bytes.len())
+                .ok_or(io::ErrorKind::InvalidData)?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn json_len<T: Serialize + ?Sized>(value: &T) -> io::Result<usize> {
+        let mut counter = Counter::default();
+        serde_json::to_writer(&mut counter, value)?;
+        Ok(counter.bytes)
+    }
+
+    fn exact_storage(total: usize) -> io::Result<Zeroizing<Vec<u8>>> {
+        let mut bytes = Zeroizing::new(Vec::new());
+        bytes
+            .try_reserve_exact(total)
+            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        // Reservation and initialization precede any encoded output. Writers
+        // below receive only a fixed slice, never the growable Vec.
+        bytes.resize(total, 0);
+        Ok(bytes)
+    }
+
+    fn encode_into<T: Serialize + ?Sized>(mut slice: &mut [u8], value: &T) -> io::Result<()> {
+        serde_json::to_writer(&mut slice, value).map_err(|error| {
+            // A fixed-slice I/O failure is an internal second-pass size
+            // mismatch, not a peer socket failure.
+            if error.is_io() {
+                io::ErrorKind::InvalidData.into()
+            } else {
+                io::Error::from(error)
+            }
+        })?;
+        if !slice.is_empty() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
+    fn encode_line<T: Serialize + ?Sized>(line: &mut [u8], value: &T) -> io::Result<()> {
+        let Some((newline, body)) = line.split_last_mut() else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
+        encode_into(body, value)?;
+        *newline = b'\n';
+        Ok(())
+    }
+
+    /// Serialize `value` as compact JSON into a zeroizing buffer allocated once
+    /// at its exact final length.
+    ///
+    /// # Errors
+    ///
+    /// Returns a serialization, length-overflow, allocation or size-mismatch error.
+    pub fn to_vec<T: Serialize + ?Sized>(value: &T) -> io::Result<Zeroizing<Vec<u8>>> {
+        let len = json_len(value)?;
+        let mut bytes = exact_storage(len)?;
+        encode_into(&mut bytes, value)?;
+        Ok(bytes)
+    }
+
+    /// Serialize `value` as compact JSON followed by one newline into a
+    /// zeroizing buffer allocated once at its exact final length.
+    ///
+    /// # Errors
+    ///
+    /// Returns a serialization, length-overflow, allocation or size-mismatch error.
+    pub fn to_line<T: Serialize + ?Sized>(value: &T) -> io::Result<Zeroizing<Vec<u8>>> {
+        let total = json_len(value)?
+            .checked_add(1)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let mut bytes = exact_storage(total)?;
+        encode_line(&mut bytes, value)?;
+        Ok(bytes)
+    }
+
+    /// Serialize `first` and `second`, each terminated by a newline, into one
+    /// zeroizing buffer allocated once at its exact combined length.
+    ///
+    /// # Errors
+    ///
+    /// Returns a serialization, length-overflow, allocation or size-mismatch error.
+    pub fn to_lines<A: Serialize + ?Sized, B: Serialize + ?Sized>(
+        first: &A,
+        second: &B,
+    ) -> io::Result<Zeroizing<Vec<u8>>> {
+        let overflow = || io::Error::from(io::ErrorKind::InvalidData);
+        let first_len = json_len(first)?.checked_add(1).ok_or_else(overflow)?;
+        let second_len = json_len(second)?.checked_add(1).ok_or_else(overflow)?;
+        let total = first_len.checked_add(second_len).ok_or_else(overflow)?;
+        let mut lines = exact_storage(total)?;
+        let (head, tail) = lines.split_at_mut(first_len);
+        encode_line(head, first)?;
+        encode_line(tail, second)?;
+        Ok(lines)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::cell::Cell;
+
+        #[test]
+        fn counter_rejects_overflow_without_changing_its_count() {
+            let mut counter = Counter { bytes: usize::MAX };
+            let error = counter.write(b"x").unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(counter.bytes, usize::MAX);
+        }
+
+        #[test]
+        fn exact_storage_rejects_capacity_overflow() {
+            assert_eq!(
+                exact_storage(usize::MAX).unwrap_err().kind(),
+                io::ErrorKind::OutOfMemory
+            );
+        }
+
+        struct ChangedLength {
+            calls: Cell<usize>,
+            first: &'static str,
+            second: &'static str,
+        }
+
+        impl Serialize for ChangedLength {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let call = self.calls.replace(self.calls.get() + 1);
+                serializer.serialize_str(if call == 0 { self.first } else { self.second })
+            }
+        }
+
+        #[test]
+        fn changed_second_pass_lengths_are_rejected_for_vec_and_line() {
+            for (first, second) in [("longer first pass", "x"), ("x", "longer second pass")] {
+                let changed_vec = ChangedLength {
+                    calls: Cell::new(0),
+                    first,
+                    second,
+                };
+                assert_eq!(
+                    to_vec(&changed_vec).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+                assert_eq!(changed_vec.calls.get(), 2);
+
+                let changed_line = ChangedLength {
+                    calls: Cell::new(0),
+                    first,
+                    second,
+                };
+                assert_eq!(
+                    to_line(&changed_line).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+                assert_eq!(changed_line.calls.get(), 2);
+
+                let changed_lines = ChangedLength {
+                    calls: Cell::new(0),
+                    first,
+                    second,
+                };
+                assert_eq!(
+                    to_lines(&changed_lines, &"ok").unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+                assert_eq!(changed_lines.calls.get(), 2);
+            }
+        }
+
+        #[test]
+        fn to_vec_to_line_and_to_lines_allocate_exact_capacity() {
+            let req = crate::Request::RecoverySetup {
+                user: "alice".into(),
+                passphrase: crate::SecretBytes::new(b"synthetic recovery passphrase".to_vec()),
+            };
+            let raw = to_vec(&req).unwrap();
+            assert_eq!(raw.capacity(), raw.len());
+            assert_eq!(raw.as_slice(), serde_json::to_vec(&req).unwrap().as_slice());
+
+            let line = to_line(&req).unwrap();
+            assert_eq!(line.capacity(), line.len());
+            assert_eq!(line.last(), Some(&b'\n'));
+            assert_eq!(&line[..line.len() - 1], raw.as_slice());
+
+            let prelude = crate::Response::BrightnessBoost { active: false };
+            let reply = crate::Response::Ok("done".into());
+            let both = to_lines(&prelude, &reply).unwrap();
+            assert_eq!(both.capacity(), both.len());
+            let mut expected = to_line(&prelude).unwrap().to_vec();
+            expected.extend_from_slice(&to_line(&reply).unwrap());
+            assert_eq!(both.as_slice(), expected.as_slice());
+        }
     }
 }
 
@@ -6305,6 +6591,36 @@ mod tests {
             serde_json::to_string(&SecretBytes::new(vec![7, 8])).unwrap(),
             "[7,8]"
         );
+    }
+
+    #[test]
+    fn secret_bytes_deserialize_handles_small_and_large_payloads_with_zeroizing_growth() {
+        for len in [0usize, 1, 56, 64, 255, 256] {
+            let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let wire = serde_json::to_string(&payload).unwrap();
+            let de: SecretBytes = serde_json::from_str(&wire).unwrap();
+            assert_eq!(de.expose(), payload.as_slice(), "len={len}");
+            assert_eq!(
+                de.0.capacity(),
+                256,
+                "secrets <= 256 bytes must stay in the initial 256-byte allocation (len={len})"
+            );
+        }
+
+        for (len, expected_cap) in [(257usize, 512usize), (512, 512), (513, 1024), (4096, 4096)] {
+            let payload: Vec<u8> = (0..len).map(|i| ((i * 31) % 251) as u8).collect();
+            let wire = serde_json::to_string(&payload).unwrap();
+            let de: SecretBytes = serde_json::from_str(&wire).unwrap();
+            assert_eq!(de.expose(), payload.as_slice(), "len={len}");
+            assert_eq!(
+                de.0.capacity(),
+                expected_cap,
+                "secrets > 256 bytes must grow via explicit power-of-two Zeroizing steps (len={len})"
+            );
+        }
+
+        assert!(serde_json::from_str::<SecretBytes>("[1, 2, \"bad\"]").is_err());
+        assert!(serde_json::from_str::<SecretBytes>("[256]").is_err());
     }
 
     #[test]

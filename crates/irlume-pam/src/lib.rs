@@ -1405,49 +1405,107 @@ fn hand_token_to_keyring_daemon(
     secret: &irlume_common::SecretBytes,
     password: bool,
 ) -> bool {
-    use std::io::Write;
+    let helper = secure_helper_path("IRLUME_GKR_UNLOCK", irlume_common::GKR_UNLOCK_PATH);
+    match hand_token_to_keyring_daemon_with(&helper, user, secret.expose(), password, HELPER_BUDGET)
+    {
+        Ok(()) => true,
+        Err(failure) => {
+            log_hand_off_failure(pamh, failure);
+            false
+        }
+    }
+}
+
+/// Write all of `bytes` to `stream` via `send(..., MSG_NOSIGNAL)` so a helper
+/// that exits before reading stdin yields `EPIPE` instead of delivering
+/// `SIGPIPE` to a C PAM host whose `SIGPIPE` disposition is `SIG_DFL`.
+///
+/// Rust's `io::Write` for `UnixStream` uses `write(2)` rather than
+/// `send(..., MSG_NOSIGNAL)`, which still raises `SIGPIPE` under `SIG_DFL`.
+fn send_all_nosigpipe(
+    stream: &std::os::unix::net::UnixStream,
+    mut bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+
+    while !bytes.is_empty() {
+        // SAFETY: `stream` owns a live socket fd for the duration of the call,
+        // and `bytes.as_ptr()` is valid for `bytes.len()` readable bytes.
+        let sent = unsafe {
+            libc::send(
+                stream.as_raw_fd(),
+                bytes.as_ptr().cast::<libc::c_void>(),
+                bytes.len(),
+                libc::MSG_NOSIGNAL,
+            )
+        };
+        if sent < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        let sent = usize::try_from(sent)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+        if sent == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
+        }
+        bytes = bytes
+            .get(sent..)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+    }
+    Ok(())
+}
+
+fn hand_token_to_keyring_daemon_with(
+    helper: &str,
+    user: &str,
+    secret: &[u8],
+    password: bool,
+    budget: Duration,
+) -> Result<(), HandOffFailure> {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
     use std::os::unix::process::ExitStatusExt as _;
     use std::process::{Command, Stdio};
 
-    let helper = secure_helper_path("IRLUME_GKR_UNLOCK", irlume_common::GKR_UNLOCK_PATH);
-    if !std::path::Path::new(&helper).is_file() {
-        log_hand_off_failure(pamh, HandOffFailure::Missing);
-        return false;
+    if !std::path::Path::new(helper).is_file() {
+        return Err(HandOffFailure::Missing);
     }
-    let mut command = Command::new(&helper);
-    if password {
-        command.arg("--password");
-    }
-    let mut child = match command
-        .arg(user)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(_) => {
-            log_hand_off_failure(pamh, HandOffFailure::Spawn);
-            return false;
+    let (stdin_writer, child_stdin) = UnixStream::pair().map_err(|_| HandOffFailure::Spawn)?;
+    let mut child = {
+        let mut command = Command::new(helper);
+        if password {
+            command.arg("--password");
         }
+        command
+            .arg(user)
+            .stdin(Stdio::from(OwnedFd::from(child_stdin)))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| HandOffFailure::Spawn)?
     };
-    if let Some(mut sin) = child.stdin.take() {
-        if sin.write_all(secret.expose()).is_err() {
-            irlume_common::client::kill_bounded(&mut child, HELPER_KILL_REAP_TIMEOUT);
-            log_hand_off_failure(pamh, HandOffFailure::Input);
-            return false;
-        }
-        // EOF tells the helper the secret is complete.
-        drop(sin);
+    // `command` has dropped, closing the parent end of `child_stdin`. Sending
+    // with `MSG_NOSIGNAL` turns an early helper exit into EPIPE without
+    // mutating the PAM host's process-wide signal handlers.
+    let _ = stdin_writer.set_write_timeout(Some(budget));
+    if send_all_nosigpipe(&stdin_writer, secret).is_err() {
+        drop(stdin_writer);
+        irlume_common::client::kill_bounded(&mut child, HELPER_KILL_REAP_TIMEOUT);
+        return Err(HandOffFailure::Input);
     }
+    // EOF tells the helper the secret is complete.
+    drop(stdin_writer);
     // Bounded, because this is the PAM session phase and the login blocks on
     // it. The helper normally exits within a second, but a wedged or stopped
     // child would otherwise hang the login here; a child still running past
     // the budget is killed rather than waited on. `reap_by` also gives up
     // when the status cannot be read, which the deadline check tells apart.
-    let deadline = Instant::now() + HELPER_BUDGET;
+    let deadline = Instant::now() + budget;
     let failure = match reap_by(&mut child, deadline) {
-        Some(status) if status.success() => return true,
+        Some(status) if status.success() => return Ok(()),
         Some(status) => match (status.code(), status.signal()) {
             (Some(code), _) => HandOffFailure::Exit(code),
             (None, Some(signal)) => HandOffFailure::Signal(signal),
@@ -1456,8 +1514,7 @@ fn hand_token_to_keyring_daemon(
         None if Instant::now() >= deadline => HandOffFailure::TimedOut,
         None => HandOffFailure::Unknown,
     };
-    log_hand_off_failure(pamh, failure);
-    false
+    Err(failure)
 }
 
 /// Why [`hand_token_to_keyring_daemon`] failed. It holds no secret: only the
@@ -2123,7 +2180,8 @@ fn hand_key_to_wallet_daemon_with(
     budget: Duration,
     set_env: impl FnOnce(&CString, &CString) -> bool,
 ) -> WalletHandoff {
-    use std::io::Write;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
     use std::os::unix::process::ExitStatusExt as _;
     use std::process::{Command, Stdio};
 
@@ -2144,29 +2202,53 @@ fn hand_key_to_wallet_daemon_with(
     if !std::path::Path::new(helper).is_file() {
         return WalletHandoff::Failed(WalletHandoffFailure::Missing);
     }
-    let mut command = Command::new(helper);
-    command.arg(user);
-    if strict_runtime {
-        command.arg("--strict-runtime");
-    }
-    let mut child = match command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(c) => c,
+    let (stdin_writer, child_stdin) = match UnixStream::pair() {
+        Ok(pair) => pair,
         Err(_) => return WalletHandoff::Failed(WalletHandoffFailure::Spawn),
     };
-    if let Some(mut sin) = child.stdin.take() {
-        if sin.write_all(key).is_err() {
-            irlume_common::client::kill_bounded(&mut child, HELPER_KILL_REAP_TIMEOUT);
-            return WalletHandoff::Failed(WalletHandoffFailure::Input);
+    let mut child = {
+        let mut command = Command::new(helper);
+        command.arg(user);
+        if strict_runtime {
+            command.arg("--strict-runtime");
         }
-        // Dropping the handle closes the pipe; the helper reads a fixed length
-        // and would otherwise sit waiting for more.
-        drop(sin);
+        match command
+            .stdin(Stdio::from(OwnedFd::from(child_stdin)))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return WalletHandoff::Failed(WalletHandoffFailure::Spawn),
+        }
+    };
+    // `command` has dropped, closing the parent end of `child_stdin`. Sending
+    // with `MSG_NOSIGNAL` turns an early helper exit into EPIPE without
+    // mutating the PAM host's process-wide signal handlers.
+    let _ = stdin_writer.set_write_timeout(Some(budget));
+    if let Err(err) = send_all_nosigpipe(&stdin_writer, key) {
+        drop(stdin_writer);
+        if matches!(
+            err.kind(),
+            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+        ) {
+            // A helper that exited with SESSION_NOT_READY_EXIT before reading
+            // stdin (or closed stdin and exited immediately) still reports
+            // NotReady rather than flaking into Failed(Input).
+            let status = reap_by(&mut child, Instant::now() + HELPER_KILL_REAP_TIMEOUT);
+            if status.and_then(|s| s.code())
+                == Some(irlume_common::kwallet_wire::SESSION_NOT_READY_EXIT)
+            {
+                return WalletHandoff::NotReady;
+            }
+        } else {
+            irlume_common::client::kill_bounded(&mut child, HELPER_KILL_REAP_TIMEOUT);
+        }
+        return WalletHandoff::Failed(WalletHandoffFailure::Input);
     }
+    // Dropping the handle sends EOF; the helper reads a fixed length and would
+    // otherwise sit waiting for more.
+    drop(stdin_writer);
     // Bounded, for the same reason as the GNOME helper above: this call can
     // run in the PAM auth phase, and the login blocks on it either way.
     // `wait_with_output` would wait and read without a ceiling, and the read
@@ -3724,6 +3806,154 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn helper_stdin_handoff_survives_early_exit_under_sigpipe_default() {
+        use std::os::unix::fs::PermissionsExt as _;
+        const CHILD_ENV: &str = "IRLUME_TEST_PAM_SIGPIPE_CHILD";
+        const CHECKED: &str = "pam-sigpipe-default-assertions-complete";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            // SAFETY: restoring SIGPIPE to SIG_DFL in this isolated child
+            // process mirrors a C PAM host without affecting the parent runner.
+            let prev = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+            assert_ne!(prev, libc::SIG_ERR, "failed to reset SIGPIPE to SIG_DFL");
+
+            let dir = std::env::temp_dir().join(format!(
+                "irlume-pam-sigpipe-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            struct CleanDir(std::path::PathBuf);
+            impl Drop for CleanDir {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let _clean = CleanDir(dir.clone());
+
+            let write_helper = |name: &str, body: &str| -> String {
+                let p = dir.join(name);
+                std::fs::write(&p, body).expect("write helper");
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700))
+                    .expect("chmod helper");
+                p.to_str().expect("utf8 path").to_owned()
+            };
+
+            let early_exit = write_helper("early-exit.sh", "#!/bin/sh\nexit 1\n");
+            let early_not_ready = write_helper(
+                "early-not-ready.sh",
+                &format!(
+                    "#!/bin/sh\nexit {}\n",
+                    irlume_common::kwallet_wire::SESSION_NOT_READY_EXIT
+                ),
+            );
+            let read_ok = write_helper(
+                "read-ok.sh",
+                "#!/bin/sh\nbytes=$(wc -c)\ntest \"$bytes\" -eq 64\n",
+            );
+            let wallet_ok = write_helper(
+                "wallet-ok.sh",
+                "#!/bin/sh\nbytes=$(wc -c)\ntest \"$bytes\" -eq 56 || exit 9\nprintf '/run/user/1000/kwallet5.socket\\n'\n",
+            );
+
+            // Exceed the Linux AF_UNIX default socket buffer so write_all is
+            // guaranteed to observe the closed peer after the helper exits.
+            let oversized = vec![b's'; 4 * 1024 * 1024];
+
+            assert_eq!(
+                hand_token_to_keyring_daemon_with(
+                    &early_exit,
+                    "alice",
+                    &oversized,
+                    false,
+                    Duration::from_secs(5),
+                ),
+                Err(HandOffFailure::Input),
+                "keyring helper early exit must return Input without SIGPIPE death"
+            );
+            assert_eq!(
+                hand_key_to_wallet_daemon_with(
+                    false,
+                    &early_exit,
+                    "alice",
+                    &oversized,
+                    false,
+                    Duration::from_secs(5),
+                    |_, _| panic!("must not set env on Input failure"),
+                ),
+                WalletHandoff::Failed(WalletHandoffFailure::Input),
+                "wallet helper early exit must return Input without SIGPIPE death"
+            );
+            assert_eq!(
+                hand_key_to_wallet_daemon_with(
+                    false,
+                    &early_not_ready,
+                    "alice",
+                    &oversized,
+                    true,
+                    Duration::from_secs(5),
+                    |_, _| panic!("must not set env on NotReady"),
+                ),
+                WalletHandoff::NotReady,
+                "wallet helper exiting SESSION_NOT_READY_EXIT before reading stdin must report NotReady even on EPIPE"
+            );
+
+            // Positive delivery checks verify helpers read the full payload
+            // cleanly to EOF over the UnixStream stdin descriptor.
+            let token = vec![b'a'; 64];
+            assert_eq!(
+                hand_token_to_keyring_daemon_with(
+                    &read_ok,
+                    "alice",
+                    &token,
+                    false,
+                    Duration::from_secs(5),
+                ),
+                Ok(()),
+                "keyring helper must read full token over UnixStream stdin"
+            );
+            let wallet_key = vec![b'k'; 56];
+            assert_eq!(
+                hand_key_to_wallet_daemon_with(
+                    false,
+                    &wallet_ok,
+                    "alice",
+                    &wallet_key,
+                    false,
+                    Duration::from_secs(5),
+                    |_, _| true,
+                ),
+                WalletHandoff::Started,
+                "wallet helper must read full key over UnixStream stdin"
+            );
+
+            println!("{CHECKED}");
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+                "tests::helper_stdin_handoff_survives_early_exit_under_sigpipe_default",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("spawn isolated SIGPIPE child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains(CHECKED),
+            "SIGPIPE=SIG_DFL child failed: {}\nstdout: {stdout}\nstderr: {stderr}",
+            output.status
+        );
     }
 
     /// #616 step 3: usability situations get one action-oriented line at the

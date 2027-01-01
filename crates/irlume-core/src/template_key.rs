@@ -79,6 +79,13 @@ impl UserStateLock {
         Self::acquire_with_options(user, false, true)
     }
 
+    /// Nonblocking acquisition of an existing per-account state lock without
+    /// creating directories, creating the lock file, or settling replacements.
+    /// Returns `Ok(None)` when the lock is currently held by another caller.
+    pub(crate) fn try_read_only(user: &str) -> Result<Option<Self>> {
+        Self::try_acquire_with_options(user, false, true)
+    }
+
     #[cfg(test)]
     pub(crate) fn acquire_read_only(user: &str) -> Result<Self> {
         Self::read_only_in(HYBRID, user)

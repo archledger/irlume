@@ -357,12 +357,19 @@ impl Drop for ChildPermit {
 /// status or an unwaitable error (such as `ECHILD`). If starting the shared
 /// reaper thread fails transiently, performs one final non-blocking
 /// `try_wait()` before returning.
-pub fn enqueue_reap(mut child: Child) {
+pub fn enqueue_reap(child: Child) {
+    enqueue_reap_with_guard(child, ());
+}
+
+/// Like [`enqueue_reap`], retaining `guard` until the child exits or becomes
+/// unwaitable so caller admission limits keep counting pending background
+/// reaps until the kernel actually reaps the process.
+pub fn enqueue_reap_with_guard<G: Send + 'static>(mut child: Child, guard: G) {
     if !matches!(child.try_wait(), Ok(None)) {
         return;
     }
     match Reaper::global() {
-        Ok(reaper) => reaper.enqueue(child, None),
+        Ok(reaper) => reaper.enqueue(child, Some(Box::new(guard))),
         Err(_) => {
             let _ = child.try_wait();
         }
@@ -371,7 +378,7 @@ pub fn enqueue_reap(mut child: Child) {
 
 #[derive(Default)]
 struct ReaperState {
-    pending: Vec<(Child, Option<ChildPermit>)>,
+    pending: Vec<(Child, Option<Box<dyn Send>>)>,
     #[cfg(test)]
     stopped: bool,
     #[cfg(test)]
@@ -409,12 +416,12 @@ impl Reaper {
         Ok(reaper)
     }
 
-    fn enqueue(&self, child: Child, permit: Option<ChildPermit>) {
+    fn enqueue(&self, child: Child, guard: Option<Box<dyn Send>>) {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pending
-            .push((child, permit));
+            .push((child, guard));
         self.wake.notify_one();
     }
 
@@ -465,7 +472,7 @@ impl Drop for ObservedChild {
         if let (Some(mut child), Some(permit)) = (self.child.take(), self.permit.take()) {
             let _ = child.kill();
             if matches!(child.try_wait(), Ok(None)) {
-                self.reaper.enqueue(child, Some(permit));
+                self.reaper.enqueue(child, Some(Box::new(permit)));
             }
         }
     }
@@ -792,7 +799,7 @@ mod tests {
         // 2. Reaper::run must drop an enqueued ECHILD entry, release its permit, and park.
         let permit = ChildPermit::acquire(Arc::clone(&budget)).unwrap();
         let child = spawn_already_reaped_echild();
-        reaper.enqueue(child, Some(permit));
+        reaper.enqueue(child, Some(Box::new(permit)));
 
         let deadline = Instant::now() + Duration::from_secs(2);
         while budget.load(Ordering::Acquire) != 0 && Instant::now() < deadline {
@@ -839,5 +846,40 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!proc.exists(), "enqueued child must exit and be reaped");
+    }
+
+    #[test]
+    fn enqueue_reap_with_guard_retains_guard_until_child_is_reaped() {
+        use std::sync::atomic::AtomicBool;
+
+        struct ReleaseFlag(Arc<AtomicBool>);
+        impl Drop for ReleaseFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let child = Command::new("/bin/sleep")
+            .arg("20")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        let released = Arc::new(AtomicBool::new(false));
+        enqueue_reap_with_guard(child, ReleaseFlag(Arc::clone(&released)));
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            !released.load(Ordering::Acquire),
+            "guard must remain held while the child has not exited"
+        );
+        // SAFETY: `pid` is the live direct child spawned above.
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !released.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            released.load(Ordering::Acquire),
+            "guard must drop once the background reaper reaps the child"
+        );
     }
 }

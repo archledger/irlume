@@ -64,11 +64,16 @@ fn available() -> bool {
     available_at(Path::new(HELPER), Path::new(SERVICE))
 }
 
-fn verify(user: &str, password: &[u8], active: impl Fn() -> bool) -> Result<(), &'static str> {
+fn verify(
+    user: &str,
+    password: &[u8],
+    active: impl Fn() -> bool,
+    slot: &mut Option<Slot>,
+) -> Result<(), &'static str> {
     if !available() {
         return Err(UNAVAILABLE);
     }
-    run_helper(Path::new(HELPER), user, password, BUDGET, active)
+    run_helper(Path::new(HELPER), user, password, BUDGET, active, slot)
 }
 
 fn run_helper(
@@ -77,6 +82,7 @@ fn run_helper(
     password: &[u8],
     budget: Duration,
     active: impl Fn() -> bool,
+    slot: &mut Option<Slot>,
 ) -> Result<(), &'static str> {
     if password.is_empty() || password.len() > 4096 || password.contains(&0) || !active() {
         return Err(REFUSED);
@@ -99,12 +105,12 @@ fn run_helper(
         .ok_or(REFUSED)
         .and_then(|mut pipe| pipe.write_all(password).map_err(|_| REFUSED));
     if written.is_err() {
-        kill_and_reap_bounded(child);
+        kill_and_reap_bounded(child, slot);
         return Err(REFUSED);
     }
     loop {
         if !active() || Instant::now() >= deadline {
-            kill_and_reap_bounded(child);
+            kill_and_reap_bounded(child, slot);
             return Err(REFUSED);
         }
         match child.try_wait() {
@@ -117,14 +123,14 @@ fn run_helper(
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(_) => {
-                kill_and_reap_bounded(child);
+                kill_and_reap_bounded(child, slot);
                 return Err(REFUSED);
             }
         }
     }
 }
 
-fn kill_and_reap_bounded(mut child: Child) {
+fn kill_and_reap_bounded(mut child: Child, slot: &mut Option<Slot>) {
     // Only send SIGKILL when the child is still running; an already-exited or
     // reaped child must never be signalled after its PID could be recycled.
     loop {
@@ -135,10 +141,10 @@ fn kill_and_reap_bounded(mut child: Child) {
         }
     }
     let _ = child.kill();
-    reap_bounded(child, REAP_BOUND);
+    reap_bounded(child, REAP_BOUND, slot);
 }
 
-fn reap_bounded(mut child: Child, bound: Duration) {
+fn reap_bounded(mut child: Child, bound: Duration, slot: &mut Option<Slot>) {
     let deadline = Instant::now().checked_add(bound);
     loop {
         match child.try_wait() {
@@ -146,25 +152,29 @@ fn reap_bounded(mut child: Child, bound: Duration) {
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Ok(Some(_)) | Err(_) => return,
         }
-        let sleep = match deadline {
-            Some(deadline) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    irlume_common::process::enqueue_reap(child);
-                    return;
-                }
-                remaining.min(Duration::from_millis(10))
-            }
-            None => Duration::from_millis(10),
+        let Some(deadline) = deadline else {
+            let guard = slot.take().unwrap_or_else(Slot::reserve_reap);
+            irlume_common::process::enqueue_reap_with_guard(child, guard);
+            return;
         };
-        std::thread::sleep(sleep);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let guard = slot.take().unwrap_or_else(Slot::reserve_reap);
+            irlume_common::process::enqueue_reap_with_guard(child, guard);
+            return;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
     }
 }
 
 pub(super) fn dispatch(req: &Request, peer: &Peer, stream: &UnixStream) -> Response {
-    dispatch_using(req, peer, stream, available(), |user, password, active| {
-        verify(user, password, active)
-    })
+    dispatch_using(
+        req,
+        peer,
+        stream,
+        available(),
+        |user, password, active, slot| verify(user, password, active, slot),
+    )
 }
 
 fn dispatch_using(
@@ -172,7 +182,7 @@ fn dispatch_using(
     peer: &Peer,
     stream: &UnixStream,
     is_available: bool,
-    verifier: impl FnOnce(&str, &[u8], &dyn Fn() -> bool) -> Result<(), &'static str>,
+    verifier: impl FnOnce(&str, &[u8], &dyn Fn() -> bool, &mut Option<Slot>) -> Result<(), &'static str>,
 ) -> Response {
     if let Some(response) = pregate(req, peer) {
         return response;
@@ -205,8 +215,8 @@ fn dispatch_using(
     if peer.uid != 0 && !is_available {
         return Response::Error(UNAVAILABLE.into());
     }
-    let _slot = match Slot::acquire() {
-        Some(slot) => slot,
+    let mut slot = match Slot::acquire() {
+        Some(slot) => Some(slot),
         None => {
             return Response::Error("another retry recovery is pending; try again shortly".into())
         }
@@ -219,7 +229,7 @@ fn dispatch_using(
     let active =
         || Instant::now() < deadline && connection_active(stream) && binding.validate(peer).is_ok();
     match gate.reset(peer.uid == 0, active, || {
-        verifier(user, password.expose(), &active)
+        verifier(user, password.expose(), &active, &mut slot)
     }) {
         Ok(()) => Response::Ok("face retry state reset".into()),
         Err(e) => Response::Error(e.into()),
@@ -246,19 +256,24 @@ static PENDING: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
 struct Slot;
 impl Slot {
     fn acquire() -> Option<Self> {
-        let mut n = PENDING.lock().ok()?;
+        let mut n = PENDING.lock().unwrap_or_else(|e| e.into_inner());
         if *n >= 8 {
             return None;
         }
         *n += 1;
         Some(Self)
     }
+
+    fn reserve_reap() -> Self {
+        let mut n = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        *n += 1;
+        Self
+    }
 }
 impl Drop for Slot {
     fn drop(&mut self) {
-        if let Ok(mut n) = PENDING.lock() {
-            *n -= 1;
-        }
+        let mut n = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        *n = n.saturating_sub(1);
     }
 }
 

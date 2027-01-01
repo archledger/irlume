@@ -9345,17 +9345,61 @@ fn refresh_camera_group_flags_with(
     }
 }
 
-/// Whether a keyring envelope recording `recorded_uid` may be reported as
-/// armed for `user` (matching `irlume_core::account::Account::owner().usable()`).
-fn envelope_belongs_to_account(
+/// Ownership status of a keyring envelope recording `recorded_uid` for `user`.
+enum EnvelopeOwnership {
+    /// Legacy unbound envelope or matching current UID: armed for `user`.
+    Current,
+    /// Bound to another UID or no account has this name now: not armed for `user`.
+    Other,
+    /// Bound to `recorded`, but NSS could not resolve `user`'s current UID.
+    Unknown { recorded: u32 },
+}
+
+fn envelope_ownership_for_account(
     user: &str,
     recorded_uid: Option<u32>,
     resolve: fn(&str) -> irlume_core::account::Resolution,
-) -> bool {
-    match recorded_uid {
-        None => true,
-        Some(recorded) => resolve(user) == irlume_core::account::Resolution::Uid(recorded),
+) -> EnvelopeOwnership {
+    let Some(recorded) = recorded_uid else {
+        return EnvelopeOwnership::Current;
+    };
+    match resolve(user) {
+        irlume_core::account::Resolution::Uid(current) if current == recorded => {
+            EnvelopeOwnership::Current
+        }
+        irlume_core::account::Resolution::Uid(_) | irlume_core::account::Resolution::NoAccount => {
+            EnvelopeOwnership::Other
+        }
+        irlume_core::account::Resolution::Unknown => EnvelopeOwnership::Unknown { recorded },
     }
+}
+
+fn unknown_envelope_owner_error(
+    user: &str,
+    kind: irlume_core::envelope::SecretKind,
+    recorded: u32,
+) -> irlume_common::Error {
+    let record = match kind {
+        irlume_core::envelope::SecretKind::GnomeKeyringToken => {
+            irlume_core::account::Record::KeyringToken
+        }
+        irlume_core::envelope::SecretKind::LoginPassword
+        | irlume_core::envelope::SecretKind::KdeWalletKey => {
+            irlume_core::account::Record::SealedSecret
+        }
+    };
+    let message = irlume_core::account::refusal_message(
+        user,
+        record,
+        irlume_core::account::Owner::Unknown { recorded },
+    )
+    .unwrap_or_else(|| {
+        format!(
+            "the sealed secret stored for '{user}' was recorded for uid {recorded}, but the \
+             current uid of '{user}' could not be resolved, so it is not used"
+        )
+    });
+    irlume_common::Error::Policy(message)
 }
 
 fn has_sealed_password_for_account(
@@ -9366,7 +9410,13 @@ fn has_sealed_password_for_account(
         return Ok(false);
     }
     match irlume_core::envelope::SealedEnvelope::load(&irlume_core::keyring::envelope_path(user)) {
-        Ok(env) => Ok(envelope_belongs_to_account(user, env.uid, resolve)),
+        Ok(env) => match envelope_ownership_for_account(user, env.uid, resolve) {
+            EnvelopeOwnership::Current => Ok(true),
+            EnvelopeOwnership::Other => Ok(false),
+            EnvelopeOwnership::Unknown { recorded } => {
+                Err(unknown_envelope_owner_error(user, env.secret, recorded))
+            }
+        },
         Err(_) => Ok(true),
     }
 }
@@ -9399,19 +9449,24 @@ fn keyring_info_with(
         };
     }
     match irlume_core::envelope::SealedEnvelope::load(&irlume_core::keyring::envelope_path(user)) {
-        Ok(env) if envelope_belongs_to_account(user, env.uid, resolve) => Response::KeyringInfo {
-            armed: true,
-            policy: Some(env.policy.describe()),
-            pcrs: env.pcrs.clone(),
-            drifted: diagnose(&env),
-            kind: Some(crate::users::core_to_wire_kind(env.secret)),
-        },
-        Ok(_) => Response::KeyringInfo {
-            armed: false,
-            policy: None,
-            pcrs: Vec::new(),
-            drifted: None,
-            kind: None,
+        Ok(env) => match envelope_ownership_for_account(user, env.uid, resolve) {
+            EnvelopeOwnership::Current => Response::KeyringInfo {
+                armed: true,
+                policy: Some(env.policy.describe()),
+                pcrs: env.pcrs.clone(),
+                drifted: diagnose(&env),
+                kind: Some(crate::users::core_to_wire_kind(env.secret)),
+            },
+            EnvelopeOwnership::Other => Response::KeyringInfo {
+                armed: false,
+                policy: None,
+                pcrs: Vec::new(),
+                drifted: None,
+                kind: None,
+            },
+            EnvelopeOwnership::Unknown { recorded } => Response::Error(
+                unknown_envelope_owner_error(user, env.secret, recorded).to_string(),
+            ),
         },
         Err(_) => Response::KeyringInfo {
             armed: true,
@@ -35018,6 +35073,28 @@ mod tests {
                 ref pcrs,
             } if pcrs.is_empty()
         ));
+
+        // Unresolved NSS lookup (Resolution::Unknown) must fail closed with an
+        // error rather than falsely reporting the envelope as unarmed, and must
+        // skip `tpm::diagnose_pcrs`.
+        let err =
+            has_sealed_password_for_account("carol", |_| irlume_core::account::Resolution::Unknown)
+                .unwrap_err();
+        assert!(
+            err.to_string().contains("could not be resolved"),
+            "Resolution::Unknown must error rather than report unarmed: {err}"
+        );
+        match keyring_info_with(
+            "carol",
+            |_| irlume_core::account::Resolution::Unknown,
+            |_| panic!("Resolution::Unknown must skip diagnose_pcrs"),
+        ) {
+            Response::Error(msg) => assert!(
+                msg.contains("could not be resolved") && msg.contains("uid 4100"),
+                "Resolution::Unknown must return a resolution error, got {msg}"
+            ),
+            other => panic!("Resolution::Unknown must not report KeyringInfo, got {other:?}"),
+        }
     }
 
     #[test]

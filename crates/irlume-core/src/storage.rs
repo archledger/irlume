@@ -1912,39 +1912,7 @@ impl EnrollmentStore {
         timeout: std::time::Duration,
         cancelled: impl Fn() -> bool,
     ) -> irlume_common::Result<Option<PrimarySnapshot>> {
-        let deadline = std::time::Instant::now().checked_add(timeout);
-        let _state = loop {
-            if cancelled() {
-                return Err(irlume_common::Error::Preempted(
-                    "authentication cancelled".into(),
-                ));
-            }
-            if let Some(lock) = template_key::UserStateLock::try_acquire_in_bounded(
-                *self,
-                user,
-                true,
-                std::time::Duration::ZERO,
-            )? {
-                break lock;
-            }
-            let sleep = match deadline {
-                Some(deadline) => {
-                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                    if remaining.is_zero() {
-                        return Err(irlume_common::Error::DeadlineExpired);
-                    }
-                    remaining.min(std::time::Duration::from_millis(20))
-                }
-                None => std::time::Duration::from_millis(20),
-            };
-            std::thread::sleep(sleep);
-        };
-        if cancelled() {
-            return Err(irlume_common::Error::Preempted(
-                "authentication cancelled".into(),
-            ));
-        }
-        self.snapshot_locked_in(user, template_key::KeyLoadPolicy::Keep)
+        self.snapshot_bounded_in(user, template_key::KeyLoadPolicy::Keep, timeout, cancelled)
     }
 
     /// Snapshot without creating state, settling a replacement or persisting a TPM key.
@@ -1974,6 +1942,21 @@ impl EnrollmentStore {
         timeout: std::time::Duration,
         cancelled: impl Fn() -> bool,
     ) -> irlume_common::Result<Option<PrimarySnapshot>> {
+        self.snapshot_bounded_in(
+            user,
+            template_key::KeyLoadPolicy::ReadOnly,
+            timeout,
+            cancelled,
+        )
+    }
+
+    fn snapshot_bounded_in(
+        self,
+        user: &str,
+        policy: template_key::KeyLoadPolicy,
+        timeout: std::time::Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> irlume_common::Result<Option<PrimarySnapshot>> {
         let deadline = std::time::Instant::now().checked_add(timeout);
         let _state = loop {
             if cancelled() {
@@ -1981,7 +1964,17 @@ impl EnrollmentStore {
                     "authentication cancelled".into(),
                 ));
             }
-            if let Some(lock) = try_acquire_read_only_state_lock(user)? {
+            let acquired = if policy == template_key::KeyLoadPolicy::ReadOnly {
+                template_key::UserStateLock::try_read_only(user)?
+            } else {
+                template_key::UserStateLock::try_acquire_in_bounded(
+                    self,
+                    user,
+                    true,
+                    std::time::Duration::ZERO,
+                )?
+            };
+            if let Some(lock) = acquired {
                 break lock;
             }
             let sleep = match deadline {
@@ -1996,13 +1989,15 @@ impl EnrollmentStore {
             };
             std::thread::sleep(sleep);
         };
-        self.require_available(user)?;
+        if policy == template_key::KeyLoadPolicy::ReadOnly {
+            self.require_available(user)?;
+        }
         if cancelled() {
             return Err(irlume_common::Error::Preempted(
                 "authentication cancelled".into(),
             ));
         }
-        self.snapshot_locked_in(user, template_key::KeyLoadPolicy::ReadOnly)
+        self.snapshot_locked_in(user, policy)
     }
 
     fn snapshot_in(
@@ -2034,74 +2029,6 @@ impl EnrollmentStore {
             template_key::load_in(self, user, account, policy)
         })
     }
-}
-
-struct ReadOnlyStateLock(fs::File);
-
-impl Drop for ReadOnlyStateLock {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd as _;
-            // SAFETY: the guard owns a valid open descriptor throughout Drop.
-            unsafe {
-                libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
-            }
-        }
-    }
-}
-
-/// Nonblocking acquisition of an existing per-account state lock without
-/// creating directories, creating the lock file, or settling replacements.
-fn try_acquire_read_only_state_lock(
-    user: &str,
-) -> irlume_common::Result<Option<ReadOnlyStateLock>> {
-    let path = template_key::key_dir().join(".locks").join(format!(
-        "{}.lock",
-        irlume_common::sha256_hex(user.as_bytes())
-    ));
-    let mut options = fs::OpenOptions::new();
-    options
-        .read(true)
-        .write(false)
-        .create(false)
-        .truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options.open(&path).map_err(|error| {
-        irlume_common::Error::Io(format!("open state lock {}: {error}", path.display()))
-    })?;
-    if !file
-        .metadata()
-        .map_err(|error| irlume_common::Error::Io(error.to_string()))?
-        .file_type()
-        .is_file()
-    {
-        return Err(irlume_common::Error::Io(format!(
-            "state lock is not a regular file: {}",
-            path.display()
-        )));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd as _;
-        // SAFETY: `file` owns this live descriptor; LOCK_NB cannot block and
-        // the returned guard keeps the descriptor open until Drop unlocks it.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::WouldBlock {
-                return Ok(None);
-            }
-            return Err(irlume_common::Error::Io(format!(
-                "lock state transaction {}: {err}",
-                path.display(),
-            )));
-        }
-    }
-    Ok(Some(ReadOnlyStateLock(file)))
 }
 
 #[cfg(test)]

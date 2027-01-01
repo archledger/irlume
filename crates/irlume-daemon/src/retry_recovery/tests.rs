@@ -72,7 +72,14 @@ fn run_script(
     active: impl Fn() -> bool,
 ) -> Result<(), &'static str> {
     let script = script.to_str().unwrap();
-    run_helper(Path::new("/bin/sh"), script, password, budget, active)
+    run_helper(
+        Path::new("/bin/sh"),
+        script,
+        password,
+        budget,
+        active,
+        &mut None,
+    )
 }
 fn peer() -> Peer {
     // SAFETY: credential getters have no preconditions.
@@ -96,7 +103,7 @@ fn own_account_reset_binds_password_proof_and_preserves_state_on_refusal() {
         password: irlume_common::SecretBytes::new(b"synthetic password".to_vec()),
     };
     if peer.uid != 0 {
-        let result = dispatch_using(&request, &peer, &server, true, |u, p, active| {
+        let result = dispatch_using(&request, &peer, &server, true, |u, p, active, _| {
             assert_eq!(u, user);
             assert_eq!(p, b"synthetic password");
             assert!(active());
@@ -107,7 +114,7 @@ fn own_account_reset_binds_password_proof_and_preserves_state_on_refusal() {
             serde_json::from_slice(&std::fs::read(&face).unwrap()).unwrap();
         assert_eq!(value["strikes"], 4);
     }
-    let result = dispatch_using(&request, &peer, &server, true, |_, _, active| {
+    let result = dispatch_using(&request, &peer, &server, true, |_, _, active, _| {
         assert!(active());
         Ok(())
     });
@@ -131,7 +138,7 @@ fn cross_account_reset_refuses_before_creating_state_or_verifying() {
         user,
         password: irlume_common::SecretBytes::new(b"synthetic".to_vec()),
     };
-    let result = dispatch_using(&request, &other, &server, true, |_, _, _| {
+    let result = dispatch_using(&request, &other, &server, true, |_, _, _, _| {
         panic!("unauthorized verifier")
     });
     assert!(matches!(result,Response::Error(ref e) if e.contains("not authorized")));
@@ -151,7 +158,7 @@ fn disconnected_client_cannot_reset_or_verify() {
         password: irlume_common::SecretBytes::new(b"synthetic".to_vec()),
     };
     assert!(matches!(
-        dispatch_using(&request, &peer, &server, true, |_, _, _| panic!(
+        dispatch_using(&request, &peer, &server, true, |_, _, _, _| panic!(
             "disconnected verifier"
         )),
         Response::Error(_)
@@ -301,7 +308,7 @@ fn buffered_input_cannot_hide_client_disconnect_from_reset() {
         user,
         password: irlume_common::SecretBytes::new(b"synthetic".to_vec()),
     };
-    let result = dispatch_using(&request, &peer, &server, true, |_, _, _| {
+    let result = dispatch_using(&request, &peer, &server, true, |_, _, _, _| {
         panic!("closed connection must not verify")
     });
     assert!(matches!(result, Response::Error(_)));
@@ -311,6 +318,13 @@ fn buffered_input_cannot_hide_client_disconnect_from_reset() {
 
 #[test]
 fn reap_bounded_hands_unexited_child_to_shared_reaper_without_blocking() {
+    let _env = env_lock();
+    let _other_slots: Vec<Slot> = (0..7)
+        .map(|_| Slot::acquire().expect("fill 7 of 8 recovery slots"))
+        .collect();
+    let mut slot = Some(Slot::acquire().expect("acquire 8th recovery slot"));
+    assert!(Slot::acquire().is_none(), "all 8 slots are occupied");
+
     let child = Command::new("/bin/sleep")
         .arg("20")
         .stdin(Stdio::null())
@@ -320,12 +334,22 @@ fn reap_bounded_hands_unexited_child_to_shared_reaper_without_blocking() {
         .expect("spawn sleep");
     let pid = child.id();
     let started = Instant::now();
-    reap_bounded(child, Duration::from_millis(60));
+    reap_bounded(child, Duration::from_millis(60), &mut slot);
     assert!(
         started.elapsed() < Duration::from_secs(1),
         "reap_bounded must return promptly instead of waiting out an unexited child"
     );
-    // Kill the handed-off child and confirm the shared background reaper reaps it.
+    assert!(
+        slot.is_none(),
+        "unexited child handoff must transfer the admission slot to the background reaper"
+    );
+    assert!(
+        Slot::acquire().is_none(),
+        "pending background reap must keep counting against the 8-slot limit until reaped"
+    );
+
+    // Kill the handed-off child and confirm the shared background reaper reaps
+    // it and releases the admission slot.
     // SAFETY: `pid` is the live direct child process spawned above.
     assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
     let proc_dir = Path::new("/proc").join(pid.to_string());
@@ -336,5 +360,18 @@ fn reap_bounded_hands_unexited_child_to_shared_reaper_without_blocking() {
     assert!(
         !proc_dir.exists(),
         "shared background reaper must reap the handed-off child without leaking a zombie"
+    );
+    let slot_deadline = Instant::now() + Duration::from_secs(2);
+    let mut reclaimed = None;
+    while Instant::now() < slot_deadline {
+        if let Some(s) = Slot::acquire() {
+            reclaimed = Some(s);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        reclaimed.is_some(),
+        "reaped child must release its admission slot back to the pool"
     );
 }

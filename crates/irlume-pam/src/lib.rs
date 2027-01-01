@@ -1212,9 +1212,9 @@ fn try_reseal_session(user: &str, password: Option<SecretBytes>) -> bool {
 /// goes to the keyring daemon's control socket, a KDE wallet key starts the
 /// wallet daemon (which at this phase finds `/run/user/<uid>` in place), and a
 /// login password derives and delivers the KDE wallet key when a readable KDE
-/// salt exists and `PAM_KWALLET5_LOGIN` is unset while delivering to
-/// `irlume-gkr-unlock --password` only when legacy `login.keyring` is not
-/// verified absent or migrated to `oo7`.
+/// salt exists and `PAM_KWALLET5_LOGIN` is unset while delegating GNOME
+/// delivery (including post-drop `oo7`/absent probing under [`HELPER_BUDGET`])
+/// to `irlume-gkr-unlock --password`.
 ///
 /// Remote sessions (`PAM_RHOST`, `PAM_XDISPLAY`, `SSH_*`, etc.) return early
 /// before delivering stashed secrets or sending `UnsealKeyring`.
@@ -1280,35 +1280,10 @@ fn deliver_keyring_secret(
     }
 }
 
-/// Whether `irlume-gkr-unlock --password` should run for a given verified home
-/// keyring probe result. Skips cleanly when `oo7` (`v1/` or
-/// `login.keyring.migrated`) or genuine absence of `login.keyring` is verified.
-fn should_run_gkr_for_probe(
-    probe: irlume_common::helper_priv::home_keyrings::HomeKeyringProbe,
-) -> bool {
-    use irlume_common::helper_priv::home_keyrings::HomeKeyringProbe;
-    !matches!(probe, HomeKeyringProbe::Oo7 | HomeKeyringProbe::Absent)
-}
-
-/// Probe whether `user` should receive a `LoginPassword` hand-off through
-/// `irlume-gkr-unlock --password`. Falls back to `true` when NSS lookup fails
-/// or root home inspection is rejected (e.g. root-squashed NFS) so the
-/// unprivileged helper still checks as the target user.
-fn should_run_gkr_for_login_password(user: &str) -> bool {
-    let Ok(pw) = irlume_common::helper_priv::lookup_user(user, "uid 0") else {
-        return true;
-    };
-    let probe = irlume_common::helper_priv::home_keyrings::probe_home_keyrings_for_uid(
-        std::path::Path::new(&pw.home),
-        pw.uid,
-    );
-    should_run_gkr_for_probe(probe)
-}
-
 /// Deliver a session-phase `LoginPassword` to KWallet (when a readable KDE
 /// wallet salt exists and `PAM_KWALLET5_LOGIN` is unset) and to
-/// `gnome-keyring-daemon` (unless legacy `login.keyring` is verified absent or
-/// superseded by `oo7`).
+/// `irlume-gkr-unlock --password`, which probes for `oo7` or an absent legacy
+/// `login.keyring` after dropping privileges inside [`HELPER_BUDGET`].
 fn deliver_login_password(pamh: &Pam, user: &str, password: &SecretBytes) {
     deliver_login_password_with(
         password,
@@ -1321,7 +1296,6 @@ fn deliver_login_password(pamh: &Pam, user: &str, password: &SecretBytes) {
                 log_wallet_handoff_failure(pamh, failure);
             }
         },
-        || should_run_gkr_for_login_password(user),
         || {
             let _ = hand_token_to_keyring_daemon(pamh, user, password, true);
         },
@@ -1333,7 +1307,6 @@ fn deliver_login_password_with(
     kwallet_already_running: bool,
     read_salt: impl FnOnce() -> Option<irlume_common::WalletSalt>,
     deliver_kwallet: impl FnOnce(&[u8]),
-    should_run_gkr: impl FnOnce() -> bool,
     deliver_gkr: impl FnOnce(),
 ) {
     if !kwallet_already_running {
@@ -1345,9 +1318,7 @@ fn deliver_login_password_with(
             }
         }
     }
-    if should_run_gkr() {
-        deliver_gkr();
-    }
+    deliver_gkr();
 }
 
 /// Resolve a helper binary, ignoring the environment override under
@@ -3839,69 +3810,14 @@ mod tests {
     }
 
     #[test]
-    fn login_password_delivery_unlocks_dual_kde_gnome_and_skips_gkr_on_oo7_or_absent() {
-        use irlume_common::helper_priv::home_keyrings::{
-            probe_home_keyrings_for_uid, HomeKeyringProbe,
-        };
-        use std::os::unix::fs::PermissionsExt as _;
-
-        // SAFETY: `geteuid` reads this process's own credentials and cannot fail.
-        let my_uid = unsafe { libc::geteuid() };
-        let base =
-            std::env::temp_dir().join(format!("irlume-pam-oo7-probe-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
-        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-        let mk_home = |name: &str, files: &[&str], dirs: &[&str]| {
-            let home = base.join(name);
-            let kr = home.join(".local/share/keyrings");
-            if files.is_empty() && dirs.is_empty() {
-                std::fs::create_dir_all(&home).unwrap();
-            } else {
-                std::fs::create_dir_all(&kr).unwrap();
-                for d in dirs {
-                    std::fs::create_dir_all(kr.join(d)).unwrap();
-                }
-                for f in files {
-                    std::fs::write(kr.join(f), b"x").unwrap();
-                }
-            }
-            home
-        };
-
-        let legacy_home = mk_home("legacy", &["login.keyring"], &[]);
-        let oo7_v1_home = mk_home("oo7-v1", &["login.keyring"], &["v1"]);
-        let oo7_migrated_home = mk_home(
-            "oo7-migrated",
-            &["login.keyring", "login.keyring.migrated"],
-            &[],
-        );
-        let kde_only_home = mk_home("kde-only", &[], &[]);
-
-        assert_eq!(
-            probe_home_keyrings_for_uid(&legacy_home, my_uid),
-            HomeKeyringProbe::LegacyGnome
-        );
-        assert_eq!(
-            probe_home_keyrings_for_uid(&oo7_v1_home, my_uid),
-            HomeKeyringProbe::Oo7
-        );
-        assert_eq!(
-            probe_home_keyrings_for_uid(&oo7_migrated_home, my_uid),
-            HomeKeyringProbe::Oo7
-        );
-        assert_eq!(
-            probe_home_keyrings_for_uid(&kde_only_home, my_uid),
-            HomeKeyringProbe::Absent
-        );
-
+    fn login_password_delivery_unlocks_dual_kde_gnome_and_delegates_gkr_probe() {
         let salt_bytes: Vec<u8> = (0..irlume_common::kwallet_wire::SALT_LEN as u8).collect();
         let expected_key =
             irlume_common::client::derive_kwallet_key(b"kw-orig-pass-5518", &salt_bytes).unwrap();
         let pw = SecretBytes::new(b"kw-orig-pass-5518".to_vec());
 
-        // 1. Dual KDE + legacy GNOME: unlocks both KWallet and gnome-keyring.
+        // 1. Dual KDE + GNOME: derives the KDE wallet key and delegates GNOME
+        //    unlock (and its post-drop oo7/absent probe) to irlume-gkr-unlock.
         let mut got_kwallet: Option<Vec<u8>> = None;
         let mut ran_gkr = false;
         deliver_login_password_with(
@@ -3909,49 +3825,26 @@ mod tests {
             false,
             || irlume_common::WalletSalt::new(salt_bytes.clone()),
             |key| got_kwallet = Some(key.to_vec()),
-            || should_run_gkr_for_probe(probe_home_keyrings_for_uid(&legacy_home, my_uid)),
             || ran_gkr = true,
         );
         assert_eq!(got_kwallet.as_deref(), Some(expected_key.as_slice()));
-        assert!(ran_gkr, "legacy login.keyring must run irlume-gkr-unlock");
+        assert!(ran_gkr, "irlume-gkr-unlock --password must be delegated");
 
-        // 2. oo7 (both v1/ and login.keyring.migrated): skips irlume-gkr-unlock cleanly.
-        for home in [&oo7_v1_home, &oo7_migrated_home] {
-            let mut kwallet_ran = false;
-            let mut gkr_ran = false;
-            deliver_login_password_with(
-                &pw,
-                false,
-                || None,
-                |_| kwallet_ran = true,
-                || should_run_gkr_for_probe(probe_home_keyrings_for_uid(home, my_uid)),
-                || gkr_ran = true,
-            );
-            assert!(!kwallet_ran);
-            assert!(
-                !gkr_ran,
-                "oo7 account {} must skip irlume-gkr-unlock cleanly",
-                home.display()
-            );
-        }
+        // 2. No KDE salt: skips KWallet and still delegates GNOME delivery.
+        let mut kwallet_ran = false;
+        let mut gkr_ran = false;
+        deliver_login_password_with(
+            &pw,
+            false,
+            || None,
+            |_| kwallet_ran = true,
+            || gkr_ran = true,
+        );
+        assert!(!kwallet_ran);
+        assert!(gkr_ran);
 
-        // 3. Dual KDE + oo7 or KDE-only: unlocks KWallet and skips irlume-gkr-unlock.
-        for home in [&oo7_v1_home, &kde_only_home] {
-            let mut got_key: Option<Vec<u8>> = None;
-            let mut gkr_ran = false;
-            deliver_login_password_with(
-                &pw,
-                false,
-                || irlume_common::WalletSalt::new(salt_bytes.clone()),
-                |key| got_key = Some(key.to_vec()),
-                || should_run_gkr_for_probe(probe_home_keyrings_for_uid(home, my_uid)),
-                || gkr_ran = true,
-            );
-            assert_eq!(got_key.as_deref(), Some(expected_key.as_slice()));
-            assert!(!gkr_ran, "{} must skip irlume-gkr-unlock", home.display());
-        }
-
-        // 4. PAM_KWALLET5_LOGIN already set: stands down KWallet while still unlocking GNOME.
+        // 3. PAM_KWALLET5_LOGIN already set: stands down KWallet while still
+        //    delegating GNOME delivery.
         let mut salt_read = false;
         let mut kwallet_ran = false;
         let mut gkr_ran = false;
@@ -3963,17 +3856,25 @@ mod tests {
                 irlume_common::WalletSalt::new(salt_bytes.clone())
             },
             |_| kwallet_ran = true,
-            || should_run_gkr_for_probe(HomeKeyringProbe::LegacyGnome),
             || gkr_ran = true,
         );
         assert!(!salt_read, "interlock must skip salt helper too");
         assert!(!kwallet_ran);
         assert!(gkr_ran);
 
-        // 5. Unverifiable / Rejected probe (e.g. root-squashed NFS) falls back to helper.
-        assert!(should_run_gkr_for_probe(HomeKeyringProbe::Rejected));
-
-        let _ = std::fs::remove_dir_all(&base);
+        // 4. Production PAM code must never call NSS user lookup or walk user
+        //    homes directly (a stalled NSS/NFS/FUSE mount would hang
+        //    open_session outside HELPER_BUDGET).
+        let src = include_str!("lib.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            !prod.contains(concat!("helper_priv::", "lookup_user")),
+            "PAM production code must not call helper_priv::lookup_user directly"
+        );
+        assert!(
+            !prod.contains(concat!("probe_home_", "keyrings")),
+            "PAM production code must not probe home keyrings directly"
+        );
     }
 
     /// The allocator of this test binary, which can find a secret in freed

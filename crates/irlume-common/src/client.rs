@@ -229,6 +229,17 @@ fn try_wait_nonblocking(
     }
 }
 
+/// Compute a finite reap deadline from `start` and `timeout`, falling back to
+/// 60 s if `start + timeout` overflows `Instant`.
+fn bounded_reap_deadline(
+    start: std::time::Instant,
+    timeout: Duration,
+) -> Option<std::time::Instant> {
+    start
+        .checked_add(timeout)
+        .or_else(|| start.checked_add(Duration::from_secs(60)))
+}
+
 /// Request `child`'s termination and reap it if it exits within `timeout`,
 /// never waiting without a bound.
 ///
@@ -247,23 +258,19 @@ pub fn kill_bounded(child: &mut std::process::Child, timeout: Duration) {
         Ok(Some(_)) | Err(_) => return,
     }
     let _ = child.kill();
-    let deadline = std::time::Instant::now().checked_add(timeout);
+    let deadline = bounded_reap_deadline(std::time::Instant::now(), timeout);
     loop {
         match try_wait_nonblocking(child) {
             Ok(Some(_)) | Err(_) => return,
             Ok(None) => {
-                let sleep_for = match deadline {
-                    Some(deadline) => {
-                        let remaining =
-                            deadline.saturating_duration_since(std::time::Instant::now());
-                        if remaining.is_zero() {
-                            return;
-                        }
-                        remaining.min(Duration::from_millis(10))
-                    }
-                    None => Duration::from_millis(10),
+                let Some(deadline) = deadline else {
+                    return;
                 };
-                std::thread::sleep(sleep_for);
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return;
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
             }
         }
     }
@@ -2627,6 +2634,9 @@ esac
             .expect("spawn sleep child");
         let pid = child.id();
         let started = std::time::Instant::now();
+        let fallback = bounded_reap_deadline(started, Duration::MAX)
+            .expect("Duration::MAX falls back to finite 60 s deadline");
+        assert_eq!(fallback.duration_since(started), Duration::from_secs(60));
         kill_bounded(&mut child, Duration::MAX);
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(

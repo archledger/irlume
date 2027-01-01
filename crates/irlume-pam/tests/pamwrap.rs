@@ -5033,6 +5033,35 @@ fn pamwrap_login_password_dual_kde_gnome_unlocks_both_wallets() {
         "PAM_KWALLET5_LOGIN interlock must suppress irlume-kwallet-init"
     );
     assert_eq!(gkr_record(&h, "gkr-argv"), ["--password tester"]);
+
+    // When irlume-gkr-unlock --password skips cleanly (exit 0 on oo7 or absent
+    // legacy login.keyring), PAM emits zero pam_syslog warnings while still
+    // unlocking KWallet.
+    let _ = std::fs::remove_file(&kwallet_key_out);
+    let _ = std::fs::remove_file(&kwallet_argv_out);
+    let skip_helper = h.root.join("gkr-unlock-skip.sh");
+    std::fs::write(
+        &skip_helper,
+        "#!/bin/sh\nunset LD_PRELOAD PAM_WRAPPER\ncat >/dev/null\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&skip_helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    h.write_service(
+        "other",
+        &["auth", "account", "password", "session"]
+            .map(|kind| format!("{kind} required pam_deny.so")),
+    );
+    let (ok, out, logged) = gnome_token_session(&h, &skip_helper);
+    assert!(ok, "clean oo7/absent skip must open session: {out}");
+    assert!(
+        logged.is_empty(),
+        "clean skip exit 0 must emit zero pam_syslog warnings: {logged:?}\n{out}"
+    );
+    assert_eq!(
+        std::fs::read(&kwallet_key_out).unwrap_or_default(),
+        expected_key.as_slice(),
+        "KWallet must still unlock when GNOME helper skips cleanly"
+    );
 }
 
 #[test]

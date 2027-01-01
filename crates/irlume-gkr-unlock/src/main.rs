@@ -36,10 +36,12 @@
 //! helpers reject `--password` as a usage error before reading any credential.
 //!
 //! - Without `--foreground` (the PAM session line): exit status 0 means the
-//!   token was delivered, or handed to the waiter, which logs its outcome to
-//!   the journal (`journalctl -t irlume-gkr-unlock`). 1 is a refusal or an
-//!   error before the hand-off, printed to stderr, or a waiter that failed
-//!   (for example stale) or died within its first second.
+//!   credential was delivered, handed to the waiter (which logs its outcome to
+//!   the journal, `journalctl -t irlume-gkr-unlock`), or in `--password` mode
+//!   skipped cleanly after dropping privileges because the account uses `oo7`
+//!   (`v1/` or `login.keyring.migrated`) or has no legacy `login.keyring`. 1 is
+//!   a refusal or an error before the hand-off, printed to stderr, or a waiter
+//!   that failed (for example stale) or died within its first second.
 //! - With `--foreground` (tests and scripts): the same algorithm without the
 //!   fork, logging to stderr and exiting with the outcome: 0 delivered, 1 a
 //!   refusal or an error, 3 gave up (the time bound, or a signal), 4 stale (the
@@ -210,7 +212,9 @@ fn waiter_bound(timeout_secs: Option<u64>, privileged: bool) -> Result<Duration,
 
 fn run(args: &Args, started: Instant) -> Result<u8, String> {
     let bound = waiter_bound(args.timeout_secs, privileged())?;
-    let target = prepare(&args.user, args.input_mode)?;
+    let Prepared::Target(target) = prepare(&args.user, args.mode, args.input_mode)? else {
+        return Ok(0);
+    };
     let plan = waiter::Plan {
         started,
         bound,
@@ -247,27 +251,91 @@ struct Target {
     runtime_dir: PathBuf,
 }
 
+/// Result of [`prepare`].
+enum Prepared {
+    /// Proceed with unlocking the target user's legacy `login.keyring`.
+    Target(Target),
+    /// PAM `--password` delivery verified after dropping privileges that the
+    /// account uses `oo7` or has no legacy `login.keyring`, so skip cleanly
+    /// (exit 0) without creating a keyring or warning in PAM.
+    Skip,
+}
+
+/// How `--password` delivery reacts to the post-drop home-keyring probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PasswordKeyringAction {
+    /// Proceed to runtime-dir and `login.keyring` verification and unlock.
+    Unlock,
+    /// Skip cleanly with exit status 0 (PAM mode on `oo7` or absent keyring).
+    Skip,
+    /// Refuse explicitly (foreground mode on `oo7`).
+    RefuseOo7,
+}
+
+fn classify_password_keyring_probe(
+    mode: Mode,
+    probe: irlume_common::helper_priv::home_keyrings::HomeKeyringProbe,
+) -> PasswordKeyringAction {
+    use irlume_common::helper_priv::home_keyrings::HomeKeyringProbe;
+    match (mode, probe) {
+        (Mode::Pam, HomeKeyringProbe::Oo7 | HomeKeyringProbe::Absent) => {
+            PasswordKeyringAction::Skip
+        }
+        (Mode::Foreground, HomeKeyringProbe::Oo7) => PasswordKeyringAction::RefuseOo7,
+        (
+            Mode::Pam | Mode::Foreground,
+            HomeKeyringProbe::LegacyGnome | HomeKeyringProbe::Rejected,
+        )
+        | (Mode::Foreground, HomeKeyringProbe::Absent) => PasswordKeyringAction::Unlock,
+    }
+}
+
 /// Read the credential, find the user's keyring and runtime directory, become
 /// the user for good, and harden the process that now holds the credential.
-fn prepare(user: &str, input_mode: InputMode) -> Result<Target, String> {
+fn prepare(user: &str, mode: Mode, input_mode: InputMode) -> Result<Prepared, String> {
     // Read the credential first, before any privilege change, so a malformed
     // invocation fails without side effects.
     let token = read_credential_from_stdin(input_mode)?;
 
     let pw = lookup_user(user)?;
-    let keyring = login_keyring_path(&pw)?;
+    let home = home_dir_for(&pw)?;
+    let keyring = home.join(".local/share/keyrings/login.keyring");
     let runtime_dir = runtime_dir_for(&pw)?;
 
     // EVERYTHING below runs as the target user: the daemon compares the
     // connecting peer's uid against its own, and root pathname work inside a
     // user-owned directory is the CVE-2018-10380 shape this codebase refuses
-    // to repeat. In particular, checking whether `keyring` exists must happen
-    // only after `enter_user` and re-asserting `harden_process`.
+    // to repeat. In particular, probing home keyrings and checking whether
+    // `keyring` or `runtime_dir` exists must happen only after `enter_user`
+    // and re-asserting `harden_process`.
     enter_user(&pw)?;
     // Re-assert non-dumpability after credential transition in case
     // fs.suid_dumpable reset the dumpable flag during setuid/setgid.
     harden_process()?;
     set_waiter_process_name();
+
+    if input_mode == InputMode::Password {
+        let probe =
+            irlume_common::helper_priv::home_keyrings::probe_home_keyrings_for_uid(&home, pw.uid);
+        match classify_password_keyring_probe(mode, probe) {
+            PasswordKeyringAction::Skip => return Ok(Prepared::Skip),
+            PasswordKeyringAction::RefuseOo7 => {
+                return Err(format!(
+                    "oo7 manages keyrings under {}; refusing to unlock legacy {}",
+                    home.display(),
+                    keyring.display()
+                ));
+            }
+            PasswordKeyringAction::Unlock => {}
+        }
+    }
+
+    if !runtime_dir.is_dir() {
+        return Err(format!(
+            "{} does not exist; the session is not far enough along for a keyring",
+            runtime_dir.display()
+        ));
+    }
 
     // Refuse when there is no login keyring to unlock.
     //
@@ -287,12 +355,12 @@ fn prepare(user: &str, input_mode: InputMode) -> Result<Target, String> {
             input_mode.missing_keyring_remedy()
         ));
     }
-    Ok(Target {
+    Ok(Prepared::Target(Target {
         token,
         uid: pw.uid,
         keyring,
         runtime_dir,
-    })
+    }))
 }
 
 /// Label the detached waiter thread (`ps`, `pgrep`). Cosmetic, so failure is ignored.
@@ -708,25 +776,23 @@ fn pending_connect_failure(
     (so_error != 0).then(|| std::io::Error::from_raw_os_error(so_error).to_string())
 }
 
-/// The login keyring file, under the home NSS reports.
+/// The target user's home directory, from NSS or `IRLUME_GKR_HOME` when
+/// unprivileged.
 ///
 /// `$HOME` is deliberately not consulted: this may run as root with the login
 /// stack's environment, where `$HOME` is root's or unset.
 /// `IRLUME_GKR_HOME` overrides it under the same not-privileged rule as
 /// [`runtime_dir_for`], so the harness can point at a throwaway home.
-fn login_keyring_path(pw: &User) -> Result<PathBuf, String> {
-    let home = match std::env::var_os("IRLUME_GKR_HOME") {
-        Some(over) if !privileged() => PathBuf::from(over),
-        Some(_) => {
-            return Err(
-                "IRLUME_GKR_HOME is set but this process is privileged; refusing to take \
-                 the home directory from the environment"
-                    .into(),
-            )
-        }
-        None => PathBuf::from(&pw.home),
-    };
-    Ok(home.join(".local/share/keyrings/login.keyring"))
+fn home_dir_for(pw: &User) -> Result<PathBuf, String> {
+    match std::env::var_os("IRLUME_GKR_HOME") {
+        Some(over) if !privileged() => Ok(PathBuf::from(over)),
+        Some(_) => Err(
+            "IRLUME_GKR_HOME is set but this process is privileged; refusing to take \
+             the home directory from the environment"
+                .into(),
+        ),
+        None => Ok(PathBuf::from(&pw.home)),
+    }
 }
 
 /// Where the target user's control socket lives.
@@ -751,18 +817,11 @@ fn login_keyring_path(pw: &User) -> Result<PathBuf, String> {
 /// (`ListenStream=%t/keyring/control`), so the divergence only shows up on a
 /// setup that relocates the socket by hand.
 fn runtime_dir_for(pw: &User) -> Result<PathBuf, String> {
-    let dir = runtime_dir_choice(
+    runtime_dir_choice(
         std::env::var_os("IRLUME_GKR_RUNTIME_DIR"),
         privileged(),
         pw.uid,
-    )?;
-    if !dir.is_dir() {
-        return Err(format!(
-            "{} does not exist; the session is not far enough along for a keyring",
-            dir.display()
-        ));
-    }
-    Ok(dir)
+    )
 }
 
 /// [`runtime_dir_for`]'s choice of directory, before the check that it
@@ -955,7 +1014,7 @@ mod tests {
     #[ignore = "fresh-exec child invoked by the_stdin_password_is_read_unbuffered_and_wiped"]
     fn password_stdin_child() {
         let unwiped = freed_blocks::count_unwiped(MARKER, || {
-            let why = refusal(prepare(NO_SUCH_USER, InputMode::Password));
+            let why = refusal(prepare(NO_SUCH_USER, Mode::Pam, InputMode::Password));
             assert!(why.contains("no such user"), "{why}");
         });
         assert_eq!(unwiped, 0, "password was freed without a wipe");
@@ -966,7 +1025,7 @@ mod tests {
     #[ignore = "fresh-exec child invoked by the_stdin_password_is_read_unbuffered_and_wiped"]
     fn oversized_password_stdin_child() {
         let unwiped = freed_blocks::count_unwiped(MARKER, || {
-            let why = refusal(prepare(NO_SUCH_USER, InputMode::Password));
+            let why = refusal(prepare(NO_SUCH_USER, Mode::Pam, InputMode::Password));
             assert!(why.contains("longer than 4096 bytes"), "{why}");
         });
         assert_eq!(unwiped, 0, "refused password was freed without a wipe");
@@ -1139,7 +1198,7 @@ mod tests {
     #[ignore = "fresh-exec child invoked by the_stdin_token_is_read_unbuffered_and_wiped"]
     fn token_stdin_child() {
         let unwiped = freed_blocks::count_unwiped(MARKER, || {
-            let why = refusal(prepare(NO_SUCH_USER, InputMode::Token));
+            let why = refusal(prepare(NO_SUCH_USER, Mode::Pam, InputMode::Token));
             assert!(why.contains("no such user"), "{why}");
         });
         assert_eq!(unwiped, 0, "the token was freed without a wipe");
@@ -1150,7 +1209,7 @@ mod tests {
     #[ignore = "fresh-exec child invoked by the_stdin_token_is_read_unbuffered_and_wiped"]
     fn oversized_token_stdin_child() {
         let unwiped = freed_blocks::count_unwiped(MARKER, || {
-            let why = refusal(prepare(NO_SUCH_USER, InputMode::Token));
+            let why = refusal(prepare(NO_SUCH_USER, Mode::Pam, InputMode::Token));
             assert!(why.contains("longer than 256 bytes"), "{why}");
         });
         assert_eq!(unwiped, 0, "the refused token was freed without a wipe");
@@ -1161,11 +1220,48 @@ mod tests {
 
     /// The error of a `prepare` that must fail. `Target` has no `Debug`, on
     /// purpose: it holds the token.
-    fn refusal(prepared: Result<Target, String>) -> String {
+    fn refusal(prepared: Result<Prepared, String>) -> String {
         match prepared {
             Ok(_) => panic!("prepare succeeded"),
             Err(why) => why,
         }
+    }
+
+    #[test]
+    fn password_probe_skips_cleanly_only_in_pam_mode_for_oo7_and_absent() {
+        use irlume_common::helper_priv::home_keyrings::HomeKeyringProbe;
+        assert_eq!(
+            classify_password_keyring_probe(Mode::Pam, HomeKeyringProbe::Oo7),
+            PasswordKeyringAction::Skip
+        );
+        assert_eq!(
+            classify_password_keyring_probe(Mode::Pam, HomeKeyringProbe::Absent),
+            PasswordKeyringAction::Skip
+        );
+        assert_eq!(
+            classify_password_keyring_probe(Mode::Pam, HomeKeyringProbe::LegacyGnome),
+            PasswordKeyringAction::Unlock
+        );
+        assert_eq!(
+            classify_password_keyring_probe(Mode::Pam, HomeKeyringProbe::Rejected),
+            PasswordKeyringAction::Unlock
+        );
+        assert_eq!(
+            classify_password_keyring_probe(Mode::Foreground, HomeKeyringProbe::Oo7),
+            PasswordKeyringAction::RefuseOo7
+        );
+        assert_eq!(
+            classify_password_keyring_probe(Mode::Foreground, HomeKeyringProbe::Absent),
+            PasswordKeyringAction::Unlock
+        );
+        assert_eq!(
+            classify_password_keyring_probe(Mode::Foreground, HomeKeyringProbe::LegacyGnome),
+            PasswordKeyringAction::Unlock
+        );
+        assert_eq!(
+            classify_password_keyring_probe(Mode::Foreground, HomeKeyringProbe::Rejected),
+            PasswordKeyringAction::Unlock
+        );
     }
 
     /// Bytes still unread in the stdin pipe.

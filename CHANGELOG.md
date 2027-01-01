@@ -175,11 +175,15 @@ All notable changes to irlume are documented here. This project adheres to
   root-owned top-level OSTree `/home -> var/home` aliases in `home_keyrings`
   and `kwallet.rs`; allow drifted non-root supplementary groups in
   `helper_priv::enter_user` `AlreadyTarget` while still rejecting unexpected
-  `gid 0`; unlock KWallet alongside GNOME Keyring during `LoginPassword`
-  session delivery and skip `irlume-gkr-unlock` cleanly when `oo7` or absent
-  `login.keyring` is verified; keep `try_reseal_session` calling
-  `ResealPassword` with `wallet_salt_checked: false` when salt lookup fails;
-  share PID-reuse-safe `kill_bounded` in `irlume-common`; and remove redundant
+  `gid 0` (ADR-0003 amendment 2026-12-31); unlock KWallet alongside GNOME
+  Keyring during `LoginPassword` session delivery and skip inside the
+  `HELPER_BUDGET`-bounded `irlume-gkr-unlock` helper when `oo7` or absent
+  `login.keyring` is verified after dropping privileges; keep
+  `try_reseal_session` calling `ResealPassword` with
+  `wallet_salt_checked: false` when salt lookup fails and restrict the daemon's
+  salt-check refusal to `KdeWalletKey` and unreadable envelopes; share
+  PID-reuse-safe `kill_bounded` with finite overflow fallback in
+  `irlume-common`; and remove redundant
   envelope loads in `keyring::reseal_password` plus dead public keyring
   helpers.
 

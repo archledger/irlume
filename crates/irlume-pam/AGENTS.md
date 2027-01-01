@@ -73,8 +73,9 @@ login or locks a person out. It is critical-tier
   live. The reply is routed by kind (a GNOME token to the keyring control
   socket, a wallet key to `irlume-kwallet-init`, and a login password to
   `irlume-kwallet-init` when a KDE wallet salt is readable and
-  `PAM_KWALLET5_LOGIN` is unset plus `irlume-gkr-unlock --password` unless
-  legacy `login.keyring` is verified absent or superseded by `oo7`), and a
+  `PAM_KWALLET5_LOGIN` is unset plus `irlume-gkr-unlock --password`, which
+  probes for `oo7` or absent legacy `login.keyring` after dropping privileges
+  inside `HELPER_BUDGET` rather than running NSS/home lookups in PAM), and a
   transaction-local consumed state makes a handle deliver at most once per
   authentication attempt.
   Deferred credentials and reseal passwords are bound to the PAM user and

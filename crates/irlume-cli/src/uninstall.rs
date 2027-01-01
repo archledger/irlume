@@ -751,15 +751,56 @@ fn remove_source_files(keep_data: bool) -> Result<String, String> {
     let desktop_removed = remove_source_desktop_files(Path::new("/usr/local/share"))
         .map_err(|e| format!("could not remove the source-installed desktop entry: {e}"))?;
     let removed = desktop_removed
-        + targets
-            .iter()
-            .filter(|p| p.exists() && std::fs::remove_file(p).is_ok())
-            .count();
-    let _ = systemctl(&["daemon-reload"]);
+        + remove_source_targets_and_reload(
+            &targets,
+            || systemctl(&["daemon-reload"]),
+            reload_udev_rules,
+        );
     if removed == 0 {
         return Err("found no source-installed files to remove (already gone?)".into());
     }
     Ok(format!("removed {removed} source-installed file(s)"))
+}
+
+const UDEV_RULE_NAME: &str = "72-irlume-ir-nodes.rules";
+
+fn is_udev_rule_target(path: &Path) -> bool {
+    path.file_name().and_then(|name| name.to_str()) == Some(UDEV_RULE_NAME)
+}
+
+fn remove_source_targets_and_reload(
+    targets: &[PathBuf],
+    reload_systemd: impl FnOnce() -> bool,
+    reload_udev: impl FnOnce() -> bool,
+) -> usize {
+    let mut removed = 0;
+    let mut udev_removed = false;
+    for path in targets {
+        if std::fs::remove_file(path).is_ok() {
+            removed += 1;
+            if is_udev_rule_target(path) {
+                udev_removed = true;
+            }
+        }
+    }
+    let _ = reload_systemd();
+    if udev_removed {
+        let _ = reload_udev();
+    }
+    removed
+}
+
+fn reload_udev_rules() -> bool {
+    let Some(path) = irlume_common::platform::SystemCommand::Udevadm.path() else {
+        return false;
+    };
+    Command::new(path)
+        .args(["control", "--reload-rules"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 /// The constant file targets of a source removal (everything except the
@@ -824,11 +865,20 @@ fn source_file_targets() -> Vec<PathBuf> {
             targets.push(PathBuf::from(d).join(unit));
         }
     }
-    // The tmpfiles rule (packaged location plus the admin override location)
+    // The tmpfiles rule (packaged location plus the admin override location),
+    // the IR-node udev hardening rule (source-install location plus packaged
+    // locations when removing an installation with a lost package database),
     // and the AppArmor profile file; the profile itself is unloaded by the
     // teardown before this runs.
     for d in ["/usr/lib/tmpfiles.d", "/etc/tmpfiles.d"] {
         targets.push(PathBuf::from(d).join("irlume.conf"));
+    }
+    for d in [
+        "/etc/udev/rules.d",
+        "/usr/lib/udev/rules.d",
+        "/lib/udev/rules.d",
+    ] {
+        targets.push(PathBuf::from(d).join(UDEV_RULE_NAME));
     }
     targets.push(PathBuf::from("/etc/apparmor.d/usr.bin.irlumed"));
     targets.push(PathBuf::from("/etc/apparmor.d/usr.local.bin.irlumed"));
@@ -6426,6 +6476,7 @@ mod tests {
             "/usr/lib64/security/pam_irlume.so",
             "/usr/share/polkit-1/actions/org.irlume.enroll.policy",
             "/etc/systemd/system/irlumed.service",
+            "/etc/udev/rules.d/72-irlume-ir-nodes.rules",
         ] {
             assert!(has(p), "missing source target {p}");
         }
@@ -6442,10 +6493,67 @@ mod tests {
             "/lib/systemd/system/irlumed.service",
             "/usr/lib/tmpfiles.d/irlume.conf",
             "/etc/tmpfiles.d/irlume.conf",
+            "/usr/lib/udev/rules.d/72-irlume-ir-nodes.rules",
+            "/lib/udev/rules.d/72-irlume-ir-nodes.rules",
             "/etc/apparmor.d/usr.bin.irlumed",
         ] {
             assert!(has(p), "missing dbless-lane target {p}");
         }
+    }
+
+    #[test]
+    fn remove_source_targets_unlinks_udev_rule_and_reloads_only_when_removed() {
+        let root = std::env::temp_dir().join(format!(
+            "irlume-uninstall-udev-reload-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let rules_dir = root.join("etc/udev/rules.d");
+        std::fs::create_dir_all(&rules_dir).unwrap();
+        let rule = rules_dir.join(UDEV_RULE_NAME);
+        let other = root.join("etc/systemd/system/irlumed.service");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+
+        // Removing non-udev targets reloads systemd without calling udevadm.
+        std::fs::write(&other, "[Unit]\n").unwrap();
+        let mut systemd_reloads = 0;
+        let mut udev_reloads = 0;
+        let removed = remove_source_targets_and_reload(
+            &[other.clone(), rule.clone()],
+            || {
+                systemd_reloads += 1;
+                true
+            },
+            || {
+                udev_reloads += 1;
+                true
+            },
+        );
+        assert_eq!(removed, 1);
+        assert!(!other.exists());
+        assert_eq!(systemd_reloads, 1);
+        assert_eq!(udev_reloads, 0);
+
+        // Removing the IR udev rule unlinks it and reloads udev rules.
+        std::fs::write(&rule, "ACTION==\"add\"\n").unwrap();
+        let removed = remove_source_targets_and_reload(
+            &[rule.clone()],
+            || {
+                systemd_reloads += 1;
+                true
+            },
+            || {
+                udev_reloads += 1;
+                true
+            },
+        );
+        assert_eq!(removed, 1);
+        assert!(!rule.exists());
+        assert_eq!(systemd_reloads, 2);
+        assert_eq!(udev_reloads, 1);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

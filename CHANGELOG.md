@@ -185,8 +185,9 @@ All notable changes to irlume are documented here. This project adheres to
 - Harden CLI/TUI camera controls, passive Doctor reporting, and source-install
   udev parity: install `packaging/udev/72-irlume-ir-nodes.rules` to
   `/etc/udev/rules.d/72-irlume-ir-nodes.rules` (`0644 root:root`) and reload
-  udev rules (without triggering) in `scripts/install-host.sh`, with parity
-  enforcement in `scripts/check-packaging-parity.sh`; enforce
+  udev rules (without triggering) in `scripts/install-host.sh`, remove the
+  udev rule and reload rules during source `irlume uninstall`, and enforce
+  parity in `scripts/check-packaging-parity.sh`; enforce
   `capture_blocked()` upfront and on confirmation across TUI camera-opening
   routes (`SC_CAMERAS` `c`/`s`/`t`, `SC_REPAIR` `l`, and F2 `camera-mode` and
   `camera census`); make TUI V4L2 control inspection (`start_v4l2_inspect`) use

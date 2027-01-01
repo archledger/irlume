@@ -154,9 +154,9 @@ pub(in crate::tui) enum TpmPresence {
     DaemonConfigured,
     /// Local probe observed a `/dev/tpm*` device node.
     NodeObserved,
-    /// Observed absent (daemon reported false or local probes landed with no node).
+    /// Daemon `RecoveryStatus` affirmatively reported no configured TPM.
     Absent,
-    /// Neither daemon recovery status nor local probes have observed TPM presence.
+    /// No local `/dev/tpm*` node observed and daemon recovery status unavailable.
     Unknown,
 }
 
@@ -484,11 +484,8 @@ impl Probes {
                 // the `Worker::Machine` local-only invariant.
                 let wallet_salt = irlume_common::client::read_wallet_salt(user).ok().flatten();
                 let oo7_owned = wallet_salt.is_none()
-                    && crate::secrets::busctl_output_within(
-                        3,
-                        &["status", "org.freedesktop.secrets"],
-                    )
-                    .is_some_and(|out| out.lines().any(|line| line.trim() == "Comm=oo7-daemon"));
+                    && crate::secrets::provider_name().as_deref()
+                        == Some(crate::secrets::OO7_DAEMON);
                 if oo7_owned {
                     None
                 } else {
@@ -615,7 +612,7 @@ impl LightState {
                 out.keyring_policy = policy;
                 out.keyring_kind = kind;
             }
-            _ => {
+            Ok(Response::Error(ref message)) if crate::is_legacy_unknown_request(message) => {
                 out.keyring_armed = match crate::daemon_poll(&Request::HasSealedPassword {
                     user: user.to_string(),
                 }) {
@@ -623,6 +620,7 @@ impl LightState {
                     _ => None,
                 };
             }
+            _ => {}
         }
         out.observed_at[2] = out.keyring_armed.map(|_| Instant::now());
         if let Ok(Response::RecoveryStatus {
@@ -813,6 +811,11 @@ impl App {
 
     /// Unified TPM presence state across Diagnostics, Wallet, and Overview
     /// (`R2-PARITY-010`).
+    ///
+    /// Matches `crate::tpm_presence` and `crate::doctor::tpm`: absence of a
+    /// local `/dev/tpm*` node never proves TPM absence while `Source::Recovery`
+    /// is unavailable, because `irlumed` may reach a TPM through `IRLUME_TCTI`
+    /// or its own device namespace.
     pub(in crate::tui) fn tpm_presence(&self) -> TpmPresence {
         if self.source_usable(Source::Recovery) {
             if let Some(r) = self.recovery {
@@ -823,13 +826,8 @@ impl App {
                 };
             }
         }
-        if self.source_usable(Source::Machine) {
-            if self.probes.tpm_present {
-                return TpmPresence::NodeObserved;
-            }
-            if self.probes_landed {
-                return TpmPresence::Absent;
-            }
+        if self.source_usable(Source::Machine) && self.probes.tpm_present {
+            return TpmPresence::NodeObserved;
         }
         TpmPresence::Unknown
     }

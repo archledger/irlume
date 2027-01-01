@@ -545,6 +545,7 @@ fn keyring_screen_states_render_distinctly() {
     };
     app.fp_present = false;
     app.keyring_armed = Some(true);
+    app.keyring_kind = Some(irlume_common::KeyringSecretKind::LoginPassword);
     app.keyring_drift = Some(true);
     app.keyring_policy = Some("pcrlock NV 0x1a2b (Tier 2)".into());
     app.keyring_checked_at = Some(std::time::Instant::now());
@@ -562,7 +563,7 @@ fn keyring_screen_states_render_distinctly() {
     assert!(text.contains("At a face login"));
     // Missing policy is unavailable, never an invented PCR-7 binding.
     app.keyring_policy = None;
-    assert!(draw_text(&app).contains("policy unreported by daemon"));
+    assert!(draw_text(&app).contains("policy unavailable (older irlumed or unreadable envelope)"));
     // An unrecognized policy keeps its reseal advice; its text is in F4.
     app.keyring_policy = Some("PCR-7 (Secure Boot state)".into());
     app.keyring_drift = None;
@@ -1534,6 +1535,7 @@ fn wallet_and_recovery_unknown_rows_give_a_reason_and_an_action() {
     app.screen = SC_KEYRING;
     app.daemon_up = true;
     app.daemon_reach = R::Running;
+    app.probes.tpm_present = true;
     app.keyring_armed = Some(true);
     app.keyring_kind = Some(irlume_common::KeyringSecretKind::LoginPassword);
     app.keyring_policy = Some("pcrlock NV 0x1a2b (Tier 2)".into());
@@ -1774,6 +1776,7 @@ fn f6_reaches_the_unanswered_remedy_exactly_while_it_is_drawn() {
     // The wallet answered but the TPM row is unknown: still drawn.
     app.daemon_up = true;
     app.daemon_reach = R::Running;
+    app.probes.tpm_present = true;
     app.keyring_armed = Some(true);
     app.keyring_kind = Some(irlume_common::KeyringSecretKind::LoginPassword);
     app.keyring_policy = Some("pcrlock NV 0x1a2b (Tier 2)".into());
@@ -1876,6 +1879,7 @@ fn f6_reaches_the_unanswered_remedy_exactly_while_it_is_drawn() {
     app.daemon_reach = R::Running;
     app.keyring_armed = Some(false);
     app.keyring_kind = Some(irlume_common::KeyringSecretKind::LoginPassword);
+    app.probes.tpm_present = true;
     app.freshness
         .observation_mut(Source::Machine)
         .record(true, Instant::now());
@@ -1892,7 +1896,9 @@ fn f6_reaches_the_unanswered_remedy_exactly_while_it_is_drawn() {
     app.daemon_up = true;
     app.daemon_reach = R::Running;
     app.keyring_armed = Some(true);
+    app.keyring_kind = Some(irlume_common::KeyringSecretKind::LoginPassword);
     app.keyring_policy = Some("pcrlock NV 0x1a2b (Tier 2)".into());
+    app.probes.tpm_present = true;
     app.freshness
         .observation_mut(Source::Machine)
         .record(true, Instant::now());
@@ -2132,4 +2138,326 @@ fn recovery_screen_distinguishes_empty_store_enrolled_plaintext_unknown_and_encr
     assert!(text.contains("● Active"), "{text}");
     assert!(text.contains("● encrypted"), "{text}");
     assert!(text.contains("● set"), "{text}");
+}
+
+#[test]
+fn light_state_gather_only_falls_back_on_exact_legacy_metadata_errors() {
+    use std::io::{BufRead, Write};
+    let _guard = dead_socket();
+
+    // 1. Both exact legacy unknown-request replies fall back once to HasSealedPassword
+    //    (and never to KeyringInfo).
+    for legacy_err in ["bad request", "no such request"] {
+        let path = std::env::temp_dir().join(format!(
+            "irlume-tui-legacy-{}-{}.sock",
+            std::process::id(),
+            legacy_err.replace(' ', "-")
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::env::set_var("IRLUME_SOCKET", &path);
+        let err_msg = legacy_err.to_string();
+        let server = std::thread::spawn(move || {
+            let mut requested = Vec::new();
+            loop {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut line = String::new();
+                std::io::BufReader::new(&socket)
+                    .read_line(&mut line)
+                    .unwrap();
+                let request: Request = serde_json::from_str(&line).unwrap();
+                let stray = match &request {
+                    Request::KeyringMetadata { user }
+                    | Request::KeyringInfo { user }
+                    | Request::HasSealedPassword { user }
+                    | Request::RecoveryStatus { user } => user != "legacy-user",
+                    _ => false,
+                };
+                if stray {
+                    let refusal = Response::Error("not the request under test".into());
+                    let _ = writeln!(socket, "{}", serde_json::to_string(&refusal).unwrap());
+                    continue;
+                }
+                let last = matches!(request, Request::RecoveryStatus { .. });
+                let response = match &request {
+                    Request::Ping => Response::Pong,
+                    Request::KeyringMetadata { .. } => Response::Error(err_msg.clone()),
+                    Request::HasSealedPassword { .. } => Response::HasPassword(true),
+                    _ => Response::Error("unsupported".into()),
+                };
+                requested.push(request);
+                writeln!(socket, "{}", serde_json::to_string(&response).unwrap()).unwrap();
+                if last {
+                    break;
+                }
+            }
+            requested
+        });
+        let state = LightState::gather("legacy-user");
+        let requests = server.join().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(state.keyring_armed, Some(true), "{legacy_err}");
+        assert_eq!(state.keyring_kind, None, "{legacy_err}");
+        assert!(
+            requests
+                .iter()
+                .any(|r| matches!(r, Request::HasSealedPassword { .. })),
+            "{legacy_err}: expected legacy HasSealedPassword fallback: {requests:?}"
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|r| matches!(r, Request::KeyringInfo { .. })),
+            "{legacy_err}: must never invoke KeyringInfo during idle poll"
+        );
+    }
+
+    // 2. Non-legacy errors (busy, authorization, NSS, transport EOF) must NOT
+    //    fall back to HasSealedPassword and must leave keyring_armed = None.
+    for (tag, reply) in [
+        ("busy", Some("daemon busy")),
+        ("auth", Some("not authorized to inspect alice")),
+        ("unsupported", Some("unsupported")),
+        ("eof", None),
+    ] {
+        let path = std::env::temp_dir().join(format!(
+            "irlume-tui-nonlegacy-{}-{tag}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::env::set_var("IRLUME_SOCKET", &path);
+        let server = std::thread::spawn(move || {
+            let mut requested = Vec::new();
+            loop {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut line = String::new();
+                std::io::BufReader::new(&socket)
+                    .read_line(&mut line)
+                    .unwrap();
+                let request: Request = serde_json::from_str(&line).unwrap();
+                let stray = match &request {
+                    Request::KeyringMetadata { user }
+                    | Request::KeyringInfo { user }
+                    | Request::HasSealedPassword { user }
+                    | Request::RecoveryStatus { user } => user != "nonlegacy-user",
+                    _ => false,
+                };
+                if stray {
+                    let refusal = Response::Error("not the request under test".into());
+                    let _ = writeln!(socket, "{}", serde_json::to_string(&refusal).unwrap());
+                    continue;
+                }
+                let last = matches!(request, Request::RecoveryStatus { .. });
+                requested.push(request.clone());
+                if matches!(request, Request::KeyringMetadata { .. }) && reply.is_none() {
+                    // Drop connection without replying to simulate transport EOF.
+                    continue;
+                }
+                let response = match &request {
+                    Request::Ping => Response::Pong,
+                    Request::KeyringMetadata { .. } => Response::Error(reply.unwrap().to_string()),
+                    Request::HasSealedPassword { .. } => Response::HasPassword(true),
+                    _ => Response::Error("unsupported".into()),
+                };
+                writeln!(socket, "{}", serde_json::to_string(&response).unwrap()).unwrap();
+                if last {
+                    break;
+                }
+            }
+            requested
+        });
+        let state = LightState::gather("nonlegacy-user");
+        let requests = server.join().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(state.keyring_armed, None, "{tag}: must remain unknown");
+        assert!(
+            !requests
+                .iter()
+                .any(|r| matches!(r, Request::HasSealedPassword { .. })),
+            "{tag}: non-legacy metadata error must not fall back to HasSealedPassword: {requests:?}"
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|r| matches!(r, Request::KeyringInfo { .. })),
+            "{tag}: must never invoke KeyringInfo during idle poll"
+        );
+    }
+}
+
+#[test]
+fn wallet_and_diagnostics_render_unidentified_armed_envelope_as_warning() {
+    let mut app = test_app();
+    app.advanced = true;
+    app.daemon_up = true;
+    app.daemon_reach = crate::commands::DaemonReach::Running;
+    app.probes_landed = true;
+    app.probes.tpm_present = true;
+    app.keyring_armed = Some(true);
+    app.keyring_kind = None;
+    app.keyring_policy = None;
+
+    // Wallet screen (both wide split and narrow): never green "● armed" / "● Wallet Armed"
+    // and never blames daemon age alone.
+    app.screen = SC_KEYRING;
+    for (w, h) in [(120, 40), (80, 40)] {
+        let text = draw_text_at(&app, w, h);
+        assert!(
+            text.contains("⚠ Kind Unknown"),
+            "({w}x{h}) missing warning pipeline node:
+{text}"
+        );
+        assert!(
+            text.contains("⚠ armed (kind unknown)"),
+            "({w}x{h}) missing warning state row:
+{text}"
+        );
+        assert!(
+            text.contains("kind unknown (older irlumed or unreadable envelope)"),
+            "({w}x{h}) missing shared unknown-kind explanation:
+{text}"
+        );
+        assert!(
+            text.contains("policy unavailable (older irlumed or unreadable envelope)"),
+            "({w}x{h}) missing accurate unavailable-policy text:
+{text}"
+        );
+        assert!(
+            text.contains("irlume diag"),
+            "({w}x{h}) missing `irlume diag` inspection guidance:
+{text}"
+        );
+        assert!(
+            !text.contains("● armed")
+                && !text.contains("● Wallet Armed")
+                && !text.contains("irlume reseal")
+                && !text.contains("unreported by this daemon")
+                && !text.contains("policy unreported by daemon"),
+            "({w}x{h}) unidentified envelope must not render as healthy green, advise reseal, or blame daemon age alone:
+{text}"
+        );
+    }
+
+    // Overview screen (SC_WELCOME) also renders unidentified armed wallet as warning, not green.
+    let mut overview_app = visual_fixture(SC_WELCOME);
+    overview_app.keyring_armed = Some(true);
+    overview_app.keyring_kind = None;
+    overview_app.keyring_policy = None;
+    assert_eq!(
+        overview_app.overview_tile_tone(SC_KEYRING, overview_app.keyring_armed),
+        widgets::CardTone::Warn
+    );
+    let overview = draw_text_at(&overview_app, 120, 40);
+    assert!(
+        overview.contains("⚠ armed (kind unknown)"),
+        "Overview must render warning badge for unidentified armed wallet:\n{overview}"
+    );
+    assert!(
+        !overview.contains("● armed"),
+        "Overview must not render green armed badge for unidentified wallet:\n{overview}"
+    );
+
+    // Diagnostics advanced PCR policy line does not blame daemon age alone.
+    app.screen = SC_REPAIR;
+    let diag = draw_text_at(&app, 160, 40);
+    assert!(
+        diag.contains("unavailable (older irlumed or unreadable envelope)"),
+        "{diag}"
+    );
+    assert!(!diag.contains("unreported by this daemon"), "{diag}");
+
+    // Simple mode Password Wallet row (on Login & Apps) also surfaces warning state for unknown kind.
+    app.advanced = false;
+    app.caps.ir_pair = true;
+    app.screen = SC_PAM;
+    let simple = draw_text_at(&app, 120, 40);
+    assert!(simple.contains("⚠ armed (kind unknown)"), "{simple}");
+    assert!(!simple.contains("● armed"), "{simple}");
+}
+
+#[test]
+fn tpm_presence_stays_unknown_without_local_node_when_daemon_recovery_unavailable() {
+    use crate::commands::DaemonReach as R;
+
+    let mut app = test_app();
+    app.advanced = true;
+    app.probes_landed = true;
+    app.probes.tpm_present = false;
+    app.recovery = None;
+    app.daemon_up = false;
+    app.daemon_reach = R::Down;
+    app.freshness
+        .observation_mut(Source::Machine)
+        .record(true, Instant::now());
+    app.freshness.observation_mut(Source::Recovery).invalidate();
+
+    // Without a daemon RecoveryStatus confirmation, absence of /dev/tpm* stays Unknown.
+    assert_eq!(app.tpm_presence(), TpmPresence::Unknown);
+
+    // Wallet renders unknown (daemon not answering), never red "✕ none" / "✕ No TPM 2.0".
+    app.screen = SC_KEYRING;
+    app.keyring_armed = Some(false);
+    let wallet = draw_text_at(&app, 120, 40);
+    assert!(wallet.contains("◐ TPM Checking"), "{wallet}");
+    assert!(
+        row_with(&wallet, "  TPM   ").contains("◐ unknown (daemon not answering)"),
+        "{wallet}"
+    );
+    assert!(
+        !wallet.contains("✕ none") && !wallet.contains("✕ No TPM 2.0"),
+        "{wallet}"
+    );
+
+    // Diagnostics shows TPM as Unknown, never red "✕ no TPM" / "no TPM:".
+    app.screen = SC_REPAIR;
+    app.run_checks();
+    let tpm_check = app
+        .repair
+        .iter()
+        .find(|c| c.label == "TPM")
+        .expect("TPM check present");
+    assert_eq!(tpm_check.sev, Sev::Unknown, "{}", tpm_check.detail);
+    let diag = draw_text_at(&app, 120, 40);
+    assert!(diag.contains("◐ TPM unknown"), "{diag}");
+    assert!(!diag.contains("✕ no TPM"), "{diag}");
+
+    // Overview shows checking, never "✕ No TPM detected".
+    app.screen = SC_WELCOME;
+    let overview = draw_text_at(&app, 120, 40);
+    assert!(!overview.contains("✕ No TPM detected"), "{overview}");
+
+    // Recovery does not block setup with a false "no TPM detected" message.
+    assert_ne!(
+        app.recovery_setup_blocker(),
+        Some("Recovery passphrase is unavailable: no TPM detected (templates stay plaintext).")
+    );
+
+    // Even if a stale cached RecoveryStatus said false, once expired it is Unknown again.
+    app.recovery = Some(RecoveryInfo {
+        encrypted: false,
+        key_present: false,
+        recovery_set: false,
+        tpm_present: false,
+    });
+    assert_eq!(app.tpm_presence(), TpmPresence::Unknown);
+
+    // Only a usable daemon RecoveryStatus with tpm_present == false confirms Absent.
+    app.freshness
+        .observation_mut(Source::Recovery)
+        .record(true, Instant::now());
+    assert_eq!(app.tpm_presence(), TpmPresence::Absent);
+    app.screen = SC_KEYRING;
+    let wallet_absent = draw_text_at(&app, 120, 40);
+    assert!(wallet_absent.contains("✕ No TPM 2.0"), "{wallet_absent}");
+    assert!(
+        row_with(&wallet_absent, "  TPM   ").contains("✕ none"),
+        "{wallet_absent}"
+    );
 }

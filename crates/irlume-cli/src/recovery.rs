@@ -326,7 +326,18 @@ fn format_status_lines(
 }
 
 fn status(user: &str) -> ExitCode {
-    match daemon_request(&Request::RecoveryStatus { user: user.into() }) {
+    let mut stdout = std::io::stdout();
+    let mut stderr = std::io::stderr();
+    status_with(user, daemon_request, &mut stdout, &mut stderr)
+}
+
+fn status_with(
+    user: &str,
+    mut send: impl FnMut(&Request) -> Result<Response, String>,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> ExitCode {
+    match send(&Request::RecoveryStatus { user: user.into() }) {
         Ok(Response::RecoveryStatus {
             encrypted,
             recovery_set,
@@ -344,16 +355,20 @@ fn status(user: &str) -> ExitCode {
                 tpm_present,
                 enrolled_profiles,
             ) {
-                println!("{line}");
+                let _ = writeln!(out, "{line}");
             }
             ExitCode::SUCCESS
         }
+        Ok(Response::Error(e)) => {
+            let _ = writeln!(err, "[recovery] status failed: {e}");
+            ExitCode::FAILURE
+        }
         Ok(other) => {
-            eprintln!("[recovery] unexpected response: {other:?}");
+            let _ = writeln!(err, "[recovery] unexpected response: {other:?}");
             ExitCode::FAILURE
         }
         Err(e) => {
-            eprintln!("[recovery] status failed: {e}");
+            let _ = writeln!(err, "[recovery] status failed: {e}");
             ExitCode::FAILURE
         }
     }
@@ -723,5 +738,29 @@ mod tests {
             plaintext.contains("plaintext"),
             "enrolled plaintext store must warn: {plaintext}"
         );
+    }
+
+    #[test]
+    fn recovery_status_formats_daemon_error_without_debug_printing_response() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = super::status_with(
+            "bob",
+            |_| {
+                Ok(irlume_common::Response::Error(
+                    "not authorized to inspect bob".into(),
+                ))
+            },
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, std::process::ExitCode::FAILURE);
+        assert!(out.is_empty());
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(
+            err.trim(),
+            "[recovery] status failed: not authorized to inspect bob"
+        );
+        assert!(!err.contains("unexpected response"), "{err}");
     }
 }

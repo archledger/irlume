@@ -25,7 +25,7 @@ const SECRETS_BUS: &str = "org.freedesktop.secrets";
 /// oo7's Secret Service, as `busctl status` names it (`/usr/libexec/oo7-daemon`
 /// on Fedora, `/usr/lib/oo7-daemon` on Arch). GDM 51 on Fedora 45 unlocks it
 /// through `pam_oo7`.
-const OO7_DAEMON: &str = "oo7-daemon";
+pub(crate) const OO7_DAEMON: &str = "oo7-daemon";
 
 /// Resolve `busctl` strictly from trusted system prefixes via
 /// [`SystemCommand::Busctl`] (never searching `PATH`). Unit tests may inject a
@@ -115,14 +115,9 @@ impl LoginKeyringProblem {
 /// older KDE uses `kwalletd6`/`kwalletd5`; GNOME uses `gnome-keyring-daemon`,
 /// or `oo7-daemon` from Fedora 45. Knowing which one lets the doctor line name
 /// the PAM module that unlocks it.
-fn provider_name() -> Option<String> {
-    let mut cmd = busctl_user_within(3)?;
-    let out = cmd.args(["status", SECRETS_BUS]).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
+pub(crate) fn provider_name() -> Option<String> {
     // `busctl status` prints a `Comm=<exe>` line for the owning process.
-    String::from_utf8_lossy(&out.stdout)
+    busctl_output_within(3, &["status", SECRETS_BUS])?
         .lines()
         .find_map(|l| l.trim().strip_prefix("Comm="))
         .map(|s| s.trim().to_string())

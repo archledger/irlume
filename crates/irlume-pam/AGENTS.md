@@ -139,7 +139,7 @@ login or locks a person out. It is critical-tier
   `crates/irlume-cli/src/pamwire/stanzas.rs` (every argument but `wait`), on
   NixOS by `nix/module.nix` (`unseal ondemand`, plus `kr` on `login`-profile
   lines, with its own controls), and on test boxes by
-  `scripts/deploy-keyring-unlock.sh` (`wait`, `unseal`, `defer_wallet`,
+  `scripts/deploy-keyring-unlock.sh` (`wait`, `unseal`, `ondemand`, `defer_wallet`,
   `reseal`, `begin`). A change to an argument's meaning or to the allowed
   controls updates all three and runs
   `nix flake check --no-build --show-trace` beside the CLI wiring tests. An

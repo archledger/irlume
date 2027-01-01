@@ -473,6 +473,12 @@
               (plain "u2f" "requisite" "/lib/security/pam_u2f.so" 11800)
               (plain "deny" "required" "/lib/security/pam_deny.so" 12500)
             ];
+            lockAtSlotCollision = [
+              (plain "faillock" "required" "/lib/security/pam_faillock.so" 11399)
+              (plain "fprintd" "sufficient" "/lib/security/pam_fprintd.so" 11400)
+              (plain "unix" "sufficient" "/lib/security/pam_unix.so" 11700)
+              (plain "deny" "required" "/lib/security/pam_deny.so" 12500)
+            ];
             lockTrailingFaillock = [
               (plain "unix" "sufficient" "/lib/security/pam_unix.so" 11700)
               (plain "faillock" "required" "/lib/security/pam_faillock.so" 12000)
@@ -885,6 +891,8 @@
           assert !(r "lock" lockWithRequiredFprintd).ok;
           assert !(r "lock" lockTrailingU2f).ok;
           assert !(r "lock" lockAtSlotRequisiteU2f).ok;
+          assert !(r "lock" lockAtSlotCollision).ok;
+          assert lib.strings.hasInfix "occupies the order slot directly below 11400" (r "lock" lockAtSlotCollision).reason;
           assert !(r "lock" lockTrailingFaillock).ok;
           assert !(r "lock" lockTrailingSucceedIf).ok;
           assert !(r "lock" lockTrailingSufficientAllowlist).ok;

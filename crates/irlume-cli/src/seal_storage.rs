@@ -145,22 +145,14 @@ fn keyring_seal(reply: &Result<Response, String>) -> KeyringSeal {
 
 /// What the daemon says about `user`'s keyring secret, asked through `ask`.
 /// `KeyringMetadata` reads the envelope only. An irlumed from before 0.12.0
-/// does not know it and answers "bad request"; then `KeyringInfo`, the older
-/// request with the same reply, is asked instead (it also replays the live
-/// PCRs). Any other failure is [`KeyringSeal::Unknown`].
+/// does not know it and answers `"bad request"` / `"no such request"`; then
+/// `KeyringInfo`, the older request with the same reply, is asked instead (it
+/// also replays the live PCRs). Any other failure is [`KeyringSeal::Unknown`].
 pub(crate) fn keyring_seal_for(
     user: &str,
-    mut ask: impl FnMut(&Request) -> Result<Response, String>,
+    ask: impl FnMut(&Request) -> Result<Response, String>,
 ) -> KeyringSeal {
-    let reply = ask(&Request::KeyringMetadata {
-        user: user.to_string(),
-    });
-    let reply = match &reply {
-        Ok(Response::Error(error)) if error == "bad request" => ask(&Request::KeyringInfo {
-            user: user.to_string(),
-        }),
-        _ => reply,
-    };
+    let (reply, _) = crate::keyring_metadata_with(user, ask);
     keyring_seal(&reply)
 }
 
@@ -1854,33 +1846,35 @@ mod tests {
     /// not retried.
     #[test]
     fn keyring_metadata_falls_back_to_keyring_info_on_an_older_daemon() {
-        let asked = RefCell::new(Vec::new());
-        let keyring = keyring_seal_for("tester", |request| {
-            asked.borrow_mut().push(request.clone());
-            Ok(match request {
-                Request::KeyringMetadata { .. } => Response::Error("bad request".into()),
-                Request::KeyringInfo { .. } => Response::KeyringInfo {
-                    armed: true,
-                    policy: Some(PolicyKind::PcrLiteral.describe()),
-                    pcrs: vec![7],
-                    drifted: Some(false),
-                    kind: None,
-                },
-                _ => Response::Error("unexpected".into()),
-            })
-        });
-        assert_eq!(keyring, literal(vec![7]));
-        assert!(
-            matches!(
-                asked.borrow().as_slice(),
-                [
-                    Request::KeyringMetadata { user: first },
-                    Request::KeyringInfo { user: second },
-                ] if first == "tester" && second == "tester"
-            ),
-            "{:?}",
-            asked.borrow()
-        );
+        for legacy_err in ["bad request", "no such request"] {
+            let asked = RefCell::new(Vec::new());
+            let keyring = keyring_seal_for("tester", |request| {
+                asked.borrow_mut().push(request.clone());
+                Ok(match request {
+                    Request::KeyringMetadata { .. } => Response::Error(legacy_err.into()),
+                    Request::KeyringInfo { .. } => Response::KeyringInfo {
+                        armed: true,
+                        policy: Some(PolicyKind::PcrLiteral.describe()),
+                        pcrs: vec![7],
+                        drifted: Some(false),
+                        kind: None,
+                    },
+                    _ => Response::Error("unexpected".into()),
+                })
+            });
+            assert_eq!(keyring, literal(vec![7]), "{legacy_err}");
+            assert!(
+                matches!(
+                    asked.borrow().as_slice(),
+                    [
+                        Request::KeyringMetadata { user: first },
+                        Request::KeyringInfo { user: second },
+                    ] if first == "tester" && second == "tester"
+                ),
+                "{legacy_err}: {:?}",
+                asked.borrow()
+            );
+        }
 
         for (reply, want) in [
             (

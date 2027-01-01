@@ -443,6 +443,9 @@ impl App {
                 None => Span::styled("◐ unknown", Style::new().fg(th().warn)),
             },
             SC_KEYRING => match ok {
+                Some(true) if self.keyring_kind.is_none() => {
+                    Span::styled("⚠ armed (kind unknown)", Style::new().fg(th().warn))
+                }
                 Some(true) => {
                     let text = match self.keyring_policy.as_deref().and_then(seal_tier_label) {
                         Some(tier) => format!("● armed · {tier}"),
@@ -1438,7 +1441,11 @@ impl App {
         }
     }
 
-    fn overview_tile_tone(&self, screen: usize, ok: Option<bool>) -> widgets::CardTone {
+    pub(in crate::tui) fn overview_tile_tone(
+        &self,
+        screen: usize,
+        ok: Option<bool>,
+    ) -> widgets::CardTone {
         use widgets::CardTone;
         match screen {
             SC_REPAIR => {
@@ -1462,6 +1469,14 @@ impl App {
                     CardTone::Warn
                 }
                 _ => CardTone::Neutral,
+            },
+            SC_KEYRING => match ok {
+                Some(true) if self.keyring_kind.is_none() || self.keyring_drift == Some(true) => {
+                    CardTone::Warn
+                }
+                Some(true) => CardTone::Ok,
+                Some(false) => CardTone::Neutral,
+                None => CardTone::Warn,
             },
             _ => match ok {
                 Some(true) => CardTone::Ok,

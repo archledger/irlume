@@ -174,15 +174,23 @@ All notable changes to irlume are documented here. This project adheres to
   unlocked by the physical camera; replace unbounded `loginctl` subprocesses
   and `/run/user/<uid>` fallback in `user_has_live_session` with a shared,
   zero-subprocess, `O_NOFOLLOW`-hardened `/run/systemd/sessions` regular-file
-  reader shared with `irlume-daemon`; return `Response::UnsealUnavailable` on
-  pre-camera automatic-camera and `biopolicy_enforced()` `ScreenUnlock`
-  refusals and defer `FaceAttempt` reservation until after camera route
-  admission so pre-camera refusals never burn retry budget or break
-  `unseal -> verify` fallback; allow non-root `Class::Auth` lock screens to
-  preempt `ActiveWork::Background` camera classification in `arbiter`; and add
-  backward-compatible opt-in `structured_errors` (`Response::UnsealDenied`) so
-  armed greeters display numbers-free usability prompts and `unseal wait` stops
-  immediately on terminal causes.
+  reader shared with `irlume-daemon`, carry an optional daemon-resolved
+  `Response::PasswordUnsealed.uid` so `pam_irlume`'s `kr` warm-session check
+  uses `user_has_live_session_for_uid` with zero NSS calls in the PAM thread
+  (falling back to an `ERANGE`-growing, `EINTR`-retrying `getpwnam_r` lookup
+  only for older daemons); return `Response::UnsealUnavailable` on pre-camera
+  automatic-camera and `biopolicy_enforced()` `ScreenUnlock` refusals while
+  reserving `FaceAttempt` upfront before engine/enrollment preparation on both
+  `Authenticate` and `UnsealPassword` (failing already-throttled accounts
+  before worker/TPM prep and keeping prep errors or cancellations charged) and
+  explicitly releasing only that pending reservation via
+  `FaceAttempt::release_reservation()` on automatic-camera pre-camera
+  route/policy admission refusals so unthrottled refusals never burn retry
+  budget or break `unseal -> verify` fallback; allow non-root `Class::Auth`
+  lock screens to preempt `ActiveWork::Background` camera classification in
+  `arbiter`; and add backward-compatible opt-in `structured_errors`
+  (`Response::UnsealDenied`) so armed greeters display numbers-free usability
+  prompts and `unseal wait` stops immediately on terminal causes.
 
 - Harden daemon, auth, and storage TPM/keyring handling (`#1771`): restrict the
   `ResealPassword` `wallet_salt_checked` gate to `KdeWalletKey` (and unreadable)

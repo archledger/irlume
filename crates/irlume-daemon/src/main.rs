@@ -22358,6 +22358,41 @@ mod tests {
                 "a structured client must get a retryable operational failure, got {other:?}"
             ),
         }
+        // `UnsealPassword` follows the same startup contract: legacy prose
+        // `Response::Error` when `structured_errors` is false, and a retryable
+        // `OperationError` with `DaemonStarting` when opted in.
+        let root_user = crate::users::name_for_uid(0).unwrap_or_else(|| "root".into());
+        match dispatch_before_engine(
+            Request::UnsealPassword {
+                user: root_user.clone(),
+                service: None,
+                structured_errors: false,
+            },
+            &peer(0),
+        ) {
+            Response::Error(reason) => assert!(
+                reason.contains("still starting"),
+                "legacy starting-time unseal refusal must say why: {reason}"
+            ),
+            other => panic!("legacy starting-time UnsealPassword must return Error, got {other:?}"),
+        }
+        match dispatch_before_engine(
+            Request::UnsealPassword {
+                user: root_user,
+                service: None,
+                structured_errors: true,
+            },
+            &peer(0),
+        ) {
+            Response::OperationError {
+                code: irlume_common::OperationErrorCode::OperationFailed,
+                retryable: true,
+                cause: Some(irlume_common::OutcomeCause::DaemonStarting),
+            } => {}
+            other => panic!(
+                "structured starting-time UnsealPassword must return retryable DaemonStarting OperationError, got {other:?}"
+            ),
+        }
     }
 
     #[test]

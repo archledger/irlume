@@ -535,9 +535,9 @@ fn is_remote_session(pamh: &Pam) -> bool {
     // (pam_systemd runs in the later session phase), so the service-name
     // deny-list plus the rhost/SSH_* checks are the best available
     // authenticate()-time signal. They are NOT a complete remote-desktop policy
-    // (see the residual below). A consent prompt or an elevation command runs
-    // inside a session that already exists, so for those the process's own
-    // session is read as well.
+    // (see the residual below). A consent prompt, an elevation command, or a
+    // screen unlock runs inside a session that already exists, so for those
+    // the process's own session is read as well.
     if let Ok(svc) = pamh.service() {
         if is_remote_desktop_service(&svc) {
             return true;
@@ -889,9 +889,10 @@ impl Authentication for IrlumePam {
             // login or sudo. The camera is physically at the machine, so whoever is
             // in front of it (not the remote user) would grant the remote session.
             // A non-empty PAM_RHOST, a remote or unresolvable session behind a
-            // consent prompt or an elevation command, or the SSH_* env markers mean
-            // remote; return IGNORE so the password/other factor authenticates
-            // instead, before any prompt or daemon request. Always-on,
+            // consent prompt, an elevation command, or a screen unlock, or the
+            // SSH_* env markers mean remote; return IGNORE so the
+            // password/other factor authenticates instead, before any prompt or
+            // daemon request. Always-on,
             // independent of biopolicy or how the stack is wired (a hand-added
             // pam_irlume line in system-auth is covered too).
             if is_remote_session(&pamh) {

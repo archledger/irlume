@@ -3,7 +3,7 @@
 
 //! Screen renderers for each section of `irlume tui`.
 
-mod devices;
+pub(super) mod devices;
 pub(super) mod faces;
 pub(super) mod overview;
 mod security;

@@ -1045,6 +1045,10 @@ impl App {
     }
 
     pub(super) fn refresh_qualification(&mut self) {
+        if self.capture_blocked() {
+            self.set_error(crate::CAPTURE_BLOCKED);
+            return;
+        }
         if self.qualification_load.is_some() {
             return;
         }
@@ -2215,11 +2219,14 @@ impl App {
             '→',
             "inspecting live RGB V4L2 controls via camera diagnostics",
         );
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = std::sync::Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let outcome = match irlume_common::client::request_with_timeout(
+            let outcome = match irlume_common::client::request_cancellable(
                 &Request::CameraDiagnostics,
-                Duration::from_secs(20),
+                sheets::camera_diag_sheet::CAMERA_DIAG_TIMEOUT,
+                &worker_cancel,
             ) {
                 Ok(Response::CameraDiagnostics(report)) => match report.rgb.rgb_controls {
                     Some(controls) => Ok(controls),
@@ -2231,13 +2238,22 @@ impl App {
                             .into(),
                     ),
                 },
-                Ok(Response::Error(err)) => Err(err),
+                Ok(Response::Error(err)) if err == "bad request" => {
+                    Err("camera diagnostics requires a newer irlumed".into())
+                }
+                Ok(Response::Error(err)) => Err(printable(&err)),
                 Ok(_) => Err("unexpected daemon reply to camera diagnostics".into()),
-                Err(err) => Err(format!("could not query daemon: {err}")),
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionAborted => {
+                    Err("V4L2 inspection cancelled".into())
+                }
+                Err(err) => Err(format!(
+                    "could not query daemon: {}",
+                    printable(&err.to_string())
+                )),
             };
             let _ = tx.send((generation, outcome));
         });
-        self.v4l2_inspect_load = Some(rx);
+        self.v4l2_inspect_load = Some(V4l2InspectLoad { rx, cancel });
     }
 
     /// Ask for the account's attempt record (ADR-0030 §5) on its own

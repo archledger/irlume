@@ -801,6 +801,39 @@ pub(super) type V4l2InspectReply = (
     Result<Vec<irlume_common::RgbControlDiagnostic>, String>,
 );
 
+/// In-flight on-demand V4L2 inspect worker handle. Dropping this handle (on
+/// invalidation, confirmed quit, or App drop) signals the worker's
+/// cancellable daemon request to abort cleanly.
+pub(super) struct V4l2InspectLoad {
+    pub(super) rx: mpsc::Receiver<V4l2InspectReply>,
+    pub(super) cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl V4l2InspectLoad {
+    pub(super) fn try_recv(&self) -> Option<Result<V4l2InspectReply, ()>> {
+        match self.rx.try_recv() {
+            Ok(value) => Some(Ok(value)),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(())),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_rx(rx: mpsc::Receiver<V4l2InspectReply>) -> Self {
+        Self {
+            rx,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+}
+
+impl Drop for V4l2InspectLoad {
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// On-demand read-only live RGB V4L2 controls snapshot state.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) enum V4l2InspectState {
@@ -2080,7 +2113,7 @@ struct App {
     /// daemon invalidation, camera hotplug epoch change, or capture-block flip).
     v4l2_inspect_gen: u64,
     /// In-flight on-demand V4L2 RGB controls snapshot worker.
-    v4l2_inspect_load: Option<mpsc::Receiver<V4l2InspectReply>>,
+    v4l2_inspect_load: Option<V4l2InspectLoad>,
     /// Active `Ctrl+K` Command Palette shadow modal state.
     palette: Option<CommandPaletteState>,
     /// Active floating right-click context menu over a setting row.

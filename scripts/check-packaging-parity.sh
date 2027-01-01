@@ -1056,6 +1056,7 @@ UDEV_SHIP_MARKERS=(
   "packaging/debian/nfpm.yaml|/usr/lib/udev/rules.d/72-irlume-ir-nodes.rules"
   "packaging/ppa/debian/rules|usr/lib/udev/rules.d/72-irlume-ir-nodes.rules"
   "nix/module.nix|72-irlume-ir-nodes.rules"
+  "scripts/install-host.sh|/etc/udev/rules.d/72-irlume-ir-nodes.rules"
 )
 for marker in "${UDEV_SHIP_MARKERS[@]}"; do
   lane="${marker%%|*}"

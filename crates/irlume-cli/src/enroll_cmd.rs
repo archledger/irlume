@@ -2038,7 +2038,13 @@ pub(crate) fn camera_tune(args: &[String]) -> std::process::ExitCode {
 /// classified once, each line printing the evidence its classification
 /// keyed on (#575). The one-shot answer to "broken, an unusable class, or
 /// configuration"; `--json` is the machine-readable twin.
-pub(crate) fn camera_census(_args: &[String]) -> std::process::ExitCode {
+pub(crate) fn camera_census(args: &[String]) -> std::process::ExitCode {
+    if let Some(extra) = args.get(2) {
+        eprintln!(
+            "[camera-census] unexpected argument '{extra}' (usage: irlume camera census [--json])"
+        );
+        return std::process::ExitCode::from(2);
+    }
     let scan = irlume_camera::scan_nodes();
     if let Some(why) = &scan.listing_error {
         eprintln!("[camera-census] ⚠ {why}; whether this machine has camera nodes is unknown");
@@ -2058,7 +2064,11 @@ pub(crate) fn camera_census(_args: &[String]) -> std::process::ExitCode {
 /// select uses, and where that verdict came from (a measurement, an auto-switch,
 /// or the unmeasured default). Unlike `doctor`, this opens the camera to
 /// auto-select the pair, so it answers on an install that never ran `set-cameras`.
-pub(crate) fn camera_mode(_args: &[String]) -> std::process::ExitCode {
+pub(crate) fn camera_mode(args: &[String]) -> std::process::ExitCode {
+    if let Some(extra) = args.get(1) {
+        eprintln!("[camera-mode] unexpected argument '{extra}' (usage: irlume camera-mode)");
+        return std::process::ExitCode::from(2);
+    }
     use irlume_common::{Request, Response};
     match daemon_request(&Request::CaptureModeStatus) {
         Ok(Response::CaptureModeStatus {

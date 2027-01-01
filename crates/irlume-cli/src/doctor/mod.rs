@@ -2701,10 +2701,11 @@ pub(crate) fn format_smbios_shutter_line(
 pub(crate) fn passive_daemon_rgb_pair() -> Option<(String, String)> {
     match daemon_poll(&irlume_common::Request::Health) {
         Ok(irlume_common::Response::Health {
+            tier,
             rgb_dev: Some(rgb),
             ir_dev,
             ..
-        }) if !rgb.is_empty() => Some((rgb, ir_dev.unwrap_or_default())),
+        }) if tier != "starting" && !rgb.is_empty() => Some((rgb, ir_dev.unwrap_or_default())),
         _ => None,
     }
 }
@@ -3189,6 +3190,7 @@ fn doctor_run_inner(
     );
 
     // --- cameras -----------------------------------------------------------
+    let mut passive_rgb = false;
     if passive_no_camera_open {
         // Passive TUI mode: never open `/dev/video*` nodes directly inside the
         // TUI process (honoring #187 and passive sheet invariants). Passing an
@@ -3200,6 +3202,9 @@ fn doctor_run_inner(
         let passive_census =
             irlume_camera::census::census_from(&irlume_camera::NodeScan::default());
         let passive_pair = passive_daemon_rgb_pair();
+        passive_rgb = passive_pair
+            .as_ref()
+            .is_some_and(|(rgb, ir)| !rgb.is_empty() && (ir.is_empty() || ir == rgb));
         report_passive_tui_camera_checks(report, &passive_census, passive_pair.as_ref());
     } else {
         dout!(
@@ -3699,7 +3704,12 @@ fn doctor_run_inner(
     let dm_fact = crate::pamwire::login_manager_fact();
     let pam_facts = crate::pamwire::surface_facts();
     let unwired = crate::pamwire::active_dm_face_blocked();
-    let rgb_only_tier = !ir_pair && !passive_no_camera_open && crate::caps().rgb;
+    let rgb_only_tier = !ir_pair
+        && if passive_no_camera_open {
+            passive_rgb
+        } else {
+            crate::caps().rgb
+        };
     let surface_decision = crate::pamwire::active_surface_decision(
         nixos,
         &dm_fact,
@@ -4836,6 +4846,151 @@ mod model_cache_report_tests {
             );
             server.join().unwrap();
             assert_eq!(selected, expected, "{tag}");
+        }
+    }
+
+    #[test]
+    fn passive_tui_doctor_emits_rgb_only_notice_only_on_webcam_only_hosts() {
+        use super::doctor_run_passive_tui;
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let _guard = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct EnvRestore {
+            sock: Option<std::ffi::OsString>,
+            cfg: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match self.sock.take() {
+                    Some(v) => std::env::set_var("IRLUME_SOCKET", v),
+                    None => std::env::remove_var("IRLUME_SOCKET"),
+                }
+                match self.cfg.take() {
+                    Some(v) => std::env::set_var("IRLUME_CONFIG_DIR", v),
+                    None => std::env::remove_var("IRLUME_CONFIG_DIR"),
+                }
+            }
+        }
+        struct CleanupDir(std::path::PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        struct CleanupSock(std::path::PathBuf);
+        impl Drop for CleanupSock {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _env_restore = EnvRestore {
+            sock: std::env::var_os("IRLUME_SOCKET"),
+            cfg: std::env::var_os("IRLUME_CONFIG_DIR"),
+        };
+
+        let cfg_dir =
+            std::env::temp_dir().join(format!("irlume-passive-doctor-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let _cfg_cleanup = CleanupDir(cfg_dir.clone());
+        std::env::set_var("IRLUME_CONFIG_DIR", &cfg_dir);
+
+        let notice =
+            "sensor tier note: RGB-only tier applies to eligible live-session lock screens only";
+        for (tag, tier, rgb_dev, ir_dev, ir_pair, expect_notice) in [
+            (
+                "webcam-only",
+                "convenience",
+                Some("/dev/video0"),
+                None,
+                false,
+                true,
+            ),
+            ("no-camera", "convenience", None, None, false, false),
+            (
+                "rgb-ir-pair",
+                "secure",
+                Some("/dev/video0"),
+                Some("/dev/video2"),
+                true,
+                false,
+            ),
+            (
+                "rgb-ir-pair-stale-false",
+                "secure",
+                Some("/dev/video0"),
+                Some("/dev/video2"),
+                false,
+                false,
+            ),
+        ] {
+            let sock = std::env::temp_dir().join(format!(
+                "irlume-passive-doctor-{tag}-{}.sock",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&sock);
+            let _sock_cleanup = CleanupSock(sock.clone());
+            let listener = UnixListener::bind(&sock).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_srv = Arc::clone(&stop);
+            let health_reply = irlume_common::Response::Health {
+                tier: tier.into(),
+                rgb_dev: rgb_dev.map(str::to_owned),
+                ir_dev: ir_dev.map(str::to_owned),
+                mesh: true,
+                adapter: false,
+                rgb_pad: None,
+                ir_pad: None,
+                version: "test".into(),
+                apparmor: None,
+                split_trust: Some(false),
+                model_cache: None,
+                capture_blocked: Some(false),
+                debug_logging_active: Some(false),
+            };
+            let server = std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop_srv.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else {
+                        break;
+                    };
+                    let mut line = String::new();
+                    if BufReader::new(&stream).read_line(&mut line).is_err() || line.is_empty() {
+                        continue;
+                    }
+                    let reply = match serde_json::from_str::<irlume_common::Request>(&line) {
+                        Ok(irlume_common::Request::Health) => health_reply.clone(),
+                        _ => irlume_common::Response::Error("not handled in test".into()),
+                    };
+                    let mut out = serde_json::to_vec(&reply).unwrap();
+                    out.push(b'\n');
+                    let _ = stream.write_all(&out);
+                }
+            });
+
+            std::env::set_var("IRLUME_SOCKET", &sock);
+            let mut report = crate::doctor_report::Report::new_collecting_notes();
+            let _ =
+                doctor_run_passive_tui(&mut report, &["--user".into(), "alice".into()], ir_pair);
+            stop.store(true, Ordering::Relaxed);
+            let _ = UnixStream::connect(&sock);
+            server.join().unwrap();
+
+            let (_checks, notes) = report.into_checks_and_notes();
+            let has_notice = notes.iter().any(|line| line.text.contains(notice));
+            assert_eq!(
+                has_notice, expect_notice,
+                "{tag}: expected RGB-only notice={expect_notice}, got notes={notes:#?}"
+            );
         }
     }
 }

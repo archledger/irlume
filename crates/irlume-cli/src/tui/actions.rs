@@ -50,6 +50,8 @@ impl Invocation {
                 | ["enroll", ..]
                 | ["profiles", "add-scan", ..]
                 | ["camera", "diagnostics", ..]
+                | ["camera", "census", ..]
+                | ["camera-mode", ..]
                 | ["camera-tune", ..]
                 | ["support-report", "--probe", ..]
         )

@@ -5,15 +5,62 @@
 
 use crate::tui::*;
 
+struct CameraDetailRows {
+    title: String,
+    rows: [(&'static str, String, Style); 5],
+}
+
+pub(in crate::tui) fn wrap_prefixed(
+    text: &str,
+    max_cols: usize,
+    first_prefix: &str,
+    cont_prefix: &str,
+) -> Vec<String> {
+    let prefix_w = Line::raw(first_prefix)
+        .width()
+        .max(Line::raw(cont_prefix).width());
+    let avail = max_cols.saturating_sub(prefix_w).max(8);
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+    for word in text.split_whitespace() {
+        let ww = Line::raw(word).width();
+        if cur.is_empty() {
+            cur.push_str(word);
+            cur_w = ww;
+        } else if cur_w + 1 + ww <= avail {
+            cur.push(' ');
+            cur.push_str(word);
+            cur_w += 1 + ww;
+        } else {
+            let prefix = if out.is_empty() {
+                first_prefix
+            } else {
+                cont_prefix
+            };
+            out.push(format!("{prefix}{cur}"));
+            cur = word.to_string();
+            cur_w = ww;
+        }
+    }
+    if !cur.is_empty() || out.is_empty() {
+        let prefix = if out.is_empty() {
+            first_prefix
+        } else {
+            cont_prefix
+        };
+        out.push(format!("{prefix}{cur}"));
+    }
+    out
+}
+
 impl App {
-    /// The details panel for one listed pair (ADR-0029): identity, nodes,
-    /// connection, enrollment facts and privacy — everything the row used
-    /// to carry, plus what the enrollment knows about this camera.
-    pub(in crate::tui) fn camera_details_lines(
+    fn camera_detail_rows(
         &self,
         p: &irlume_common::CameraPairInfo,
         configured: bool,
-    ) -> Vec<Line<'static>> {
+    ) -> CameraDetailRows {
+        let theme = th();
         let role = self.camera_role(p);
         let role_text = match role {
             CameraRole::Secondary(index) => format!("Added camera #{index}"),
@@ -27,75 +74,57 @@ impl App {
             CameraRole::Unknown => "role unknown (enrollment not observed yet)".into(),
             other => other.label().to_string(),
         };
-        let mut lines = vec![section(&format!("{} - {role_text}", camera_row_name(p)))];
+        let title = format!("{} - {role_text}", camera_row_name(p));
         // The full binding identity when the daemon sends it; the legacy
         // vid:pid alone from an older daemon, whose serial state is then
         // unknown rather than "none".
-        let identity = match (
+        let (identity_text, identity_style) = match (
             p.identity.as_deref().map(printable),
             p.id.as_deref().map(printable),
         ) {
             (Some(identity), _) if p.serial_present => {
-                Span::raw(format!("{identity} · serial present"))
+                (format!("{identity} · serial present"), Style::new())
             }
-            (Some(identity), _) => Span::styled(
+            (Some(identity), _) => (
                 format!(
                     "{identity} · no serial: another unit of this model could not be told apart"
                 ),
-                Style::new().fg(th().warn),
+                Style::new().fg(theme.warn),
             ),
             // No identity: the daemon withholds the serial from a non-root
             // peer (serial_present still tells whether one exists), or it
             // predates the field.
-            (None, Some(id)) if p.serial_present => Span::styled(
+            (None, Some(id)) if p.serial_present => (
                 format!("{id} · serial present (shown to root only)"),
-                th().muted_style(),
+                theme.muted_style(),
             ),
-            (None, Some(id)) => Span::styled(
+            (None, Some(id)) => (
                 format!("{id} · no serial reported (none, or an older daemon)"),
-                th().muted_style(),
+                theme.muted_style(),
             ),
-            (None, None) => {
-                Span::styled("no USB descriptor readable".to_string(), th().muted_style())
-            }
+            (None, None) => ("no USB descriptor readable".into(), theme.muted_style()),
         };
-        lines.push(state_row("identity", 12, identity));
-        lines.push(state_row(
-            "nodes",
-            12,
-            Span::raw(format!("{} (RGB) + {} (IR)", p.rgb, p.ir)),
-        ));
-        lines.push(state_row(
-            "connection",
-            12,
-            Span::raw(format!(
-                "{}{}",
-                if p.fixed { "built-in" } else { "external USB" },
-                if configured {
-                    " · the daemon's configured pair"
-                } else {
-                    ""
-                }
-            )),
-        ));
-        let enrolled = match role {
-            CameraRole::Primary => Span::raw(format!(
-                "primary enrollment · {} profile(s)",
-                self.profiles.len()
-            )),
+        let (enrolled_text, enrolled_style) = match role {
+            CameraRole::Primary => (
+                format!("primary enrollment · {} profile(s)", self.profiles.len()),
+                Style::new(),
+            ),
             CameraRole::Secondary(index) => {
                 let group = &self.camera_groups[index - 1];
                 let scans: usize = group.profiles.iter().map(|profile| profile.scans).sum();
-                Span::raw(format!(
-                    "added camera · {} profile(s), {scans} scan(s) · store generation {}{}",
-                    group.profiles.len(),
-                    group.generation,
-                    if group.stale {
-                        " · inactive: the primary enrollment changed"
-                    } else {
-                        ""
-                    }
-                ))
+                (
+                    format!(
+                        "added camera · {} profile(s), {scans} scan(s) · store generation {}{}",
+                        group.profiles.len(),
+                        group.generation,
+                        if group.stale {
+                            " · inactive: the primary enrollment changed"
+                        } else {
+                            ""
+                        }
+                    ),
+                    Style::new(),
+                )
             }
             // `irlume enroll --add-camera` adds the daemon's configured pair
             // to an existing enrollment, for the one profile it names when
@@ -109,37 +138,76 @@ impl App {
                         ""
                     }
                 );
-                Span::styled(
-                    if self.profiles_loaded && self.profiles.is_empty() {
-                        "not enrolled for this account · enroll a face on Faces first".to_string()
-                    } else if configured {
-                        format!("not enrolled for this account · add it with {add}")
-                    } else {
-                        format!(
-                            "not enrolled for this account · make it the daemon's camera, then add it with {add}"
-                        )
-                    },
-                    th().muted_style(),
-                )
+                let msg = if self.profiles_loaded && self.profiles.is_empty() {
+                    "not enrolled for this account · enroll a face on Faces first".into()
+                } else if configured {
+                    format!("not enrolled for this account · add it with {add}")
+                } else {
+                    format!(
+                        "not enrolled for this account · make it the daemon's camera, then add it with {add}"
+                    )
+                };
+                (msg, theme.muted_style())
             }
-            CameraRole::Unknown => Span::styled("unknown".to_string(), th().muted_style()),
+            CameraRole::Unknown => ("unknown".into(), theme.muted_style()),
         };
-        lines.push(state_row("enrolled", 12, enrolled));
-        let privacy = if p.privacy && self.source_usable(Source::CameraPrivacy) {
-            let label = match self.probes.smbios_shutter {
-                Some(shutter) => match shutter.privacy_refusal_hint() {
-                    Some(hint) => format!("⚠ {} ({hint})", shutter.label()),
-                    None => "⚠ shutter or switch ON".to_string(),
-                },
-                None => "⚠ shutter or switch ON".to_string(),
+        let (privacy_text, privacy_style) =
+            if p.privacy && self.source_usable(Source::CameraPrivacy) {
+                let label = match self.probes.smbios_shutter {
+                    Some(shutter) => match shutter.privacy_refusal_hint() {
+                        Some(hint) => format!("⚠ {} ({hint})", shutter.label()),
+                        None => "⚠ shutter or switch ON".into(),
+                    },
+                    None => "⚠ shutter or switch ON".into(),
+                };
+                (label, Style::new().fg(theme.err))
+            } else if !self.source_usable(Source::CameraPrivacy) {
+                ("◐ unobserved".into(), Style::new().fg(theme.warn))
+            } else {
+                ("● open".into(), Style::new().fg(theme.ok))
             };
-            Span::styled(label, Style::new().fg(th().err))
-        } else if !self.source_usable(Source::CameraPrivacy) {
-            Span::styled("◐ unobserved".to_string(), Style::new().fg(th().warn))
-        } else {
-            Span::styled("● open".to_string(), Style::new().fg(th().ok))
-        };
-        lines.push(state_row("privacy", 12, privacy));
+        CameraDetailRows {
+            title,
+            rows: [
+                ("identity", identity_text, identity_style),
+                (
+                    "nodes",
+                    format!("{} (RGB) + {} (IR)", p.rgb, p.ir),
+                    Style::new(),
+                ),
+                (
+                    "connection",
+                    format!(
+                        "{}{}",
+                        if p.fixed { "built-in" } else { "external USB" },
+                        if configured {
+                            " · the daemon's configured pair"
+                        } else {
+                            ""
+                        }
+                    ),
+                    Style::new(),
+                ),
+                ("enrolled", enrolled_text, enrolled_style),
+                ("privacy", privacy_text, privacy_style),
+            ],
+        }
+    }
+
+    /// The details panel for one listed pair (ADR-0029): identity, nodes,
+    /// connection, enrollment facts and privacy, everything the row used
+    /// to carry, plus what the enrollment knows about this camera.
+    pub(in crate::tui) fn camera_details_lines(
+        &self,
+        p: &irlume_common::CameraPairInfo,
+        configured: bool,
+    ) -> Vec<Line<'static>> {
+        let details = self.camera_detail_rows(p, configured);
+        let mut lines = Vec::with_capacity(details.rows.len() + 1);
+        lines.push(section(&details.title));
+        for (label, value, style) in details.rows {
+            lines.push(state_row(label, 12, Span::styled(value, style)));
+        }
         lines
     }
 
@@ -442,69 +510,6 @@ impl App {
         } else {
             pairs.len()
         };
-        let wrap_advisory = |advisory: &str, max_cols: usize| -> Vec<String> {
-            let first_prefix = " ⚠ ";
-            let cont_prefix = "   ";
-            let prefix_w = Line::raw(first_prefix).width();
-            let avail = max_cols.saturating_sub(prefix_w).max(8);
-            let mut out = Vec::new();
-            let mut cur = String::new();
-            let mut cur_w = 0usize;
-            for word in advisory.split_whitespace() {
-                let ww = Line::raw(word).width();
-                if cur.is_empty() {
-                    cur.push_str(word);
-                    cur_w = ww;
-                } else if cur_w + 1 + ww <= avail {
-                    cur.push(' ');
-                    cur.push_str(word);
-                    cur_w += 1 + ww;
-                } else {
-                    let prefix = if out.is_empty() {
-                        first_prefix
-                    } else {
-                        cont_prefix
-                    };
-                    out.push(format!("{prefix}{cur}"));
-                    cur = word.to_string();
-                    cur_w = ww;
-                }
-            }
-            if !cur.is_empty() || out.is_empty() {
-                let prefix = if out.is_empty() {
-                    first_prefix
-                } else {
-                    cont_prefix
-                };
-                out.push(format!("{prefix}{cur}"));
-            }
-            out
-        };
-        let wrap_plain = |text: &str, max_cols: usize| -> Vec<String> {
-            let avail = max_cols.max(8);
-            let mut out = Vec::new();
-            let mut cur = String::new();
-            let mut cur_w = 0usize;
-            for word in text.split_whitespace() {
-                let ww = Line::raw(word).width();
-                if cur.is_empty() {
-                    cur.push_str(word);
-                    cur_w = ww;
-                } else if cur_w + 1 + ww <= avail {
-                    cur.push(' ');
-                    cur.push_str(word);
-                    cur_w += 1 + ww;
-                } else {
-                    out.push(cur);
-                    cur = word.to_string();
-                    cur_w = ww;
-                }
-            }
-            if !cur.is_empty() || out.is_empty() {
-                out.push(cur);
-            }
-            out
-        };
         let wrapped_mipi: Vec<Vec<String>> = if pairs.is_empty()
             && inventory.is_some_and(|inv| inv.candidates.is_empty())
             && !self.probes.mipi_advisories.is_empty()
@@ -512,7 +517,7 @@ impl App {
             self.probes
                 .mipi_advisories
                 .iter()
-                .map(|adv| wrap_advisory(adv, usize::from(area.width)))
+                .map(|adv| wrap_prefixed(adv, usize::from(area.width), " ⚠ ", "   "))
                 .collect()
         } else {
             Vec::new()
@@ -527,7 +532,7 @@ impl App {
             } else {
                 "Current camera inventory unavailable; no hardware absence is inferred."
             };
-            wrap_plain(msg, usize::from(area.width))
+            wrap_prefixed(msg, usize::from(area.width), "", "")
         } else {
             Vec::new()
         };
@@ -633,7 +638,7 @@ impl App {
                 if !wrapped_mipi.is_empty() {
                     let warn_style = Style::new().fg(theme.warn);
                     for adv in &self.probes.mipi_advisories {
-                        for line in wrap_advisory(adv, row_width) {
+                        for line in wrap_prefixed(adv, row_width, " ⚠ ", "   ") {
                             ro_lines.push(Line::from(Span::styled(line, warn_style)));
                         }
                     }
@@ -643,7 +648,7 @@ impl App {
                     } else {
                         "Current camera inventory unavailable; no hardware absence is inferred."
                     };
-                    for line in wrap_plain(msg, row_width) {
+                    for line in wrap_prefixed(msg, row_width, "", "") {
                         ro_lines.push(Line::from(Span::styled(line, theme.muted_style())));
                     }
                 }
@@ -1209,7 +1214,7 @@ impl App {
 
     /// Wide-viewport right-hand Camera Inspector with hanging-indent KV rows
     /// and a per-camera capture latency `Sparkline`.
-    fn camera_inspector_spec(
+    pub(in crate::tui) fn camera_inspector_spec(
         &self,
         selected: Option<&irlume_common::CameraPairInfo>,
         argb: &str,
@@ -1268,147 +1273,29 @@ impl App {
         };
 
         let configured = argb == p.rgb && air == p.ir;
-        let role = self.camera_role(p);
-        let role_text = match role {
-            CameraRole::Secondary(index) => format!("Added camera #{index}"),
-            CameraRole::Unknown
-                if p.identity.is_none() && p.serial_present && p.handle.is_none() =>
-            {
-                "role unknown (serial shown to root only; a newer daemon resolves this)".into()
-            }
-            CameraRole::Unknown if p.id.is_none() => "role unknown (no USB identity)".into(),
-            CameraRole::Unknown => "role unknown (enrollment not observed yet)".into(),
-            other => other.label().to_string(),
-        };
-        let (identity_text, identity_style) = match (
-            p.identity.as_deref().map(printable),
-            p.id.as_deref().map(printable),
-        ) {
-            (Some(id), _) if p.serial_present => (format!("{id} · serial present"), Style::new()),
-            (Some(id), _) => (
-                format!("{id} · no serial: another unit of this model could not be told apart"),
-                Style::new().fg(theme.warn),
-            ),
-            (None, Some(id)) if p.serial_present => (
-                format!("{id} · serial present (shown to root only)"),
-                theme.muted_style(),
-            ),
-            (None, Some(id)) => (
-                format!("{id} · no serial reported (none, or an older daemon)"),
-                theme.muted_style(),
-            ),
-            (None, None) => ("no USB descriptor readable".into(), theme.muted_style()),
-        };
-        let enrolled_val = match role {
-            CameraRole::Primary => (
-                format!("primary enrollment · {} profile(s)", self.profiles.len()),
-                Style::new(),
-            ),
-            CameraRole::Secondary(index) => {
-                let group = &self.camera_groups[index - 1];
-                let scans: usize = group.profiles.iter().map(|profile| profile.scans).sum();
-                (
-                    format!(
-                        "added camera · {} profile(s), {scans} scan(s) · store generation {}{}",
-                        group.profiles.len(),
-                        group.generation,
-                        if group.stale {
-                            " · inactive: the primary enrollment changed"
-                        } else {
-                            ""
-                        }
-                    ),
-                    Style::new(),
-                )
-            }
-            CameraRole::Unenrolled => {
-                let add = format!(
-                    "`irlume enroll --add-camera{}`",
-                    if self.profiles.len() > 1 {
-                        " --name <profile>"
-                    } else {
-                        ""
-                    }
-                );
-                let msg = if self.profiles_loaded && self.profiles.is_empty() {
-                    "not enrolled for this account · enroll a face on Faces first".into()
-                } else if configured {
-                    format!("not enrolled for this account · add it with {add}")
-                } else {
-                    format!(
-                        "not enrolled for this account · make it the daemon's camera, then add it with {add}"
-                    )
-                };
-                (msg, theme.muted_style())
-            }
-            CameraRole::Unknown => ("unknown".into(), theme.muted_style()),
-        };
-        let (privacy_text, privacy_style) =
-            if p.privacy && self.source_usable(Source::CameraPrivacy) {
-                let label = match self.probes.smbios_shutter {
-                    Some(shutter) => match shutter.privacy_refusal_hint() {
-                        Some(hint) => format!("⚠ {} ({hint})", shutter.label()),
-                        None => "⚠ shutter or switch ON".into(),
-                    },
-                    None => "⚠ shutter or switch ON".into(),
-                };
-                (label, Style::new().fg(theme.err))
-            } else if !self.source_usable(Source::CameraPrivacy) {
-                ("◐ unobserved".into(), Style::new().fg(theme.warn))
+        let details = self.camera_detail_rows(p, configured);
+        let mut items = Vec::with_capacity(details.rows.len() + 4);
+        items.push(InspectorItem::Section(details.title));
+        for (label, value, value_style) in details.rows {
+            items.push(InspectorItem::Kv {
+                label: label.into(),
+                value,
+                value_style,
+            });
+        }
+        items.push(InspectorItem::Kv {
+            label: "schedule".into(),
+            value: if configured {
+                capture.content.to_string()
             } else {
-                ("● open".into(), Style::new().fg(theme.ok))
-            };
-
-        let mut items = vec![
-            InspectorItem::Section(format!("{} - {role_text}", camera_row_name(p))),
-            InspectorItem::Kv {
-                label: "identity".into(),
-                value: identity_text,
-                value_style: identity_style,
+                "measured for the configured pair only; use this camera (u) to qualify it".into()
             },
-            InspectorItem::Kv {
-                label: "nodes".into(),
-                value: format!("{} (RGB) + {} (IR)", p.rgb, p.ir),
-                value_style: Style::new(),
+            value_style: if configured {
+                capture.style
+            } else {
+                theme.muted_style()
             },
-            InspectorItem::Kv {
-                label: "connection".into(),
-                value: format!(
-                    "{}{}",
-                    if p.fixed { "built-in" } else { "external USB" },
-                    if configured {
-                        " · the daemon's configured pair"
-                    } else {
-                        ""
-                    }
-                ),
-                value_style: Style::new(),
-            },
-            InspectorItem::Kv {
-                label: "enrolled".into(),
-                value: enrolled_val.0,
-                value_style: enrolled_val.1,
-            },
-            InspectorItem::Kv {
-                label: "privacy".into(),
-                value: privacy_text,
-                value_style: privacy_style,
-            },
-            InspectorItem::Kv {
-                label: "schedule".into(),
-                value: if configured {
-                    capture.content.to_string()
-                } else {
-                    "measured for the configured pair only; use this camera (u) to qualify it"
-                        .into()
-                },
-                value_style: if configured {
-                    capture.style
-                } else {
-                    theme.muted_style()
-                },
-            },
-        ];
+        });
 
         if configured && !qualification_failed {
             if let Some(observed) = self

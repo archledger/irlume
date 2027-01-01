@@ -236,9 +236,8 @@ fn unseal_or_fallback(
             let outcome = verify_once(wait_deadline);
             (outcome.code, Released::Failed, outcome.stop_wait)
         }
-        UnsealAttempt::Unavailable | UnsealAttempt::Failed => {
-            (PamError::IGNORE, Released::Failed, false)
-        }
+        UnsealAttempt::Unavailable => (PamError::IGNORE, Released::Failed, false),
+        UnsealAttempt::Failed { stop_wait } => (PamError::IGNORE, Released::Failed, stop_wait),
     }
 }
 
@@ -492,10 +491,10 @@ fn firewall(body: impl FnOnce() -> PamError) -> PamError {
 /// loopback (127.0.0.1 / ::1) rhost is local. Then an X display on another
 /// host in PAM_XDISPLAY or PAM_TTY (a login screen served over XDMCP), the
 /// service name, a consent prompt's requesting session, and an elevation
-/// command's own session. Last, the SSH_CONNECTION / SSH_TTY environment
-/// markers for services that do not set rhost but run under an ssh session;
-/// the caller controls its environment, so these only add to the checks
-/// above.
+/// command's or screen locker's own session. Last, the SSH_CONNECTION /
+/// SSH_TTY environment markers for services that do not set rhost but run
+/// under an ssh session; the caller controls its environment, so these only
+/// add to the checks above.
 fn is_remote_session(pamh: &Pam) -> bool {
     let Ok(rhost) = pamh.ctx.borrow_mut().remote_host() else {
         return true;
@@ -543,19 +542,13 @@ fn is_remote_session(pamh: &Pam) -> bool {
         if is_remote_desktop_service(&svc) {
             return true;
         }
-        match irlume_common::pam_service::classify(&svc) {
-            // polkit's agent helper carries no remote marker: it clears its
-            // environment (or starts fresh from a socket), and polkit sets no
-            // PAM_RHOST. An administrator in an SSH session who runs pkexec,
-            // run0 or systemctl answers the prompt at pkttyagent, so the agent
-            // that asked is what says where the requester is.
-            Some(ServiceKind::AppConsent) if !consent_requester_is_local() => return true,
-            // sudo, su and doas set no PAM_RHOST, and the SSH_* variables
-            // below come from the caller's own environment. The elevation
-            // command runs this transaction in its own process, so that
-            // process's login session says where the command was typed.
-            Some(ServiceKind::Elevation) if !elevation_caller_is_local() => return true,
-            _ => {}
+        if service_session_is_remote(
+            irlume_common::pam_service::classify(&svc),
+            consent_requester_is_local,
+            elevation_caller_is_local,
+            || process_session_is_local(Process::Current),
+        ) {
+            return true;
         }
     } else {
         return true;
@@ -574,6 +567,39 @@ fn is_remote_session(pamh: &Pam) -> bool {
     // screen to remote control, and do not wire face auth where GNOME Remote Login
     // is enabled.
     std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some()
+}
+
+/// Whether a classified PAM service's logind session marks the transaction
+/// remote. `AppConsent` checks the requesting polkit agent; `Elevation` and
+/// `ScreenUnlock` run inside an existing session (either `session-<id>.scope`
+/// or `user@<uid>.service`) and check the calling process's own logind session
+/// (`REMOTE=0`). Remote graphical sessions (xrdp, TigerVNC, WayVNC, headless
+/// RDP) record `REMOTE=1` while leaving `PAM_RHOST` unset, `SSH_*` absent, and
+/// `PAM_XDISPLAY` local-shaped (`:10`), so checking `ScreenUnlock` here blocks
+/// unlocking a remote desktop from the physical camera.
+fn service_session_is_remote(
+    kind: Option<ServiceKind>,
+    consent_local: impl FnOnce() -> bool,
+    elevation_local: impl FnOnce() -> bool,
+    screen_unlock_local: impl FnOnce() -> bool,
+) -> bool {
+    match kind {
+        // polkit's agent helper carries no remote marker: it clears its
+        // environment (or starts fresh from a socket), and polkit sets no
+        // PAM_RHOST. An administrator in an SSH session who runs pkexec,
+        // run0 or systemctl answers the prompt at pkttyagent, so the agent
+        // that asked is what says where the requester is.
+        Some(ServiceKind::AppConsent) => !consent_local(),
+        // sudo, su and doas set no PAM_RHOST, and the SSH_* variables
+        // come from the caller's own environment. The elevation command runs
+        // this transaction in its own process, so that process's login session
+        // says where the command was typed.
+        Some(ServiceKind::Elevation) => !elevation_local(),
+        // Screen lockers (kde, swaylock, hyprlock, xscreensaver, ...) run
+        // inside an existing session; check the locker's own logind session.
+        Some(ServiceKind::ScreenUnlock) => !screen_unlock_local(),
+        _ => false,
+    }
 }
 
 /// Whether `display` is an X display on another host, in X11's
@@ -1785,7 +1811,7 @@ fn try_verify(
 enum UnsealAttempt {
     Delivered(Released),
     Unavailable,
-    Failed,
+    Failed { stop_wait: bool },
 }
 
 /// Release and deliver a secret by kind, preserving pre-auth refusal separately
@@ -1799,12 +1825,13 @@ fn try_unseal(
     // Pass the PAM service name so the daemon can apply opt-in biopolicy
     // operation-class gating (e.g. refuse credential release to a remote service).
     let Ok(service) = pamh.service() else {
-        return UnsealAttempt::Failed;
+        return UnsealAttempt::Failed { stop_wait: false };
     };
     match request_with_deadline(
         &Request::UnsealPassword {
             user: user.to_string(),
             service: Some(service),
+            structured_errors: true,
         },
         deadline,
     ) {
@@ -1812,7 +1839,22 @@ fn try_unseal(
             UnsealAttempt::Delivered(release_secret(pamh, user, &secret, kind, defer_wallet))
         }
         Ok(Response::UnsealUnavailable { .. }) => UnsealAttempt::Unavailable,
-        _ => UnsealAttempt::Failed,
+        Ok(Response::UnsealDenied {
+            situation, cause, ..
+        }) => {
+            if cause != Some(irlume_common::OutcomeCause::LidClosed) {
+                if let Some(action) = situation_prompt(&situation) {
+                    let _ = pamh.info(&format!("irlume: {action}"));
+                }
+            }
+            UnsealAttempt::Failed {
+                stop_wait: is_terminal_verify_cause(cause),
+            }
+        }
+        Ok(Response::OperationError { code, cause, .. }) => UnsealAttempt::Failed {
+            stop_wait: is_terminal_operation_error(code, cause),
+        },
+        _ => UnsealAttempt::Failed { stop_wait: false },
     }
 }
 
@@ -2484,6 +2526,87 @@ mod tests {
         assert!(!tree.local(Process::Current), "no /proc entry");
     }
 
+    /// Screen lockers (`ServiceKind::ScreenUnlock`) must check the calling
+    /// process's logind session so a remote graphical session (`REMOTE=1`)
+    /// cannot be unlocked from the physical camera even when `PAM_RHOST` is
+    /// unset and `PAM_XDISPLAY` is local-shaped (`:10`), while local lockers
+    /// in either `session-<id>.scope` or `user@<uid>.service` stay allowed.
+    #[test]
+    fn screen_unlock_checks_calling_process_logind_session() {
+        use super::{service_session_is_remote, Process};
+        let tree = SessionTree::new("screen-unlock");
+        let services = [
+            "kde",
+            "swaylock",
+            "hyprlock",
+            "gtklock",
+            "waylock",
+            "cinnamon-screensaver",
+        ];
+
+        // Remote graphical session in session-<id>.scope -> blocked (remote = true).
+        tree.cgroup("self", Some(SESSION_SCOPE));
+        tree.logind("sessions", "3", Some("UID=1000\nREMOTE=1\nTYPE=x11\n"));
+        for svc in services {
+            assert!(
+                service_session_is_remote(
+                    irlume_common::pam_service::classify(svc),
+                    || true,
+                    || tree.local(Process::Current),
+                    || tree.local(Process::Current),
+                ),
+                "{svc}: remote session-<id>.scope must be blocked"
+            );
+        }
+
+        // Local graphical session in session-<id>.scope -> allowed (remote = false).
+        tree.logind("sessions", "3", Some("UID=1000\nREMOTE=0\nTYPE=wayland\n"));
+        for svc in services {
+            assert!(
+                !service_session_is_remote(
+                    irlume_common::pam_service::classify(svc),
+                    || false,
+                    || tree.local(Process::Current),
+                    || tree.local(Process::Current),
+                ),
+                "{svc}: local session-<id>.scope must be allowed"
+            );
+        }
+
+        // User-manager locker (e.g. systemd-managed Plasma/Wayland locker):
+        // local DISPLAY session is allowed, remote DISPLAY session is blocked.
+        tree.cgroup("self", Some(TERMINAL_UNDER_USER_MANAGER));
+        tree.logind(
+            "users",
+            "1000",
+            Some("NAME=tester\nSTATE=active\nDISPLAY=3\n"),
+        );
+        tree.logind("sessions", "3", Some("UID=1000\nREMOTE=0\nTYPE=wayland\n"));
+        for svc in services {
+            assert!(
+                !service_session_is_remote(
+                    irlume_common::pam_service::classify(svc),
+                    || false,
+                    || tree.local(Process::Current),
+                    || tree.local(Process::Current),
+                ),
+                "{svc}: local user-manager display session must be allowed"
+            );
+        }
+        tree.logind("sessions", "3", Some("UID=1000\nREMOTE=1\nTYPE=wayland\n"));
+        for svc in services {
+            assert!(
+                service_session_is_remote(
+                    irlume_common::pam_service::classify(svc),
+                    || true,
+                    || tree.local(Process::Current),
+                    || tree.local(Process::Current),
+                ),
+                "{svc}: remote user-manager display session must be blocked"
+            );
+        }
+    }
+
     /// The current process is read from `/proc/self`, another one from
     /// `/proc/<pid>`, so an elevation command and a consent agent are each
     /// judged by their own session.
@@ -2889,7 +3012,52 @@ mod tests {
             assert_eq!(seen_deadline.get(), None);
         }
 
-        // 4. bounded_fallback_deadline caps against both wait_deadline and
+        // 4. UnsealAttempt::Failed propagates `stop_wait` so `unseal wait`
+        //    stops immediately on terminal causes without retrying or falling
+        //    back to Authenticate, while non-terminal failures still retry.
+        {
+            let t0 = Instant::now();
+            let clock = Cell::new(t0);
+            let calls = Cell::new(0usize);
+            let verify_calls = Cell::new(0usize);
+            let slept = Cell::new(false);
+            let code = run_wait_loop(
+                true,
+                budget,
+                gap,
+                || clock.get(),
+                |_| slept.set(true),
+                |wait_deadline| {
+                    unseal_or_fallback(
+                        true,
+                        wait_deadline,
+                        || clock.get(),
+                        |_| {
+                            calls.set(calls.get() + 1);
+                            UnsealAttempt::Failed { stop_wait: true }
+                        },
+                        |_| {
+                            verify_calls.set(verify_calls.get() + 1);
+                            VerifyOutcome {
+                                code: PamError::SUCCESS,
+                                stop_wait: false,
+                            }
+                        },
+                    )
+                },
+                |_| panic!("unexpected success"),
+            );
+            assert_eq!(code, PamError::IGNORE);
+            assert_eq!(calls.get(), 1, "terminal unseal failure must stop wait");
+            assert_eq!(
+                verify_calls.get(),
+                0,
+                "unseal failure must never fall back to verify"
+            );
+            assert!(!slept.get(), "terminal unseal failure must not sleep");
+        }
+
+        // 5. bounded_fallback_deadline caps against both wait_deadline and
         //    DAEMON_REPLY_BUDGET, and request_with_deadline returns TimedOut
         //    immediately for an already-expired deadline without connecting.
         {
@@ -2953,7 +3121,7 @@ mod tests {
                                 })
                                 .unwrap_or_else(|| clock.get() + DAEMON_REPLY_BUDGET);
                             clock.set((clock.get() + slow_reply).min(cap));
-                            UnsealAttempt::Failed
+                            UnsealAttempt::Failed { stop_wait: false }
                         },
                         |deadline| {
                             assert!(
@@ -3010,7 +3178,7 @@ mod tests {
                         || t0,
                         |deadline| {
                             seen.set(deadline);
-                            UnsealAttempt::Failed
+                            UnsealAttempt::Failed { stop_wait: false }
                         },
                         |deadline| {
                             seen.set(deadline);

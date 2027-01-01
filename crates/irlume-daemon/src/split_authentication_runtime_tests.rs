@@ -170,6 +170,7 @@ mod split_authentication_gates {
             Entry::UnsealPassword => Request::UnsealPassword {
                 user: user.into(),
                 service: None,
+                structured_errors: false,
             },
         }
     }

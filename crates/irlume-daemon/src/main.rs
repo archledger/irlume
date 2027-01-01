@@ -6121,7 +6121,11 @@ fn dispatch_before_engine(req: Request, peer: &Peer) -> Response {
                 )
             }
         }
-        Request::UnsealPassword { user, service } => {
+        Request::UnsealPassword {
+            user,
+            service,
+            structured_errors,
+        } => {
             let uid = attempt_record::arrival_uid(&user, peer.uid);
             attempt_record::record_on_arrival(
                 user.clone(),
@@ -6139,9 +6143,18 @@ fn dispatch_before_engine(req: Request, peer: &Peer) -> Response {
                     camera: None,
                 },
             );
-            Response::Error(
-                "irlumed is still starting (loading models); retry, or use your password".into(),
-            )
+            if structured_errors {
+                Response::OperationError {
+                    code: irlume_common::OperationErrorCode::OperationFailed,
+                    retryable: true,
+                    cause: Some(EarlyRefusal::DaemonStarting.cause()),
+                }
+            } else {
+                Response::Error(
+                    "irlumed is still starting (loading models); retry, or use your password"
+                        .into(),
+                )
+            }
         }
         // Past pregate, so an `IdentifyFor` peer may act for the account.
         Request::Identify | Request::IdentifyFor { .. } => {
@@ -10531,7 +10544,9 @@ fn categorical_outcome_for(
 
     match response {
         Response::AuthResult { granted: true, .. } => CategoricalOutcome::Granted,
-        Response::AuthResult { granted: false, .. } => CategoricalOutcome::Denied,
+        Response::AuthResult { granted: false, .. } | Response::UnsealDenied { .. } => {
+            CategoricalOutcome::Denied
+        }
         Response::Identified { user, cause, .. } => {
             let effective_cause = (*cause).or(reply_cause);
             if user.is_some() {
@@ -11522,7 +11537,7 @@ impl AttemptContext {
             // The verify path and the cold-login credential-release path
             // are both face authentications.
             Request::Authenticate { user, service, .. }
-            | Request::UnsealPassword { user, service } => (
+            | Request::UnsealPassword { user, service, .. } => (
                 user.clone(),
                 irlume_common::AttemptKind::Authenticate,
                 attempt_surface(uid, service.as_deref(), peer),
@@ -11616,6 +11631,12 @@ impl AttemptContext {
                 AttemptResult::Refused,
                 facts.and_then(|f| f.cause).or(Some(OutcomeCause::Policy)),
                 true,
+            ),
+            // A credential-release face denial after reaching the engine.
+            Response::UnsealDenied { cause, .. } => (
+                attempt_record::result_of(false, decided_for(cause)),
+                *cause,
+                pre_camera,
             ),
             Response::OperationError { cause, .. } => (
                 attempt_record::result_of(false, facts.is_some_and(|f| f.decided)),
@@ -11822,7 +11843,8 @@ struct VerifyReplyInputs {
     /// The client asked for typed errors (ADR-0030 §5): a grant lost at
     /// the completion boundary is then typed too.
     structured_errors: bool,
-    retry_attempt: retry_throttle::FaceAttempt,
+    account_uid: Option<u32>,
+    retry_attempt: Option<retry_throttle::FaceAttempt>,
     shared_unlock: Option<std::sync::Arc<shared_unlock::Binding>>,
     window: irlume_auth::AuthenticationWindow,
     convenience: bool,
@@ -12244,6 +12266,7 @@ fn verify_reply(
 ) -> Response {
     let VerifyReplyInputs {
         structured_errors,
+        account_uid,
         retry_attempt,
         shared_unlock,
         window,
@@ -12311,10 +12334,13 @@ fn verify_reply(
         },
         || {
             if o.granted {
+                let Some(attempt) = retry_attempt else {
+                    return Err(retry_throttle::UNAVAILABLE);
+                };
                 *completion = Some(FaceCompletion {
                     written: None,
                     face_publication: FacePublicationBoundary::for_user(user),
-                    attempt: retry_attempt,
+                    attempt,
                     window,
                     shared_unlock: shared_unlock.clone(),
                     withheld_line: journals_face_decisions(convenience).then(|| WithheldLine {
@@ -12324,7 +12350,11 @@ fn verify_reply(
                 });
                 Ok(())
             } else {
-                retry_attempt.denied(o)
+                match retry_attempt {
+                    Some(attempt) => attempt.denied(o),
+                    None => retry_throttle::FaceAttempt::for_account(account_uid)
+                        .and_then(|attempt| attempt.denied(o)),
+                }
             }
         },
         retry_verify_refusal,
@@ -12988,80 +13018,28 @@ fn dispatch_after_authorization(
                 Ok(policy) => policy,
                 Err(error) => return early_refusal(EarlyRefusal::Configuration, error.to_string()),
             };
-            let tier = face_tier(sensor_policy, engine.tier());
-            let automatic = engine.may_select_account_camera();
-            if !automatic && engine_has_no_camera(engine) {
-                jout_notice!(
-                    "irlumed: no camera detected; refusing face auth for '{}' -> password",
-                    journal_safe(service.as_deref().unwrap_or("?"))
-                );
-                return early_refusal(EarlyRefusal::CameraUnavailable, NO_CAMERA_REFUSAL);
-            }
-            // Smart-Auto tier gate: on a CONVENIENCE (RGB-only) device, a face
-            // match may ONLY satisfy a screen unlock; never login, elevation, or
-            // a remote/unknown service (those keep the password). Always-on for
-            // RGB-only hardware (independent of the opt-in biopolicy for IR boxes).
-            // VerifyTest (ADR-0046) skips only PAM service-class gating so self-tests
-            // exercise the active hardware tier's verification pipeline.
-            let mut shared_unlock = None;
-            if enforce_service_policy
-                && !automatic
-                && tier == irlume_core::biopolicy::Tier::Convenience
-            {
-                use irlume_core::biopolicy::{classify, OperationClass, SessionState};
-                let svc = service.as_deref().unwrap_or("");
-                // Runtime directories, lingering managers and somebody else's
-                // session never establish the purpose of this request. Only
-                // COSMIC's source-established in-process PAM path can use the
-                // kernel peer/session seam without guessing a worker's caller.
-                // Other shared greeters (including GDM's separate worker) keep
-                // the password until their transaction purpose can be bound.
-                let mut class = classify(svc, SessionState::Cold);
-                if svc.trim().eq_ignore_ascii_case("cosmic-greeter") {
-                    match shared_unlock::Binding::capture(&user, peer) {
-                        Ok(binding) => {
-                            shared_unlock = Some(std::sync::Arc::new(binding));
-                            class = OperationClass::ScreenUnlock;
-                        }
-                        Err(reason) => return early_refusal(EarlyRefusal::Policy, reason),
-                    }
-                }
-                if class != OperationClass::ScreenUnlock {
-                    jout_notice!(
-                        "irlumed: convenience(RGB-only) denies face for '{}' ({class:?}) -> password",
-                        journal_safe(service.as_deref().unwrap_or("?"))
-                    );
-                    return early_refusal(
-                        EarlyRefusal::Policy,
-                        format!(
-                            "RGB-only convenience: face limited to screen unlock (not {class:?})"
-                        ),
-                    );
-                }
-            }
             // Refresh the external-camera prohibition before any capture: the
             // settings key is live-read, so a config change applies to the next
             // request without a daemon restart.
             forbid_external_cameras();
-            // Opt-in biopolicy also gates identity VERIFICATION on IR/Secure
-            // hardware (mirrors the credential-release gate); else a face grant
-            // for a Remote/Unknown service would bypass the "face never satisfies
-            // remote" invariant. Off by default (behaviour unchanged).
-            if enforce_service_policy
-                && biopolicy_enforced()
-                && tier != irlume_core::biopolicy::Tier::Convenience
-            {
-                use irlume_core::biopolicy::{classify, decide, Action, SessionState, Tier};
-                let svc = service.as_deref().unwrap_or("");
-                if decide(classify(svc, SessionState::Cold), Tier::Secure) == Action::Deny {
-                    jout_notice!(
-                        "irlumed: biopolicy denies verify for service '{}' -> password",
-                        journal_safe(svc)
-                    );
-                    return early_refusal(
-                        EarlyRefusal::Policy,
-                        format!("biopolicy: face may not satisfy '{svc}'"),
-                    );
+            let tier = face_tier(sensor_policy, engine.tier());
+            let automatic = engine.may_select_account_camera();
+            let mut shared_unlock = None;
+            if !automatic {
+                shared_unlock = match admit_selected_verify(
+                    engine,
+                    &user,
+                    service.as_deref(),
+                    peer,
+                    sensor_policy,
+                    enforce_service_policy,
+                ) {
+                    Ok(binding) => binding,
+                    Err(response) => return *response,
+                };
+            } else if enforce_service_policy {
+                if let Err(response) = admit_verify_biopolicy(service.as_deref()) {
+                    return *response;
                 }
             }
             // The engine decides this, not the service name alone: a privileged
@@ -13078,20 +13056,29 @@ fn dispatch_after_authorization(
             // enrollment and key loads of this request check the uid each
             // record was written for against it.
             let account_uid = request_account_uid(peer, scope.owner());
-            let retry_attempt = match retry_throttle::FaceAttempt::for_account(account_uid) {
-                Ok(attempt) => attempt,
-                Err(reason) => {
-                    journal_retry_refusal(
-                        &format!("irlumed: face auth '{user}': "),
-                        retry_label,
-                        peer.uid,
-                        &user,
-                        reason,
-                        &mut failure_lines(),
-                        std::time::Instant::now(),
-                    );
-                    return retry_verify_refusal(reason);
+            // On fixed-camera hosts the route is already admitted above, so
+            // reserve the retry budget before entering the engine. On
+            // automatic-camera hosts defer the reservation until `admission`
+            // admits the selected route so pre-camera refusals never burn
+            // retry budget or leave unsettled pending strikes.
+            let retry_attempt = if !automatic {
+                match retry_throttle::FaceAttempt::for_account(account_uid) {
+                    Ok(attempt) => Some(attempt),
+                    Err(reason) => {
+                        journal_retry_refusal(
+                            &format!("irlumed: face auth '{user}': "),
+                            retry_label,
+                            peer.uid,
+                            &user,
+                            reason,
+                            &mut failure_lines(),
+                            std::time::Instant::now(),
+                        );
+                        return retry_verify_refusal(reason);
+                    }
                 }
+            } else {
+                None
             };
             let convenience = tier == irlume_core::biopolicy::Tier::Convenience;
             let t = std::time::Instant::now();
@@ -13101,6 +13088,7 @@ fn dispatch_after_authorization(
             // attempt and the completion binding move into whichever runs.
             let reply_inputs = std::cell::RefCell::new(Some(VerifyReplyInputs {
                 structured_errors,
+                account_uid,
                 retry_attempt,
                 shared_unlock: shared_unlock.clone(),
                 window,
@@ -13110,6 +13098,7 @@ fn dispatch_after_authorization(
                 peer_uid: peer.uid,
             }));
             let mut early: Option<Response> = None;
+            let mut admission_refusal: Option<Response> = None;
             let auth_result = {
                 let mut deliver = |engine: &irlume_auth::Engine, outcome: &irlume_auth::Outcome| {
                     let Some(inputs) = reply_inputs.borrow_mut().take() else {
@@ -13130,14 +13119,39 @@ fn dispatch_after_authorization(
                     inputs.convenience = face_tier(sensor_policy, selected.tier())
                         == irlume_core::biopolicy::Tier::Convenience;
                     inputs.tier_selected = true;
-                    if enforce_service_policy && automatic {
-                        inputs.shared_unlock = admit_selected_verify(
+                    if automatic {
+                        match admit_selected_verify(
                             selected,
                             &user,
                             service.as_deref(),
                             peer,
                             sensor_policy,
-                        )?;
+                            enforce_service_policy,
+                        ) {
+                            Ok(binding) => inputs.shared_unlock = binding,
+                            Err(response) => {
+                                admission_refusal = Some(*response);
+                                return Err(irlume_common::Error::Policy(
+                                    "face authentication refused before capture".into(),
+                                ));
+                            }
+                        }
+                        match retry_throttle::FaceAttempt::for_account(account_uid) {
+                            Ok(attempt) => inputs.retry_attempt = Some(attempt),
+                            Err(reason) => {
+                                journal_retry_refusal(
+                                    &format!("irlumed: face auth '{user}': "),
+                                    retry_label,
+                                    peer.uid,
+                                    &user,
+                                    reason,
+                                    &mut failure_lines(),
+                                    std::time::Instant::now(),
+                                );
+                                admission_refusal = Some(retry_verify_refusal(reason));
+                                return Err(irlume_common::Error::Policy(reason.into()));
+                            }
+                        }
                     }
                     Ok(())
                 };
@@ -13170,6 +13184,9 @@ fn dispatch_after_authorization(
                     }
                     _ => {}
                 }
+                return response;
+            }
+            if let Some(response) = admission_refusal {
                 return response;
             }
             match auth_result {
@@ -13943,7 +13960,11 @@ fn dispatch_after_authorization(
                 }
             }
         }
-        Request::UnsealPassword { user, service } => {
+        Request::UnsealPassword {
+            user,
+            service,
+            structured_errors,
+        } => {
             // Credential-release boundary: the arm's whole daemon-side
             // interval (policy gates, face authentication, release), on every
             // exit including the refusals below. Nests the engine-call
@@ -13973,79 +13994,23 @@ fn dispatch_after_authorization(
                     return Response::Error(error.to_string());
                 }
             };
-            let tier = face_tier(sensor_policy, engine.tier());
-            // ALWAYS-ON: a polkit prompt never releases the sealed credential,
-            // independent of the tier and the opt-in biopolicy below. The
-            // A polkit agent can start PAM before conventional confirmation, so
-            // an `unseal`-arg line (mis)wired into polkit-1 must not be able to
-            // pull the login password out of the TPM; polkit gets verify-only
-            // (Authenticate).
-            {
-                use irlume_core::biopolicy::{classify, OperationClass, SessionState};
-                let svc = service.as_deref().unwrap_or("");
-                if classify(svc, SessionState::Cold) == OperationClass::AppConsent {
-                    jout_notice!(
-                    "irlumed: UnsealPassword refused for polkit service '{}' (verify-only class)",
-                    journal_safe(svc)
-                );
-                    note_pre_camera(irlume_common::OutcomeCause::Policy);
-                    return Response::Error(format!(
-                        "'{svc}' is verify-only: a polkit prompt never releases the credential"
-                    ));
-                }
-            }
-            if !engine.may_select_account_camera() && engine_has_no_camera(engine) {
-                jout_notice!(
-                    "irlumed: no camera detected; refusing credential release for '{user}' -> password"
-                );
-                note_pre_camera(irlume_common::OutcomeCause::CameraUnavailable);
-                return Response::UnsealUnavailable {
-                    reason: NO_CAMERA_REFUSAL.into(),
-                };
-            }
-            // Smart-Auto: an RGB-only (convenience) device NEVER releases the
-            // sealed credential: no cold-login / keyring unlock by RGB-only face.
-            if !engine.may_select_account_camera()
-                && tier == irlume_core::biopolicy::Tier::Convenience
-            {
-                jout_notice!("irlumed: convenience(RGB-only) refuses credential release for '{user}' -> password");
-                note_pre_camera(irlume_common::OutcomeCause::Policy);
-                return Response::UnsealUnavailable {
-                    reason: "RGB-only convenience: face cannot release the login credential".into(),
-                };
-            }
             // Refresh the external-camera prohibition on the credential-release
             // path too: live-read, applies to the next request.
             forbid_external_cameras();
-            // Opt-in biopolicy: when enforcement is enabled, gate credential
-            // release by the PAM service's operation class (e.g. refuse a remote
-            // / unknown service). Default off → unchanged behaviour.
-            if biopolicy_enforced() {
-                use irlume_core::biopolicy::{classify, decide, Action, SessionState, Tier};
-                let svc = service.as_deref().unwrap_or("");
-                // UnsealPassword is the cold-login path, so Cold. Not because
-                // the lock screen asks for something different: `/etc/pam.d/kde`
-                // is wired `unseal ondemand` like the greeters. It is because a
-                // lock-screen unseal is refused above for running as the user,
-                // so what reaches here is the cold path in practice. irlume's
-                // liveness already requires IR for any grant, so a granted match
-                // is Secure tier.
-                let action = decide(classify(svc, SessionState::Cold), Tier::Secure);
-                if action != Action::Unseal {
-                    jout_notice!(
-                    "irlumed: biopolicy denies unseal for service '{}' ({action:?}) -> password",
-                    journal_safe(svc)
-                );
-                    note_pre_camera(irlume_common::OutcomeCause::Policy);
-                    return Response::Error(format!(
-                        "biopolicy: '{svc}' may not release the credential"
-                    ));
+            if !engine.may_select_account_camera() {
+                if let Err(response) =
+                    admit_selected_credential(engine, &user, service.as_deref(), sensor_policy)
+                {
+                    return *response;
                 }
+            } else if let Err(response) = admit_credential_service(service.as_deref()) {
+                return *response;
             }
             do_unseal_password_scoped(
                 &user,
                 request_account_uid(peer, scope.owner()),
                 service.as_deref(),
+                structured_errors,
                 engine,
                 scope,
                 completion,
@@ -15333,75 +15298,174 @@ fn face_tier(
     }
 }
 
-/// Recheck request purpose against the selected route before camera ownership.
+/// Camera-independent opt-in biopolicy denial for identity verification.
+fn admit_verify_biopolicy(service: Option<&str>) -> Result<(), Box<Response>> {
+    use irlume_core::biopolicy::{classify, decide, Action, SessionState, Tier};
+    if biopolicy_enforced() {
+        let svc = service.unwrap_or("");
+        if decide(classify(svc, SessionState::Cold), Tier::Secure) == Action::Deny {
+            jout_notice!(
+                "irlumed: biopolicy denies verify for service '{}' -> password",
+                journal_safe(svc)
+            );
+            return Err(Box::new(early_refusal(
+                EarlyRefusal::Policy,
+                format!("biopolicy: face may not satisfy '{svc}'"),
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Check request purpose against the selected verification route before camera
+/// ownership and before reserving retry budget. Shared by both fixed-camera
+/// pre-selection and automatic-camera post-selection admission.
 fn admit_selected_verify(
     engine: &irlume_auth::Engine,
     user: &str,
     service: Option<&str>,
     peer: &Peer,
     policy: irlume_common::config::FaceSensorPolicy,
-) -> irlume_common::Result<Option<std::sync::Arc<shared_unlock::Binding>>> {
-    use irlume_core::biopolicy::{classify, decide, Action, OperationClass, SessionState, Tier};
+    enforce_service_policy: bool,
+) -> Result<Option<std::sync::Arc<shared_unlock::Binding>>, Box<Response>> {
+    use irlume_core::biopolicy::{classify, OperationClass, SessionState, Tier};
     if engine_has_no_camera(engine) {
-        return Err(irlume_common::Error::Hardware(NO_CAMERA_REFUSAL.into()));
+        jout_notice!(
+            "irlumed: no camera detected; refusing face auth for '{}' -> password",
+            journal_safe(service.unwrap_or("?"))
+        );
+        return Err(Box::new(early_refusal(
+            EarlyRefusal::CameraUnavailable,
+            NO_CAMERA_REFUSAL,
+        )));
+    }
+    if !enforce_service_policy {
+        return Ok(None);
     }
     let tier = face_tier(policy, engine.tier());
     let svc = service.unwrap_or("");
+    // Smart-Auto tier gate: on a CONVENIENCE (RGB-only) device, a face match
+    // may ONLY satisfy a screen unlock; never login, elevation, or a
+    // remote/unknown service (those keep the password). Always-on for RGB-only
+    // hardware (independent of the opt-in biopolicy for IR boxes).
     if tier == Tier::Convenience {
         let mut class = classify(svc, SessionState::Cold);
         let mut binding = None;
+        // Runtime directories, lingering managers and somebody else's session
+        // never establish the purpose of this request. Only COSMIC's
+        // source-established in-process PAM path can use the kernel
+        // peer/session seam without guessing a worker's caller.
         if svc.trim().eq_ignore_ascii_case("cosmic-greeter") {
-            binding = Some(std::sync::Arc::new(
-                shared_unlock::Binding::capture(user, peer)
-                    .map_err(|reason| irlume_common::Error::Policy(reason.into()))?,
-            ));
-            class = OperationClass::ScreenUnlock;
+            match shared_unlock::Binding::capture(user, peer) {
+                Ok(captured) => {
+                    binding = Some(std::sync::Arc::new(captured));
+                    class = OperationClass::ScreenUnlock;
+                }
+                Err(reason) => return Err(Box::new(early_refusal(EarlyRefusal::Policy, reason))),
+            }
         }
         if class != OperationClass::ScreenUnlock {
-            return Err(irlume_common::Error::Policy(format!(
-                "RGB-only convenience: face limited to screen unlock (not {class:?})"
+            jout_notice!(
+                "irlumed: convenience(RGB-only) denies face for '{}' ({class:?}) -> password",
+                journal_safe(service.unwrap_or("?"))
+            );
+            return Err(Box::new(early_refusal(
+                EarlyRefusal::Policy,
+                format!("RGB-only convenience: face limited to screen unlock (not {class:?})"),
             )));
         }
         return Ok(binding);
     }
-    if biopolicy_enforced()
-        && decide(classify(svc, SessionState::Cold), Tier::Secure) == Action::Deny
-    {
-        return Err(irlume_common::Error::Policy(format!(
-            "biopolicy: face may not satisfy '{svc}'"
-        )));
-    }
+    // Opt-in biopolicy also gates identity VERIFICATION on IR/Secure hardware.
+    admit_verify_biopolicy(service)?;
     Ok(None)
 }
 
-fn admit_selected_credential(
-    engine: &irlume_auth::Engine,
-    service: Option<&str>,
-    policy: irlume_common::config::FaceSensorPolicy,
-) -> irlume_common::Result<()> {
+/// Camera-independent service-class gates for `UnsealPassword`:
+/// polkit (`AppConsent`) is always verify-only (`Response::Error`), and opt-in
+/// biopolicy returns `Response::UnsealUnavailable` when the service permits
+/// identity verification (`Action::Verify`, e.g. a root-running `ScreenUnlock`
+/// locker) so `pam_irlume` falls back cleanly to `Authenticate`, or
+/// `Response::Error` when face auth is denied outright (`Action::Deny`).
+fn admit_credential_service(service: Option<&str>) -> Result<(), Box<Response>> {
     use irlume_core::biopolicy::{classify, decide, Action, OperationClass, SessionState, Tier};
     let svc = service.unwrap_or("");
     if classify(svc, SessionState::Cold) == OperationClass::AppConsent {
-        return Err(irlume_common::Error::Policy(format!(
+        jout_notice!(
+            "irlumed: UnsealPassword refused for polkit service '{}' (verify-only class)",
+            journal_safe(svc)
+        );
+        note_pre_camera(irlume_common::OutcomeCause::Policy);
+        return Err(Box::new(Response::Error(format!(
             "'{svc}' is verify-only: a polkit prompt never releases the credential"
-        )));
+        ))));
     }
-    if engine_has_no_camera(engine) {
-        return Err(irlume_common::Error::Hardware(NO_CAMERA_REFUSAL.into()));
-    }
-    if face_tier(policy, engine.tier()) == Tier::Convenience {
-        return Err(irlume_common::Error::Policy(
-            "RGB-only convenience: face cannot release the login credential".into(),
-        ));
-    }
-    if biopolicy_enforced()
-        && decide(classify(svc, SessionState::Cold), Tier::Secure) != Action::Unseal
-    {
-        return Err(irlume_common::Error::Policy(format!(
-            "biopolicy: '{svc}' may not release the credential"
-        )));
+    if biopolicy_enforced() {
+        let action = decide(classify(svc, SessionState::Cold), Tier::Secure);
+        if action != Action::Unseal {
+            jout_notice!(
+                "irlumed: biopolicy denies unseal for service '{}' ({action:?}) -> password",
+                journal_safe(svc)
+            );
+            note_pre_camera(irlume_common::OutcomeCause::Policy);
+            let reason = format!("biopolicy: '{svc}' may not release the credential");
+            return Err(Box::new(if action == Action::Verify {
+                Response::UnsealUnavailable { reason }
+            } else {
+                Response::Error(reason)
+            }));
+        }
     }
     Ok(())
+}
+
+/// Check credential-release admission against the selected route before camera
+/// ownership and before reserving retry budget. Shared by both fixed-camera
+/// pre-selection and automatic-camera post-selection admission.
+fn admit_selected_credential(
+    engine: &irlume_auth::Engine,
+    user: &str,
+    service: Option<&str>,
+    policy: irlume_common::config::FaceSensorPolicy,
+) -> Result<(), Box<Response>> {
+    use irlume_core::biopolicy::{classify, OperationClass, SessionState, Tier};
+    let svc = service.unwrap_or("");
+    // ALWAYS-ON: a polkit prompt never releases the sealed credential,
+    // independent of the tier and the opt-in biopolicy below.
+    if classify(svc, SessionState::Cold) == OperationClass::AppConsent {
+        jout_notice!(
+            "irlumed: UnsealPassword refused for polkit service '{}' (verify-only class)",
+            journal_safe(svc)
+        );
+        note_pre_camera(irlume_common::OutcomeCause::Policy);
+        return Err(Box::new(Response::Error(format!(
+            "'{svc}' is verify-only: a polkit prompt never releases the credential"
+        ))));
+    }
+    if engine_has_no_camera(engine) {
+        jout_notice!(
+            "irlumed: no camera detected; refusing credential release for '{}' -> password",
+            journal_safe(user)
+        );
+        note_pre_camera(irlume_common::OutcomeCause::CameraUnavailable);
+        return Err(Box::new(Response::UnsealUnavailable {
+            reason: NO_CAMERA_REFUSAL.into(),
+        }));
+    }
+    // Smart-Auto: an RGB-only (convenience) device NEVER releases the sealed
+    // credential: no cold-login / keyring unlock by RGB-only face. Return
+    // `UnsealUnavailable` so shared login/lock rules can fall back to verify.
+    if face_tier(policy, engine.tier()) == Tier::Convenience {
+        jout_notice!(
+            "irlumed: convenience(RGB-only) refuses credential release for '{}' -> password",
+            journal_safe(user)
+        );
+        note_pre_camera(irlume_common::OutcomeCause::Policy);
+        return Err(Box::new(Response::UnsealUnavailable {
+            reason: "RGB-only convenience: face cannot release the login credential".into(),
+        }));
+    }
+    admit_credential_service(service)
 }
 
 /// Keep credential release distinct from session verification.
@@ -15432,6 +15496,7 @@ fn do_unseal_password(
     let request = Request::UnsealPassword {
         user: user.into(),
         service: service.map(Into::into),
+        structured_errors: false,
     };
     let owner = diagnostic_owner(&request, &root);
     let scope = state.begin_for(
@@ -15450,6 +15515,7 @@ fn do_unseal_password(
         user,
         request_account_uid(&root, owner),
         service,
+        false,
         engine,
         &scope,
         &mut None,
@@ -15458,24 +15524,17 @@ fn do_unseal_password(
     )
 }
 
-/// Admit one `UnsealPassword` request (envelope presence + durable retry
-/// accounting). Pre-admission requests log only at debug level so legacy wait
-/// loops retrying against an unarmed or throttled account never spam INFO
-/// lines ahead of the rate-limited refusal notice.
-fn admit_unseal_password_request(
-    user: &str,
-    account_uid: Option<u32>,
-    limiter: &mut FailureLineLimiter,
-    now: std::time::Instant,
-) -> Result<retry_throttle::FaceAttempt, Box<Response>> {
+/// Verify that `user` has an armed sealed-password envelope before touching
+/// retry accounting or the camera.
+fn check_unseal_envelope_present(user: &str) -> Result<(), Box<Response>> {
     irlume_common::dlog!("UnsealPassword: request for '{}'", journal_safe(user));
     match irlume_core::keyring::sealed_password_present(user) {
-        Ok(true) => {}
+        Ok(true) => Ok(()),
         Ok(false) => {
             note_pre_camera(irlume_common::OutcomeCause::Configuration);
-            return Err(Box::new(Response::UnsealUnavailable {
+            Err(Box::new(Response::UnsealUnavailable {
                 reason: format!("no sealed password for '{user}': run `irlume keyring arm`"),
-            }));
+            }))
         }
         Err(e) => {
             jout_warn!(
@@ -15483,11 +15542,20 @@ fn admit_unseal_password_request(
                 format_keyring_presence_failure("UnsealPassword", user, &e)
             );
             note_pre_camera(irlume_common::OutcomeCause::SetupUnavailable);
-            return Err(Box::new(Response::UnsealUnavailable {
+            Err(Box::new(Response::UnsealUnavailable {
                 reason: e.to_string(),
-            }));
+            }))
         }
     }
+}
+
+/// Reserve durable retry accounting for an admitted `UnsealPassword` attempt.
+fn reserve_unseal_retry_attempt(
+    user: &str,
+    account_uid: Option<u32>,
+    limiter: &mut FailureLineLimiter,
+    now: std::time::Instant,
+) -> Result<retry_throttle::FaceAttempt, Box<Response>> {
     let retry_attempt = match retry_throttle::FaceAttempt::for_account(account_uid) {
         Ok(attempt) => attempt,
         Err(reason) => {
@@ -15508,11 +15576,26 @@ fn admit_unseal_password_request(
     Ok(retry_attempt)
 }
 
+/// Admit one `UnsealPassword` request (envelope presence + durable retry
+/// accounting). Pre-admission requests log only at debug level so legacy wait
+/// loops retrying against an unarmed or throttled account never spam INFO
+/// lines ahead of the rate-limited refusal notice.
+fn admit_unseal_password_request(
+    user: &str,
+    account_uid: Option<u32>,
+    limiter: &mut FailureLineLimiter,
+    now: std::time::Instant,
+) -> Result<retry_throttle::FaceAttempt, Box<Response>> {
+    check_unseal_envelope_present(user)?;
+    reserve_unseal_retry_attempt(user, account_uid, limiter, now)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn do_unseal_password_scoped(
     user: &str,
     account_uid: Option<u32>,
     service: Option<&str>,
+    structured_errors: bool,
     engine: &mut irlume_auth::Engine,
     diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
     completion: &mut Option<FaceCompletion>,
@@ -15520,38 +15603,53 @@ fn do_unseal_password_scoped(
     delivery: &mut Delivery<'_>,
 ) -> Response {
     let t = std::time::Instant::now();
+    let automatic = engine.may_select_account_camera();
     // `account_uid` is the uid the request was registered for, which the
     // worker holds ([`worker_account_uid`]): the enrollment, key and
     // sealed-secret loads of this request check the uid each record was
     // written for against it.
-    let retry_attempt =
+    // On fixed-camera hosts the camera route was already admitted above, so
+    // check envelope presence and reserve retry budget before engine entry.
+    // On automatic-camera hosts check envelope presence now, and defer
+    // `FaceAttempt::for_account` until `admission` admits the selected route
+    // so pre-camera refusals never burn retry budget or leave `pending = true`.
+    let initial_attempt = if !automatic {
         match admit_unseal_password_request(user, account_uid, &mut failure_lines(), t) {
-            Ok(attempt) => attempt,
+            Ok(attempt) => Some(attempt),
             Err(response) => return *response,
-        };
+        }
+    } else {
+        if let Err(response) = check_unseal_envelope_present(user) {
+            return *response;
+        }
+        None
+    };
     let window = irlume_auth::AuthenticationWindow::for_service(service);
     // ADR-0027, same shape as the Authenticate arm: one reply builder, run by
     // the engine's decision hook before the concurrent pair is released, or
     // by the ordinary return path. The credential itself is prepared inside
     // (a TPM unseal, ~0.1 s on the raw device), so cold login gains the same
     // second as verification does.
-    let mut retry_attempt = Some(retry_attempt);
+    let retry_attempt = std::cell::RefCell::new(initial_attempt);
     let final_window = std::cell::Cell::new(window);
-    let automatic = engine.may_select_account_camera();
     let mut early: Option<Response> = None;
+    let mut admission_refusal: Option<Response> = None;
     let engine_result = {
         onnx_cache::request_model_prefetch();
         let lid = lid_state::observe();
         let mut lid_scope = engine.with_lid_state(lid);
         let mut deliver = |engine: &irlume_auth::Engine, outcome: &irlume_auth::Outcome| {
-            let Some(attempt) = retry_attempt.take() else {
+            let attempt = retry_attempt.borrow_mut().take();
+            if early.is_some() {
                 return;
-            };
+            }
             let mut completed = None;
             let response = unseal_reply(
                 engine,
                 outcome,
                 user,
+                account_uid,
+                structured_errors,
                 final_window.get(),
                 attempt,
                 t,
@@ -15564,10 +15662,25 @@ fn do_unseal_password_scoped(
         let mut admission = |selected: &irlume_auth::Engine, selected_window| {
             final_window.set(selected_window);
             if automatic {
-                admit_selected_credential(selected, service, sensor_policy)
-            } else {
-                Ok(())
+                if let Err(response) =
+                    admit_selected_credential(selected, user, service, sensor_policy)
+                {
+                    admission_refusal = Some(*response);
+                    return Err(irlume_common::Error::Policy(
+                        "credential release refused before capture".into(),
+                    ));
+                }
+                match reserve_unseal_retry_attempt(user, account_uid, &mut failure_lines(), t) {
+                    Ok(attempt) => *retry_attempt.borrow_mut() = Some(attempt),
+                    Err(response) => {
+                        admission_refusal = Some(*response);
+                        return Err(irlume_common::Error::Policy(
+                            "credential release refused by retry accounting".into(),
+                        ));
+                    }
+                }
             }
+            Ok(())
         };
         lid_scope.authenticate_for_in_window_with_policy_preparing_delivering(
             user,
@@ -15596,6 +15709,9 @@ fn do_unseal_password_scoped(
         }
         return response;
     }
+    if let Some(response) = admission_refusal {
+        return response;
+    }
     let outcome = match engine_result {
         Ok(o) => o,
         Err(e) => {
@@ -15611,17 +15727,16 @@ fn do_unseal_password_scoped(
             };
             jout_warn!("irlumed: UnsealPassword: capture/auth failed for '{user}': {e}{hint}");
             note_pre_assessment_timeout_refusal(diagnostics, &e);
-            note_engine_error(&e);
-            return Response::Error(e.to_string());
+            return authentication_error(e, structured_errors);
         }
     };
-    let attempt = retry_attempt
-        .take()
-        .expect("the retry attempt is consumed exactly once");
+    let attempt = retry_attempt.into_inner();
     unseal_reply(
         engine,
         &outcome,
         user,
+        account_uid,
+        structured_errors,
         final_window.get(),
         attempt,
         t,
@@ -15632,25 +15747,31 @@ fn do_unseal_password_scoped(
 /// The UnsealPassword reply for an engine outcome: completion check, the
 /// credential unseal, and retry accounting in the bounded order
 /// `bounded_face_response` enforces. Reads the engine only.
+#[allow(clippy::too_many_arguments)]
 fn unseal_reply(
     engine: &irlume_auth::Engine,
     outcome: &irlume_auth::Outcome,
     user: &str,
+    account_uid: Option<u32>,
+    structured_errors: bool,
     window: irlume_auth::AuthenticationWindow,
-    retry_attempt: retry_throttle::FaceAttempt,
+    retry_attempt: Option<retry_throttle::FaceAttempt>,
     t: std::time::Instant,
     completion: &mut Option<FaceCompletion>,
 ) -> Response {
     bounded_face_response(
         outcome.granted,
         || engine.check_authentication_completion(window),
-        || finish_unseal_password(user, outcome, t),
+        || finish_unseal_password(engine, user, outcome, structured_errors, t),
         || {
             if outcome.granted {
+                let Some(attempt) = retry_attempt else {
+                    return Err(retry_throttle::UNAVAILABLE);
+                };
                 *completion = Some(FaceCompletion {
                     written: None,
                     face_publication: FacePublicationBoundary::for_user(user),
-                    attempt: retry_attempt,
+                    attempt,
                     window,
                     shared_unlock: None,
                     withheld_line: Some(WithheldLine {
@@ -15660,16 +15781,15 @@ fn unseal_reply(
                 });
                 Ok(())
             } else {
-                retry_attempt.denied(outcome)
+                match retry_attempt {
+                    Some(attempt) => attempt.denied(outcome),
+                    None => retry_throttle::FaceAttempt::for_account(account_uid)
+                        .and_then(|attempt| attempt.denied(outcome)),
+                }
             }
         },
         retry_unseal_refusal,
-        // Credential release has no typed-error opt-in: prose, as before;
-        // the record still gets the typed cause (ADR-0030 §5).
-        |error| {
-            note_engine_error(&error);
-            Response::Error(error.to_string())
-        },
+        |error| authentication_error(error, structured_errors),
         |why| {
             jout_notice!("irlumed: UnsealPassword: '{user}': {}", journal_prose(why));
         },
@@ -15677,8 +15797,10 @@ fn unseal_reply(
 }
 
 fn finish_unseal_password(
+    engine: &irlume_auth::Engine,
     user: &str,
     outcome: &irlume_auth::Outcome,
+    structured_errors: bool,
     t: std::time::Instant,
 ) -> Response {
     if !outcome.granted {
@@ -15692,10 +15814,24 @@ fn finish_unseal_password(
             deny_score(outcome.score),
             deny_reason(&outcome.reason)
         );
-        // The prose reply is the only shape an older PAM decodes; the
-        // record still gets the engine's cause (ADR-0030 §5).
+        // The record always gets the engine's cause (ADR-0030 §5). Opted-in
+        // clients receive `Response::UnsealDenied` with the numbers-free
+        // situation label and typed cause; older callers receive the legacy
+        // prose `Response::Error`.
         note_outcome(outcome.cause);
-        return Response::Error(format!("face not granted: {}", outcome.reason));
+        let reason = format!("face not granted: {}", outcome.reason);
+        return if structured_errors {
+            Response::UnsealDenied {
+                reason,
+                situation: engine
+                    .last_attempt_situation_label()
+                    .unwrap_or_default()
+                    .to_string(),
+                cause: outcome.cause,
+            }
+        } else {
+            Response::Error(reason)
+        };
     }
     // See the UnsealKeyring path: one load, so the bytes and their kind always
     // come from the same envelope.
@@ -20018,6 +20154,7 @@ mod tests {
         UnsealPassword => Request::UnsealPassword {
             user: u(),
             service: None,
+            structured_errors: false,
         },
         UnsealKeyring => Request::UnsealKeyring {
             user: u(),
@@ -23014,6 +23151,7 @@ mod tests {
             Request::UnsealPassword {
                 user: account.clone(),
                 service: None,
+                structured_errors: false,
             },
             release_token(&account),
             keyring_info(&account),
@@ -28737,6 +28875,7 @@ mod tests {
             Request::UnsealPassword {
                 user: "-flag".into(),
                 service: None,
+                structured_errors: false,
             },
             // #344: this one reached irlume_core::keyring with an unscreened
             // username, because the guard read a hand-maintained list that
@@ -28905,6 +29044,7 @@ mod tests {
                 Request::UnsealPassword {
                     user: "carol".into(),
                     service: None,
+                    structured_errors: false,
                 },
                 &peer(0),
                 &mut e,
@@ -29101,6 +29241,7 @@ mod tests {
         let release = Request::UnsealPassword {
             user: me,
             service: None,
+            structured_errors: false,
         };
         assert!(peer_may_file_for(&release, &peer(0)));
         assert!(!peer_may_file_for(&release, &peer(uid)));
@@ -29708,6 +29849,7 @@ mod tests {
             Request::UnsealPassword {
                 user,
                 service: Some("login".into()),
+                structured_errors: false,
             },
             &peer(0),
             guard.0,
@@ -34128,6 +34270,7 @@ mod tests {
             Request::UnsealPassword {
                 user: "carol".into(),
                 service: None,
+                structured_errors: false,
             },
             &peer(NOBODY),
             &mut e,
@@ -34147,6 +34290,7 @@ mod tests {
             Request::UnsealPassword {
                 user: "carol".into(),
                 service: Some("plasmalogin".into()),
+                structured_errors: false,
             },
             &peer(0),
             &mut e,
@@ -34166,6 +34310,7 @@ mod tests {
             Request::UnsealPassword {
                 user: "carol".into(),
                 service: Some("plasmalogin".into()),
+                structured_errors: false,
             },
             &peer(0),
             &mut e,
@@ -34185,6 +34330,7 @@ mod tests {
                 Request::UnsealPassword {
                     user: "carol".into(),
                     service: Some(svc.into()),
+                    structured_errors: false,
                 },
                 &peer(0),
                 &mut e,
@@ -34263,6 +34409,7 @@ mod tests {
                 Request::UnsealPassword {
                     user: user.clone(),
                     service: Some("plasmalogin".into()),
+                    structured_errors: false,
                 },
                 &peer(0),
                 &mut engine,
@@ -34271,6 +34418,328 @@ mod tests {
                 matches!(unseal, Response::Error(ref reason) if reason.contains("sensor policy"))
             );
         }
+    }
+
+    #[test]
+    fn biopolicy_enforced_unseal_returns_unavailable_for_screen_unlock_and_error_for_remote() {
+        let _g = env_lock();
+        let user = users::name_for_uid(0).expect("root NSS account");
+        let mut e = engine();
+        let sb = sandbox("biopolicy-unseal-screen-unlock");
+        let cfg_dir = sb.dir.join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        // IrOnlyExperimental resolves face_tier to Secure without physical IR
+        // hardware, exercising the opt-in biopolicy gate rather than convenience.
+        std::fs::write(
+            cfg_dir.join("settings.conf"),
+            "enforce_biopolicy=1\nface_sensor_policy=ir-only-experimental\n",
+        )
+        .unwrap();
+        let prev_cfg = std::env::var_os("IRLUME_CONFIG_DIR");
+        let prev_bio = std::env::var_os("IRLUME_ENFORCE_BIOPOLICY");
+        std::env::set_var("IRLUME_CONFIG_DIR", &cfg_dir);
+        std::env::remove_var("IRLUME_ENFORCE_BIOPOLICY");
+
+        // Root-running ScreenUnlock services map to Action::Verify under
+        // biopolicy, so UnsealPassword must answer UnsealUnavailable to allow
+        // pam_irlume's unseal -> verify fallback.
+        for svc in ["kde", "swaylock", "hyprlock", "omarchy-lock-password"] {
+            let reply = dispatch(
+                Request::UnsealPassword {
+                    user: user.clone(),
+                    service: Some(svc.into()),
+                    structured_errors: true,
+                },
+                &peer(0),
+                &mut e,
+            );
+            match reply {
+                Response::UnsealUnavailable { reason } => {
+                    assert!(
+                        reason.contains("biopolicy"),
+                        "{svc}: expected biopolicy reason, got {reason}"
+                    );
+                }
+                other => {
+                    panic!("{svc}: expected UnsealUnavailable under biopolicy, got {other:?}")
+                }
+            }
+        }
+
+        // Remote / unknown services map to Action::Deny: keep Response::Error
+        // so pam_irlume does not attempt an Authenticate fallback.
+        for svc in [Some("sshd"), None] {
+            let reply = dispatch(
+                Request::UnsealPassword {
+                    user: user.clone(),
+                    service: svc.map(Into::into),
+                    structured_errors: true,
+                },
+                &peer(0),
+                &mut e,
+            );
+            match reply {
+                Response::Error(reason) => {
+                    assert!(
+                        reason.contains("biopolicy"),
+                        "{svc:?}: expected biopolicy error, got {reason}"
+                    );
+                }
+                other => panic!("{svc:?}: expected Error under biopolicy deny, got {other:?}"),
+            }
+        }
+
+        // AppConsent stays Response::Error (always verify-only, never fallback via unseal).
+        let polkit = dispatch(
+            Request::UnsealPassword {
+                user: user.clone(),
+                service: Some("polkit-1".into()),
+                structured_errors: true,
+            },
+            &peer(0),
+            &mut e,
+        );
+        assert!(
+            matches!(polkit, Response::Error(ref reason) if reason.contains("verify-only")),
+            "unexpected polkit reply: {polkit:?}"
+        );
+        assert!(
+            !sb.dir.join("retry/0.json").exists(),
+            "biopolicy pre-camera refusals must not touch retry accounting"
+        );
+
+        match prev_cfg {
+            Some(v) => std::env::set_var("IRLUME_CONFIG_DIR", v),
+            None => std::env::remove_var("IRLUME_CONFIG_DIR"),
+        }
+        match prev_bio {
+            Some(v) => std::env::set_var("IRLUME_ENFORCE_BIOPOLICY", v),
+            None => std::env::remove_var("IRLUME_ENFORCE_BIOPOLICY"),
+        }
+    }
+
+    #[test]
+    fn automatic_camera_pre_camera_refusals_preserve_unseal_fallback_and_retry_budget() {
+        use irlume_camera::test_support::{Camera, Endpoint, Guard};
+
+        let _g = env_lock();
+        let user = users::name_for_uid(0).expect("root NSS account");
+        let mut e = engine();
+        let sb = sandbox("auto-cam-pre-camera-refusal");
+        let saved_env: Vec<(&'static str, Option<std::ffi::OsString>)> = [
+            "IRLUME_RGB_DEVICE",
+            "IRLUME_IR_DEVICE",
+            "IRLUME_FORCE_NO_IR",
+        ]
+        .into_iter()
+        .map(|key| {
+            let prev = std::env::var_os(key);
+            std::env::remove_var(key);
+            (key, prev)
+        })
+        .collect();
+        struct RestoreEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                for (key, value) in self.0.drain(..) {
+                    match value {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+        let _restore_env = RestoreEnv(saved_env);
+
+        let prev_rgb = e.rgb_device().to_owned();
+        let prev_ir = e.ir_device().to_owned();
+        struct RestoreDevices<'a>(&'a mut irlume_auth::Engine, String, String);
+        impl Drop for RestoreDevices<'_> {
+            fn drop(&mut self) {
+                self.0.set_devices(&self.1, &self.2);
+            }
+        }
+        let guarded = RestoreDevices(&mut e, prev_rgb, prev_ir);
+
+        // Install a synthetic ordinary pair so `may_select_account_camera()` is
+        // true, while the account has a legacy unbound enrollment so automatic
+        // selection retains the standing engine route (RGB-only, then missing).
+        let _cam_guard = Guard::install(&[Camera {
+            topology: "/devices/auto-refusal/ordinary".into(),
+            identity: "1234:0099:ordinary".into(),
+            fixed: true,
+            controller: "0000:00:14.0".into(),
+            domain: irlume_common::split_key::SplitDomain::Usb2,
+            ports: vec![1],
+            endpoints: vec![
+                Endpoint {
+                    path: "/dev/irlume-auto-refusal-rgb".into(),
+                    formats: vec![*b"YUYV"],
+                },
+                Endpoint {
+                    path: "/dev/irlume-auto-refusal-ir".into(),
+                    formats: vec![*b"GREY"],
+                },
+            ],
+        }])
+        .unwrap();
+        assert!(
+            guarded.0.may_select_account_camera(),
+            "test fixture must exercise the automatic-camera path"
+        );
+
+        write_enrollment(&sb.dir, &enrollment_with(&user, &["Face Scan 1"]));
+        plant_fake_envelope(&user);
+        let retry_record = sb.dir.join("retry/0.json");
+
+        for (label, rgb, ir, expected_unseal_substr, expected_auth_cause) in [
+            (
+                "rgb-only",
+                "/dev/irlume-auto-rgb-only",
+                "",
+                "RGB-only convenience",
+                irlume_common::OutcomeCause::Policy,
+            ),
+            (
+                "no-camera",
+                "",
+                "",
+                "no camera detected",
+                irlume_common::OutcomeCause::CameraUnavailable,
+            ),
+        ] {
+            guarded.0.set_devices(rgb, ir);
+            assert!(
+                guarded.0.may_select_account_camera(),
+                "{label}: engine must remain automatic"
+            );
+
+            // Repeat more than the 5-strike cooldown limit to prove neither
+            // unsuccessful_requests nor pending strikes accumulate pre-camera.
+            for attempt in 0..6 {
+                let unseal = dispatch(
+                    Request::UnsealPassword {
+                        user: user.clone(),
+                        service: Some("plasmalogin".into()),
+                        structured_errors: true,
+                    },
+                    &peer(0),
+                    guarded.0,
+                );
+                match unseal {
+                    Response::UnsealUnavailable { reason } => {
+                        assert!(
+                            reason.contains(expected_unseal_substr),
+                            "{label} attempt {attempt}: unexpected reason: {reason}"
+                        );
+                    }
+                    other => panic!(
+                        "{label} attempt {attempt}: automatic-camera UnsealPassword refusal must return UnsealUnavailable, got {other:?}"
+                    ),
+                }
+                assert!(
+                    !retry_record.exists(),
+                    "{label} attempt {attempt}: UnsealPassword pre-camera refusal must not write retry budget or pending strike"
+                );
+
+                let auth = dispatch(
+                    Request::Authenticate {
+                        guidance: false,
+                        extended_guidance: false,
+                        brightness_boost_opt_in: false,
+                        structured_errors: true,
+                        user: user.clone(),
+                        service: Some("plasmalogin".into()),
+                        intent_confirmation: None,
+                    },
+                    &peer(0),
+                    guarded.0,
+                );
+                match auth {
+                    Response::AuthResult {
+                        granted: false,
+                        refused_by_policy: true,
+                        cause,
+                        ..
+                    } => {
+                        assert_eq!(
+                            cause,
+                            Some(expected_auth_cause),
+                            "{label} attempt {attempt}: unexpected cause"
+                        );
+                    }
+                    other => panic!(
+                        "{label} attempt {attempt}: automatic-camera Authenticate refusal must return policy AuthResult, got {other:?}"
+                    ),
+                }
+                assert!(
+                    !retry_record.exists(),
+                    "{label} attempt {attempt}: Authenticate pre-camera refusal must not write retry budget or pending strike"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unseal_password_structured_errors_maps_engine_error_while_legacy_keeps_error() {
+        let _g = env_lock();
+        let user = users::name_for_uid(0).expect("root NSS account");
+        let mut e = engine();
+        let sb = sandbox("unseal-structured-engine-error");
+        let cfg_dir = sb.dir.join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            cfg_dir.join("settings.conf"),
+            "face_sensor_policy=ir-only-experimental\n",
+        )
+        .unwrap();
+        let prev_cfg = std::env::var_os("IRLUME_CONFIG_DIR");
+        std::env::set_var("IRLUME_CONFIG_DIR", &cfg_dir);
+
+        plant_fake_envelope(&user);
+        write_enrollment(&sb.dir, &enrollment_with(&user, &["Face Scan 1"]));
+        // Cancel before capture so the engine returns Error::Cancelled.
+        e.set_request_cancel_signal(std::sync::Arc::new(|| true));
+        let structured = dispatch(
+            Request::UnsealPassword {
+                user: user.clone(),
+                service: Some("plasmalogin".into()),
+                structured_errors: true,
+            },
+            &peer(0),
+            &mut e,
+        );
+        let legacy = dispatch(
+            Request::UnsealPassword {
+                user: user.clone(),
+                service: Some("plasmalogin".into()),
+                structured_errors: false,
+            },
+            &peer(0),
+            &mut e,
+        );
+        e.set_request_cancel_signal(std::sync::Arc::new(|| false));
+
+        match prev_cfg {
+            Some(v) => std::env::set_var("IRLUME_CONFIG_DIR", v),
+            None => std::env::remove_var("IRLUME_CONFIG_DIR"),
+        }
+
+        assert!(
+            matches!(
+                structured,
+                Response::OperationError {
+                    code: irlume_common::OperationErrorCode::OperationFailed,
+                    cause: Some(irlume_common::OutcomeCause::Cancelled),
+                    ..
+                }
+            ),
+            "opted-in UnsealPassword engine error must return OperationError, got {structured:?}"
+        );
+        assert!(
+            matches!(legacy, Response::Error(ref msg) if msg.contains("authentication cancelled")),
+            "legacy UnsealPassword engine error must keep Response::Error, got {legacy:?}"
+        );
     }
 
     #[test]
@@ -39886,6 +40355,7 @@ mod tests {
             Request::UnsealPassword {
                 user: user.clone(),
                 service: Some("login".into()),
+                structured_errors: false,
             },
             &peer(0),
             &mut e,
@@ -39894,6 +40364,30 @@ mod tests {
                 assert!(reason.contains("laptop lid is closed"), "{reason}");
             }
             other => panic!("expected closed-lid refusal for UnsealPassword, got {other:?}"),
+        }
+        assert_eq!(e.lid_state(), LidState::OpenOrUnknown);
+
+        // Opted-in structured_errors returns typed Response::UnsealDenied with
+        // OutcomeCause::LidClosed so `unseal wait` stops immediately.
+        match dispatch(
+            Request::UnsealPassword {
+                user: user.clone(),
+                service: Some("login".into()),
+                structured_errors: true,
+            },
+            &peer(0),
+            &mut e,
+        ) {
+            Response::UnsealDenied {
+                reason,
+                cause: Some(irlume_common::OutcomeCause::LidClosed),
+                ..
+            } => {
+                assert!(reason.contains("laptop lid is closed"), "{reason}");
+            }
+            other => {
+                panic!("expected typed UnsealDenied(LidClosed) for UnsealPassword, got {other:?}")
+            }
         }
         assert_eq!(e.lid_state(), LidState::OpenOrUnknown);
 

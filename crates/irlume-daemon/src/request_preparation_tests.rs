@@ -679,16 +679,29 @@ mod request_preparation_gates {
         let record: serde_json::Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
         assert_eq!(record["budget"]["unsuccessful_requests"], 1);
 
-        // Reset only standing availability. The enrolled route remains Secure,
-        // and its late remote-service refusal must retain the reserved charge.
+        // Reset only standing availability. A pre-camera biopolicy refusal
+        // must not acquire a camera and must preserve the existing retry
+        // record without burning a new retry charge.
         engine.set_devices(RGB, IR);
         std::fs::write(sb.dir.join("config/settings.conf"), "enforce_biopolicy=1\n").unwrap();
         let before = recorder.calls();
         let response = dispatch(request("sshd"), &peer(0), &mut engine);
-        assert!(matches!(response, Response::Error(ref reason) if reason.contains("biopolicy")), "{response:?}");
-        assert_eq!(recorder.calls(), before, "late selected-tier refusal acquired a camera");
+        assert!(
+            matches!(
+                response,
+                Response::AuthResult {
+                    granted: false,
+                    refused_by_policy: true,
+                    cause: Some(irlume_common::OutcomeCause::Policy),
+                    ref reason,
+                    ..
+                } if reason.contains("biopolicy")
+            ),
+            "{response:?}"
+        );
+        assert_eq!(recorder.calls(), before, "pre-camera refusal acquired a camera");
         let record: serde_json::Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
-        assert_eq!(record["budget"]["unsuccessful_requests"], 2);
+        assert_eq!(record["budget"]["unsuccessful_requests"], 1);
         assert_eq!(record["budget"]["pending"], true);
         engine.set_devices(NO_RGB, NO_IR);
     }

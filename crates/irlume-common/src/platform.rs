@@ -5,7 +5,8 @@
 //! the distro-family detection that the fingerprint (and, later, login) wiring
 //! needs to pick the right mechanism (authselect vs pam-auth-update vs direct).
 
-use std::os::unix::fs::PermissionsExt;
+use std::io::Read as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// System tools invoked from code that can run with elevated privilege.
@@ -789,102 +790,148 @@ pub fn detect_immutable_host_in(
     None
 }
 
-/// Best-effort "does this user already have a live local graphical session":
-/// the desktop a lock screen would unlock. The PAM module uses it to
-/// distinguish a COLD login (unlock the login keyring: let the auth stack
-/// continue so pam_gnome_keyring runs) from a WARM lock-screen unlock (keyring
-/// already open: short-circuit).
+/// Upper bound for reading one logind state file (`/run/systemd/sessions/<id>`
+/// or `/run/systemd/seats/<seat>`). Real logind files are a few hundred bytes;
+/// capping reads prevents a pathological or corrupted entry from exhausting
+/// memory inside a PAM or daemon thread.
+const MAX_LOGIND_STATE_BYTES: u64 = 64 * 1024;
+
+/// Whether any regular file in one of logind's state directories (`sessions`,
+/// `seats`) satisfies `matches`.
 ///
-/// An SSH login, a text console or a remote desktop is not that session, and
-/// counting one made a graphical login by someone who was also logged in over
-/// SSH look warm, so it skipped the keyring unlock the login needed.
-pub fn user_has_live_session(user: &str) -> bool {
-    // Prefer logind (see [`is_local_graphical_user`]). Unlike a bare
-    // `/run/user/<uid>` check, this is NOT fooled by a runtime dir that lingers
-    // after logout, or by one an SSH session or a lingering user manager
-    // keeps, which otherwise makes a login look "warm" and skip the cold-login
-    // keyring unlock. Fall back to `/run/user/<uid>` if logind is
-    // unavailable.
-    if let Some(active) = active_graphical_session(user) {
-        return active;
-    }
-    uid_for_name(user)
-        .map(|uid| std::path::Path::new(&format!("/run/user/{uid}")).exists())
-        .unwrap_or(false)
-}
-
-/// `Some(live?)` from logind: does `user` own a live local graphical session
-/// right now (see [`is_local_graphical_user`])? `None` if `loginctl` is
-/// missing/unparsable (→ caller falls back to the runtime-dir heuristic).
-fn active_graphical_session(user: &str) -> Option<bool> {
-    let out = std::process::Command::new(SystemCommand::Loginctl.path()?)
-        .args(["list-sessions", "--no-legend"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        // columns: SESSION  UID  USER  SEAT  [TTY…]
-        let mut cols = line.split_whitespace();
-        let Some(session) = cols.next() else { continue };
-        let _uid = cols.next();
-        if cols.next() != Some(user) {
+/// Reads regular files directly with zero subprocesses: FIFOs (such as
+/// logind's per-session `<id>.ref`), directories, and symlinks are skipped
+/// without blocking, and each open uses `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`
+/// with a bounded read. Returns `None` when the directory or a regular file in
+/// it cannot be read and none matched; a match found anywhere is conclusive. A
+/// file that disappears while scanning belongs to a session or seat that just
+/// ended and does not count.
+#[must_use]
+pub fn scan_logind_dir(root: &Path, matches: impl Fn(&str) -> bool) -> Option<bool> {
+    let entries = std::fs::read_dir(root).ok()?;
+    let (mut found, mut unknown) = (false, false);
+    for entry in entries {
+        let Ok(entry) = entry else {
+            unknown = true;
             continue;
+        };
+        // Regular files only: logind keeps a FIFO per session (`<id>.ref`)
+        // in the same directory, and reading one blocks.
+        match entry.file_type() {
+            Ok(kind) if kind.is_file() => {}
+            Ok(_) => continue,
+            Err(_) => {
+                unknown = true;
+                continue;
+            }
         }
-        if session_is_local_graphical_user(session) {
-            return Some(true);
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(entry.path())
+        {
+            Ok(file) => file,
+            // The session or seat ended while the directory was read.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                unknown = true;
+                continue;
+            }
+        };
+        match file.metadata() {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => continue,
+            Err(_) => {
+                unknown = true;
+                continue;
+            }
+        }
+        let mut bytes = Vec::new();
+        match (&file)
+            .take(MAX_LOGIND_STATE_BYTES + 1)
+            .read_to_end(&mut bytes)
+        {
+            Ok(_) if (bytes.len() as u64) <= MAX_LOGIND_STATE_BYTES => {
+                match String::from_utf8(bytes) {
+                    Ok(facts) => found |= matches(&facts),
+                    Err(_) => unknown = true,
+                }
+            }
+            Ok(_) => unknown = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => unknown = true,
         }
     }
-    Some(false)
+    if found {
+        Some(true)
+    } else if unknown {
+        None
+    } else {
+        Some(false)
+    }
 }
 
-/// Whether logind's `session` is a live local graphical session of a user
-/// (see [`is_local_graphical_user`]). Fails closed: a session `loginctl`
-/// cannot describe is not one.
-fn session_is_local_graphical_user(session: &str) -> bool {
-    let Some(loginctl) = SystemCommand::Loginctl.path() else {
-        return false;
-    };
-    let Ok(out) = std::process::Command::new(loginctl)
-        .args([
-            "show-session",
-            session,
-            "-p",
-            "Class",
-            "-p",
-            "State",
-            "-p",
-            "Type",
-            "-p",
-            "Remote",
-        ])
-        .output()
-    else {
-        return false;
-    };
-    is_local_graphical_user(&String::from_utf8_lossy(&out.stdout))
-}
-
-/// Whether `loginctl show-session -p Class -p State -p Type -p Remote` output
-/// describes a live local graphical session of a user: `Class=user` (a
-/// greeter session is `Class=greeter`), `State` active or online (a logout
-/// leaves the session gone or `closing`, so only a live desktop or its lock
-/// screen qualifies), `Type` x11, wayland or mir (an SSH login or a text
-/// console is `tty`), and `Remote=no` (a remote desktop is not the seat a
-/// lock screen or login screen runs on).
-fn is_local_graphical_user(properties: &str) -> bool {
-    let val = |k: &str| {
-        properties
+/// Whether one logind session state file describes a live local graphical
+/// session of `uid`: `CLASS=user` (a greeter session is `CLASS=greeter`),
+/// `STATE` active or online (a logout leaves the session gone or `closing`),
+/// `TYPE` x11, wayland or mir (an SSH login or text console is `tty`), and
+/// `REMOTE=0` (a remote desktop is not the local seat).
+#[must_use]
+pub fn local_graphical_session_of(facts: &str, uid: u32) -> bool {
+    let val = |key: &str| {
+        facts
             .lines()
-            .find_map(|l| l.strip_prefix(k))
-            .unwrap_or("")
-            .trim()
+            .find_map(|line| line.strip_prefix(key))
+            .map_or("", str::trim)
     };
-    val("Class=") == "user"
-        && matches!(val("State="), "active" | "online")
-        && matches!(val("Type="), "x11" | "wayland" | "mir")
-        && val("Remote=") == "no"
+    val("UID=").parse::<u32>().ok() == Some(uid)
+        && val("CLASS=") == "user"
+        && matches!(val("STATE="), "active" | "online")
+        && matches!(val("TYPE="), "x11" | "wayland" | "mir")
+        && val("REMOTE=") == "0"
+}
+
+/// Whether `uid` has a live local graphical session recorded in `sessions_root`
+/// (typically `/run/systemd/sessions`). Returns `None` when the directory or a
+/// session file cannot be read and no live local graphical session matched.
+#[must_use]
+pub fn local_graphical_session_in(sessions_root: &Path, uid: u32) -> Option<bool> {
+    scan_logind_dir(sessions_root, |facts| {
+        local_graphical_session_of(facts, uid)
+    })
+}
+
+/// Whether `user` currently owns a live local graphical session recorded in
+/// `sessions_root`: the desktop a lock screen would unlock. Fails closed to
+/// `false` (cold login) if `user` cannot be resolved or `sessions_root` is
+/// missing or unreadable.
+#[must_use]
+pub fn user_has_live_session_in(sessions_root: &Path, user: &str) -> bool {
+    let Some(uid) = uid_for_name(user) else {
+        return false;
+    };
+    local_graphical_session_in(sessions_root, uid) == Some(true)
+}
+
+/// Does `user` already have a live local graphical session: the desktop a lock
+/// screen would unlock? The PAM module uses this on `kr` face lines to
+/// distinguish a COLD login (let the auth stack continue so `pam_gnome_keyring`
+/// or `pam_kwallet5` unlocks the login keyring) from a WARM lock-screen unlock
+/// (keyring already open: short-circuit).
+///
+/// Reads logind's regular session files under `/run/systemd/sessions` (or
+/// `$IRLUME_LOGIND_DIR/sessions` via [`crate::client::secure_env`] in
+/// unprivileged test fixtures) directly with zero subprocesses and no
+/// `/run/user/<uid>` fallback. An SSH login, a lingering user manager, a text
+/// console, a remote desktop (`REMOTE=1`), or an absent/unreadable session
+/// directory all fail closed to `false` (cold login).
+#[must_use]
+pub fn user_has_live_session(user: &str) -> bool {
+    let sessions_root = crate::client::secure_env("IRLUME_LOGIND_DIR").map_or_else(
+        || PathBuf::from("/run/systemd/sessions"),
+        |dir| PathBuf::from(dir).join("sessions"),
+    );
+    user_has_live_session_in(&sessions_root, user)
 }
 
 /// Does this name resolve to a real account on this system (via NSS, so
@@ -1071,62 +1118,193 @@ mod tests {
 
     #[test]
     fn nonexistent_user_never_has_a_live_session() {
-        // Deterministic on every box: with logind present the bogus user owns
-        // no session (Some(false)); without logind the uid lookup fails and the
-        // /run/user fallback cannot fire either.
+        let _g = crate::testenv::lock();
         assert!(!user_has_live_session("no-such-user-irlume-test"));
     }
 
-    #[test]
-    fn unknown_session_id_is_not_an_active_user_session() {
-        // `loginctl show-session` on a bogus id prints nothing usable; the
-        // parser must fail closed (false), never treat it as active.
-        assert!(!session_is_local_graphical_user(
-            "irlume-test-no-such-session"
-        ));
-    }
-
-    /// Only a live local desktop (or its lock screen) is warm. An SSH login
-    /// or a text console used to count, so a graphical login by someone also
-    /// logged in over SSH skipped the keyring unlock it needed.
+    /// Only a live local desktop (or its lock screen) is warm. An SSH login,
+    /// a text console, a lingering user manager, or a remote graphical session
+    /// does not count.
     #[test]
     fn only_a_live_local_graphical_session_is_warm() {
-        let props = |class: &str, state: &str, kind: &str, remote: &str| {
-            format!("Class={class}\nState={state}\nType={kind}\nRemote={remote}\n")
+        let facts = |uid: u32, class: &str, state: &str, kind: &str, remote: &str| {
+            format!("UID={uid}\nCLASS={class}\nSTATE={state}\nTYPE={kind}\nREMOTE={remote}\n")
         };
         for (class, state, kind, remote) in [
-            ("user", "active", "wayland", "no"),
-            ("user", "online", "wayland", "no"),
-            ("user", "active", "x11", "no"),
-            ("user", "online", "mir", "no"),
+            ("user", "active", "wayland", "0"),
+            ("user", "online", "wayland", "0"),
+            ("user", "active", "x11", "0"),
+            ("user", "online", "mir", "0"),
         ] {
             assert!(
-                is_local_graphical_user(&props(class, state, kind, remote)),
+                local_graphical_session_of(&facts(1000, class, state, kind, remote), 1000),
                 "{class} {state} {kind} {remote}"
             );
         }
-        for (class, state, kind, remote) in [
+        for (uid, class, state, kind, remote) in [
             // An SSH login.
-            ("user", "active", "tty", "yes"),
-            ("user", "online", "tty", "yes"),
+            (1000, "user", "active", "tty", "1"),
+            (1000, "user", "online", "tty", "1"),
             // A text console.
-            ("user", "active", "tty", "no"),
-            // A remote desktop.
-            ("user", "active", "wayland", "yes"),
-            // A greeter, a closing session, a background one.
-            ("greeter", "active", "wayland", "no"),
-            ("user", "closing", "wayland", "no"),
-            ("user", "active", "unspecified", "no"),
-            ("background", "active", "unspecified", "no"),
+            (1000, "user", "active", "tty", "0"),
+            // A remote graphical desktop (xrdp / VNC / headless RDP).
+            (1000, "user", "active", "wayland", "1"),
+            (1000, "user", "active", "x11", "1"),
+            // A greeter, a closing session, a lingering user manager, another uid.
+            (1000, "greeter", "active", "wayland", "0"),
+            (1000, "user", "closing", "wayland", "0"),
+            (1000, "manager", "active", "unspecified", "0"),
+            (1000, "user", "active", "unspecified", "0"),
+            (1000, "background", "active", "unspecified", "0"),
+            (1001, "user", "active", "wayland", "0"),
         ] {
             assert!(
-                !is_local_graphical_user(&props(class, state, kind, remote)),
-                "{class} {state} {kind} {remote}"
+                !local_graphical_session_of(&facts(uid, class, state, kind, remote), 1000),
+                "{uid} {class} {state} {kind} {remote}"
             );
         }
-        // An older logind without Type or Remote gives no answer to trust.
-        assert!(!is_local_graphical_user("Class=user\nState=active\n"));
-        assert!(!is_local_graphical_user(""));
+        // Missing TYPE or REMOTE fields fail closed.
+        assert!(!local_graphical_session_of(
+            "UID=1000\nCLASS=user\nSTATE=active\n",
+            1000
+        ));
+        assert!(!local_graphical_session_of("", 1000));
+    }
+
+    fn current_user_name_and_uid() -> Option<(String, u32)> {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        // SAFETY: libc::passwd is a plain C struct safe to zero-initialize.
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut buf = vec![0 as libc::c_char; 4096];
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: all pointers are valid and owned here; result points into pwd on success.
+        let rc =
+            unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result) };
+        if rc != 0 || result.is_null() || pwd.pw_name.is_null() {
+            return None;
+        }
+        // SAFETY: pw_name is a valid NUL-terminated C string inside buf.
+        let name = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }
+            .to_str()
+            .ok()?
+            .to_owned();
+        Some((name, uid))
+    }
+
+    #[test]
+    fn user_has_live_session_reads_logind_files_without_run_user_fallback() {
+        let _g = crate::testenv::lock();
+        let prev = std::env::var_os("IRLUME_LOGIND_DIR");
+        let root = std::env::temp_dir().join(format!(
+            "irlume-live-session-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let sessions = root.join("sessions");
+
+        // (d) Missing /run/systemd/sessions fails closed to false (cold login),
+        // even for the running user whose /run/user/<uid> directory may exist.
+        std::env::set_var("IRLUME_LOGIND_DIR", &root);
+        assert!(
+            !user_has_live_session("root"),
+            "missing sessions dir must fail closed to cold login"
+        );
+        if let Some((ref me, _)) = current_user_name_and_uid() {
+            assert!(
+                !user_has_live_session(me),
+                "missing sessions dir must not fall back to /run/user/<uid>"
+            );
+        }
+
+        std::fs::create_dir_all(&sessions).unwrap();
+
+        // (b) Linger / manager + SSH-only sessions without an active local
+        // graphical session must return false, even if /run/user/<uid> exists.
+        std::fs::write(
+            sessions.join("c1"),
+            "UID=0\nCLASS=manager\nSTATE=active\nTYPE=unspecified\nREMOTE=0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sessions.join("c2"),
+            "UID=0\nCLASS=user\nSTATE=active\nTYPE=tty\nREMOTE=1\n",
+        )
+        .unwrap();
+        assert!(!user_has_live_session("root"));
+        if let Some((ref me, uid)) = current_user_name_and_uid() {
+            std::fs::write(
+                sessions.join("c3"),
+                format!("UID={uid}\nCLASS=manager\nSTATE=active\nTYPE=unspecified\nREMOTE=0\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                sessions.join("c4"),
+                format!("UID={uid}\nCLASS=user\nSTATE=active\nTYPE=tty\nREMOTE=1\n"),
+            )
+            .unwrap();
+            assert!(
+                !user_has_live_session(me),
+                "linger/SSH-only session must stay cold even with /run/user/<uid>"
+            );
+        }
+
+        // (c) Remote graphical session (REMOTE=1) must return false.
+        std::fs::write(
+            sessions.join("r1"),
+            "UID=0\nCLASS=user\nSTATE=active\nTYPE=wayland\nREMOTE=1\n",
+        )
+        .unwrap();
+        assert!(
+            !user_has_live_session("root"),
+            "remote graphical session must return false"
+        );
+
+        // Symlinks, FIFOs, and oversized/invalid files do not spoof or hang;
+        // an unreadable regular file alone fails closed to false.
+        let outside = root.join("outside-session");
+        std::fs::write(
+            &outside,
+            "UID=0\nCLASS=user\nSTATE=active\nTYPE=wayland\nREMOTE=0\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, sessions.join("sym")).unwrap();
+        assert!(
+            !user_has_live_session("root"),
+            "symlinked session file must be skipped"
+        );
+        std::fs::write(
+            sessions.join("oversized"),
+            vec![b'x'; (MAX_LOGIND_STATE_BYTES as usize) + 16],
+        )
+        .unwrap();
+        assert_eq!(local_graphical_session_in(&sessions, 0), None);
+        assert!(
+            !user_has_live_session("root"),
+            "oversized unreadable session file must fail closed to false"
+        );
+
+        // (a) Active local graphical session returns true (even beside a
+        // malformed file, because a matching local desktop is conclusive).
+        std::fs::write(
+            sessions.join("4"),
+            "UID=0\nCLASS=user\nSTATE=active\nTYPE=wayland\nREMOTE=0\n",
+        )
+        .unwrap();
+        assert!(
+            user_has_live_session("root"),
+            "active local graphical session must return true"
+        );
+
+        match prev {
+            Some(v) => std::env::set_var("IRLUME_LOGIND_DIR", v),
+            None => std::env::remove_var("IRLUME_LOGIND_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

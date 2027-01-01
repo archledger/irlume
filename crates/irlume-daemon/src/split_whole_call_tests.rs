@@ -328,6 +328,7 @@ mod split_whole_call {
                 Self::UnsealPassword => Request::UnsealPassword {
                     user: user.into(),
                     service: Some("login".into()),
+                    structured_errors: false,
                 },
             }
         }

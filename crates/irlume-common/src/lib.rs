@@ -1263,6 +1263,12 @@ pub enum Request {
         /// biopolicy operation-class gating. `None` from older callers.
         #[serde(default)]
         service: Option<String>,
+        /// Opt in to typed [`Response::UnsealDenied`] and
+        /// [`Response::OperationError`] replies instead of prose
+        /// [`Response::Error`]. Omitted/false preserves legacy `Error` replies;
+        /// older daemons ignore this additional request field.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        structured_errors: bool,
     },
     /// Release the TPM-sealed password to unlock the login keyring WITHOUT a
     /// face match, for the fingerprint path, where `pam_fprintd` has already
@@ -2964,6 +2970,20 @@ pub enum Response {
     UnsealUnavailable {
         reason: String,
     },
+    /// `UnsealPassword` reached face authentication and was denied; sent ONLY
+    /// to a request that opted in with `structured_errors: true`.
+    ///
+    /// Carries the numbers-free `situation` label and typed `cause` so
+    /// `pam_irlume` can display the same usability prompt and stop `wait` mode
+    /// on terminal causes as `Authenticate`, without ever granting or
+    /// permitting identity-only fallback.
+    UnsealDenied {
+        reason: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        situation: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<OutcomeCause>,
+    },
     /// Face matched and the TPM released the secret (`UnsealPassword` /
     /// `UnsealKeyring`).
     PasswordUnsealed {
@@ -4117,6 +4137,84 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn unseal_structured_errors_preserves_legacy_wire_and_unseal_denied() {
+        use super::{OutcomeCause, Request, Response};
+        let old = serde_json::json!({"UnsealPassword":{"user":"alice","service":"plasmalogin"}});
+        let request: Request = serde_json::from_value(old.clone()).unwrap();
+        assert!(matches!(
+            &request,
+            Request::UnsealPassword {
+                structured_errors: false,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&request).unwrap(), old);
+        let opted_in: Request = serde_json::from_value(serde_json::json!({"UnsealPassword":{
+            "user":"alice","service":"plasmalogin","structured_errors":true
+        }}))
+        .unwrap();
+        assert!(matches!(
+            opted_in,
+            Request::UnsealPassword {
+                structured_errors: true,
+                ..
+            }
+        ));
+        #[derive(serde::Deserialize)]
+        enum LegacyUnsealRequest {
+            UnsealPassword {
+                user: String,
+                service: Option<String>,
+            },
+        }
+        let LegacyUnsealRequest::UnsealPassword { user, service } =
+            serde_json::from_value(serde_json::to_value(opted_in).unwrap()).unwrap();
+        assert_eq!(user, "alice");
+        assert_eq!(service.as_deref(), Some("plasmalogin"));
+
+        let denied = Response::UnsealDenied {
+            reason: "face not granted: too dark".into(),
+            situation: "too dark".into(),
+            cause: Some(OutcomeCause::NoFace),
+        };
+        let wire = serde_json::to_value(&denied).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"UnsealDenied":{
+                "reason":"face not granted: too dark",
+                "situation":"too dark",
+                "cause":"no-face"
+            }})
+        );
+        let decoded: Response = serde_json::from_value(wire).unwrap();
+        assert!(matches!(
+            decoded,
+            Response::UnsealDenied {
+                ref reason,
+                ref situation,
+                cause: Some(OutcomeCause::NoFace),
+            } if reason == "face not granted: too dark" && situation == "too dark"
+        ));
+
+        let minimal: Response =
+            serde_json::from_value(serde_json::json!({"UnsealDenied":{"reason":"denied"}}))
+                .unwrap();
+        assert!(matches!(
+            minimal,
+            Response::UnsealDenied {
+                ref reason,
+                ref situation,
+                cause: None,
+            } if reason == "denied" && situation.is_empty()
+        ));
+        let minimal_wire = serde_json::to_value(&minimal).unwrap();
+        assert_eq!(
+            minimal_wire,
+            serde_json::json!({"UnsealDenied":{"reason":"denied"}})
+        );
     }
 
     #[test]

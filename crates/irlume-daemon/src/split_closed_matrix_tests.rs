@@ -181,6 +181,7 @@ mod split_closed_matrix {
         let unseal = Request::UnsealPassword {
             user: user.clone(),
             service: Some("login".into()),
+            structured_errors: false,
         };
         let tune = Request::TuneCaptureMode {
             rounds: Some(1),

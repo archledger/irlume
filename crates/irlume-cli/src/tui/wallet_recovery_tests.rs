@@ -1879,6 +1879,7 @@ fn f6_reaches_the_unanswered_remedy_exactly_while_it_is_drawn() {
     app.daemon_reach = R::Running;
     app.keyring_armed = Some(false);
     app.keyring_kind = Some(irlume_common::KeyringSecretKind::LoginPassword);
+    app.probes.tpm_present = true;
     app.freshness
         .observation_mut(Source::Machine)
         .record(true, Instant::now());
@@ -1895,7 +1896,9 @@ fn f6_reaches_the_unanswered_remedy_exactly_while_it_is_drawn() {
     app.daemon_up = true;
     app.daemon_reach = R::Running;
     app.keyring_armed = Some(true);
+    app.keyring_kind = Some(irlume_common::KeyringSecretKind::LoginPassword);
     app.keyring_policy = Some("pcrlock NV 0x1a2b (Tier 2)".into());
+    app.probes.tpm_present = true;
     app.freshness
         .observation_mut(Source::Machine)
         .record(true, Instant::now());

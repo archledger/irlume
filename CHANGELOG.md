@@ -182,6 +182,23 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden V4L2 emitter locking, pinned symlink resolution, IR metadata pinning,
+  ROI store publishing, XU length bounds, and helper deduplication in
+  `irlume-camera`: acquire `flock(LOCK_EX | LOCK_NB)` before mirroring device
+  permissions/ACLs onto camera emitter locks and refuse world-accessible locks
+  pre-lock, resolve `/dev/v4l/by-id/*` and `/dev/v4l/by-path/*` aliases in UVC
+  descriptor inspection and IR metadata sibling discovery, verify pinned fds and
+  matching USB interfaces on IR metadata node opens while bounding
+  `IlluminationLog` drain dequeues, key `RoiStoreSlot` locks on the stable
+  camera synchronization key and recover from stale `EEXIST` temp files during
+  publish, hold `stream_record::acquire` during IR emitter discovery alongside
+  the emitter lock, reject empty or oversized XU lengths in `xu_query_device`
+  and `ir_emitter::raw`, verify read-back after `try_documented_control`
+  re-apply, remove uncalled `frame_interval_capabilities`, `capture_ir_streaming`,
+  `capture_ir_sequence`, and `yuyv_exposure` dead code, and unify shared POSIX
+  ACL, V4L2 metadata ABI, USB binding identity, and `CameraUnavailable` errno
+  parsing helpers.
+
 - Harden CLI/TUI camera controls, passive Doctor reporting, and source-install
   udev parity: install `packaging/udev/72-irlume-ir-nodes.rules` to
   `/etc/udev/rules.d/72-irlume-ir-nodes.rules` (`0644 root:root`) and reload

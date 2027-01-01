@@ -12,17 +12,8 @@
 //! unresolved and refuse. Nothing here opens a device or logs: `yuyv_fd`
 //! reads the format from the fd, and `IrSession` offers the latch every frame
 //! the stream delivers to its bursts and asks it for each burst's ceiling.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "ADR-0031 §4 pure prerequisite; inspect_yuyv_frame, exposure_prerequisite and the frame facts' accessors have no production caller: the latch reads frames through frame_refusal"
-    )
-)]
-
-use crate::frame_provenance::{DequeuedBufferError, PayloadLayout};
+use crate::frame_provenance::PayloadLayout;
 use crate::ir_emitter::{D1MetadataEvidence, D1OpticalEvidence};
-use crate::ValidatedDequeueError;
 use v4l::v4l_sys;
 
 /// Raw `VIDIOC_G_FMT` facts of a single-planar format, as `yuyv_fd` copies
@@ -125,10 +116,9 @@ pub(crate) const MAX_COMBINED_CHROMA_SPAN: u8 = 2;
 /// builds one, from an image the tight layout defines, so its counts always
 /// describe a whole image of at least one macropixel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct YuyvFrameFacts {
+struct YuyvFrameFacts {
     pixels: usize,
     below_15: usize,
-    raw_luma_sum: u64,
     u_min: u8,
     u_max: u8,
     v_min: u8,
@@ -136,40 +126,9 @@ pub(crate) struct YuyvFrameFacts {
 }
 
 impl YuyvFrameFacts {
-    /// Pixels in the image, two per macropixel.
-    pub(crate) const fn pixels(&self) -> usize {
-        self.pixels
-    }
-
-    /// Pixels whose raw luma is below `FOOTROOM_LUMA_FLOOR`.
-    pub(crate) const fn below_15(&self) -> usize {
-        self.below_15
-    }
-
-    /// Sum of every raw luma byte in the image.
-    pub(crate) const fn raw_luma_sum(&self) -> u64 {
-        self.raw_luma_sum
-    }
-
-    pub(crate) const fn u_min(&self) -> u8 {
-        self.u_min
-    }
-
-    pub(crate) const fn u_max(&self) -> u8 {
-        self.u_max
-    }
-
-    pub(crate) const fn v_min(&self) -> u8 {
-        self.v_min
-    }
-
-    pub(crate) const fn v_max(&self) -> u8 {
-        self.v_max
-    }
-
     /// The span of the U and V bytes pooled together:
     /// `max(u_max, v_max) - min(u_min, v_min)`.
-    pub(crate) const fn combined_chroma_span(&self) -> u8 {
+    const fn combined_chroma_span(&self) -> u8 {
         let high = if self.u_max > self.v_max {
             self.u_max
         } else {
@@ -185,49 +144,15 @@ impl YuyvFrameFacts {
 
     /// More than 0.5% of the pixels have raw luma below 15, in integers
     /// `below_15 > pixels / 200`.
-    pub(crate) const fn footroom_violated(&self) -> bool {
+    const fn footroom_violated(&self) -> bool {
         self.below_15 > self.pixels / FOOTROOM_PIXELS_PER_ALLOWED_LOW
     }
 
     /// The pooled chroma span is at most `MAX_COMBINED_CHROMA_SPAN`. Judged
     /// within this frame only, with no test for closeness to 128.
-    pub(crate) const fn chroma_flat(&self) -> bool {
+    const fn chroma_flat(&self) -> bool {
         self.combined_chroma_span() <= MAX_COMBINED_CHROMA_SPAN
     }
-}
-
-/// Why one dequeued buffer yields no YUYV frame facts.
-#[derive(Debug)]
-pub(crate) enum YuyvFrameError {
-    /// Not a single-planar capture YUYV format; no byte was read.
-    NotYuyv,
-    /// The existing tight-layout refusal.
-    Layout(DequeuedBufferError),
-    /// The existing dequeue boundary refusal.
-    Dequeue(ValidatedDequeueError),
-    /// The raw luma sum overflowed `u64`.
-    LumaSumOverflow,
-}
-
-/// What the open file descriptor proved about the §1 attestation. There is no
-/// proving variant: `yuyv_fd::FormatEvidence` is that proof, and the change
-/// that gives YUYV a ceiling joins it with the session latch and the burst's
-/// emitter alternation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FdAttestation {
-    Absent,
-    Refused,
-}
-
-/// The combined §4 prerequisite verdict. It is always a refusal, because
-/// `FdAttestation` cannot prove the first condition; the
-/// remaining fields say which other conditions also fail.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PrerequisiteRefusal {
-    pub(crate) attestation: FdAttestation,
-    pub(crate) metadata: Option<MetadataRefusal>,
-    pub(crate) footroom_violated: bool,
-    pub(crate) chroma_not_flat: bool,
 }
 
 const YUYV: [u8; 4] = *b"YUYV";
@@ -354,59 +279,18 @@ pub(crate) fn limited_range_eligibility(
     }
 }
 
-/// Footroom and chroma facts of one dequeued YUYV buffer, read only within the
-/// image the tight layout defines.
-///
-/// # Errors
-///
-/// Returns `YuyvFrameError::NotYuyv` before reading any byte when `raw` is not
-/// a single-planar capture YUYV format, the existing layout and dequeue
-/// refusals unchanged, and `YuyvFrameError::LumaSumOverflow` if the raw luma
-/// sum overflows.
-pub(crate) fn inspect_yuyv_frame(
-    raw: &RawYuyvFormat,
-    mapped: &[u8],
-    metadata: &v4l::buffer::Metadata,
-) -> Result<YuyvFrameFacts, YuyvFrameError> {
-    let layout = yuyv_layout(raw)?;
-    let (payload, _) =
-        crate::validate_dequeued(mapped, metadata, layout).map_err(YuyvFrameError::Dequeue)?;
-    // `validate_dequeued` already refused a payload shorter than the image;
-    // this keeps the slice free of a panic all the same.
-    let Some(image) = payload.get(..layout.image_bytes()) else {
-        return Err(YuyvFrameError::Dequeue(ValidatedDequeueError::Facts(
-            DequeuedBufferError::PayloadTooShort {
-                bytes_used: payload.len(),
-                minimum: layout.image_bytes(),
-            },
-        )));
-    };
-    scan_image(image)
-}
-
 /// The tight layout of `raw`'s image, before any byte is read.
-///
-/// # Errors
-///
-/// Returns `YuyvFrameError::NotYuyv` when `raw` is not a single-planar
-/// capture YUYV format, and the existing layout refusal unchanged.
-fn yuyv_layout(raw: &RawYuyvFormat) -> Result<PayloadLayout, YuyvFrameError> {
+fn yuyv_layout(raw: &RawYuyvFormat) -> Option<PayloadLayout> {
     if raw.buffer_type != v4l_sys::v4l2_buf_type_V4L2_BUF_TYPE_VIDEO_CAPTURE || raw.fourcc != YUYV {
-        return Err(YuyvFrameError::NotYuyv);
+        return None;
     }
-    PayloadLayout::new(YUYV, raw.width, raw.height, raw.bytesperline)
-        .map_err(YuyvFrameError::Layout)
+    PayloadLayout::new(YUYV, raw.width, raw.height, raw.bytesperline).ok()
 }
 
 /// Footroom and chroma facts of `image`, which the caller has already cut to
 /// the layout's image bytes.
-///
-/// # Errors
-///
-/// Returns `YuyvFrameError::LumaSumOverflow` if the raw luma sum overflows.
-fn scan_image(image: &[u8]) -> Result<YuyvFrameFacts, YuyvFrameError> {
+fn scan_image(image: &[u8]) -> YuyvFrameFacts {
     let mut below_15 = 0_usize;
-    let mut raw_luma_sum = 0_u64;
     let (mut u_min, mut u_max) = (u8::MAX, u8::MIN);
     let (mut v_min, mut v_max) = (u8::MAX, u8::MIN);
     for macropixel in image.chunks_exact(4) {
@@ -414,38 +298,19 @@ fn scan_image(image: &[u8]) -> Result<YuyvFrameFacts, YuyvFrameError> {
         if let &[y0, u, y1, v] = macropixel {
             below_15 +=
                 usize::from(y0 < FOOTROOM_LUMA_FLOOR) + usize::from(y1 < FOOTROOM_LUMA_FLOOR);
-            raw_luma_sum = raw_luma_sum
-                .checked_add(u64::from(y0) + u64::from(y1))
-                .ok_or(YuyvFrameError::LumaSumOverflow)?;
             u_min = u_min.min(u);
             u_max = u_max.max(u);
             v_min = v_min.min(v);
             v_max = v_max.max(v);
         }
     }
-    Ok(YuyvFrameFacts {
+    YuyvFrameFacts {
         pixels: image.len() / 2,
         below_15,
-        raw_luma_sum,
         u_min,
         u_max,
         v_min,
         v_max,
-    })
-}
-
-/// The combined §4 prerequisite verdict for one format and frame. Metadata and
-/// content never stand in for the fd attestation, so it always refuses here.
-pub(crate) fn exposure_prerequisite(
-    attestation: FdAttestation,
-    raw: &RawYuyvFormat,
-    facts: &YuyvFrameFacts,
-) -> PrerequisiteRefusal {
-    PrerequisiteRefusal {
-        attestation,
-        metadata: limited_range_eligibility(raw).err(),
-        footroom_violated: facts.footroom_violated(),
-        chroma_not_flat: !facts.chroma_flat(),
     }
 }
 
@@ -461,7 +326,7 @@ pub(crate) struct ContentRefusal {
     /// A payload was not exactly the `2 * width * height` image bytes.
     pub(crate) payload_length: bool,
     /// A frame could not be read: the format has no tight single-planar YUYV
-    /// layout, or the raw luma sum overflowed.
+    /// layout.
     pub(crate) uninspectable: bool,
 }
 
@@ -569,7 +434,7 @@ impl YuyvContentLatch {
 /// expansion. A payload other than exactly the image refuses on its own and
 /// its image part is still read; bytes after the image never are.
 fn frame_refusal(raw: &RawYuyvFormat, payload: &[u8]) -> ContentRefusal {
-    let Ok(layout) = yuyv_layout(raw) else {
+    let Some(layout) = yuyv_layout(raw) else {
         return ContentRefusal {
             uninspectable: true,
             ..ContentRefusal::NONE
@@ -580,14 +445,10 @@ fn frame_refusal(raw: &RawYuyvFormat, payload: &[u8]) -> ContentRefusal {
         payload_length: payload.len() != image_bytes,
         ..ContentRefusal::NONE
     };
-    match payload.get(..image_bytes).map(scan_image) {
-        Some(Ok(facts)) => {
-            shown.footroom = facts.footroom_violated();
-            shown.chroma = !facts.chroma_flat();
-        }
-        Some(Err(_)) => shown.uninspectable = true,
-        // Shorter than the image: `payload_length` is already set.
-        None => {}
+    if let Some(image) = payload.get(..image_bytes) {
+        let facts = scan_image(image);
+        shown.footroom = facts.footroom_violated();
+        shown.chroma = !facts.chroma_flat();
     }
     shown
 }
@@ -737,7 +598,6 @@ pub(crate) mod tests_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use v4l::buffer::{Flags, Metadata};
     use v4l::format::Quantization;
 
     const CAPTURE: u32 = v4l::v4l_sys::v4l2_buf_type_V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -810,32 +670,6 @@ mod tests {
         raw
     }
 
-    fn meta(bytesused: u32, flags: Flags) -> Metadata {
-        Metadata {
-            bytesused,
-            flags,
-            field: 1,
-            timestamp: v4l::timestamp::Timestamp::new(1, 0),
-            sequence: 0,
-        }
-    }
-
-    #[track_caller]
-    fn facts_of(raw: &RawYuyvFormat, mapped: &[u8], metadata: &Metadata) -> YuyvFrameFacts {
-        match inspect_yuyv_frame(raw, mapped, metadata) {
-            Ok(facts) => facts,
-            Err(error) => panic!("expected frame facts, got {error:?}"),
-        }
-    }
-
-    #[track_caller]
-    fn refusal(raw: &RawYuyvFormat, mapped: &[u8], metadata: &Metadata) -> YuyvFrameError {
-        match inspect_yuyv_frame(raw, mapped, metadata) {
-            Ok(facts) => panic!("expected a refusal, got {facts:?}"),
-            Err(error) => error,
-        }
-    }
-
     /// `base()` at `width` x `height` with a tight stride, inspected over
     /// exactly `bytes`.
     #[track_caller]
@@ -845,12 +679,9 @@ mod tests {
             raw.height = height;
             raw.bytesperline = 2 * width;
         });
-        let bytesused = u32::try_from(bytes.len()).expect("fixture length fits u32");
-        facts_of(&raw, bytes, &meta(bytesused, Flags::empty()))
-    }
-
-    fn l01_facts() -> YuyvFrameFacts {
-        facts_of(&base(), &L01, &meta(4, Flags::empty()))
+        let layout = yuyv_layout(&raw).expect("valid tight YUYV test layout");
+        assert_eq!(bytes.len(), layout.image_bytes());
+        scan_image(bytes)
     }
 
     /// A `width` x `height` image of raw luma `luma` and chroma 128, with raw
@@ -983,14 +814,12 @@ mod tests {
             });
             assert_range(&xv, full(encoding), Err(MetadataRefusal::FullRange));
         }
+        let mut latch = YuyvContentLatch::new(raw);
+        let before = judge_clean(&mut latch, 10);
+        let frames = burst(0, 10, 60.0, 20.0);
         assert_eq!(
-            exposure_prerequisite(FdAttestation::Absent, &raw, &l01_facts()),
-            PrerequisiteRefusal {
-                attestation: FdAttestation::Absent,
-                metadata: Some(MetadataRefusal::FullRange),
-                footroom_violated: false,
-                chroma_not_flat: false,
-            }
+            latch.burst_ceiling(before, true, &frames, &unsaid(&frames)),
+            Err(CeilingRefusal::Range(MetadataRefusal::FullRange))
         );
     }
 
@@ -1042,8 +871,8 @@ mod tests {
         });
         for (raw, reason) in wrong_type.into_iter().chain(wrong_format) {
             assert_unresolved(&raw, reason);
-            let error = refusal(&raw, &L01, &meta(4, Flags::empty()));
-            assert!(matches!(error, YuyvFrameError::NotYuyv), "{error:?}");
+            assert!(yuyv_layout(&raw).is_none());
+            assert_eq!(frame_refusal(&raw, &L01), UNINSPECTABLE);
         }
     }
 
@@ -1144,53 +973,6 @@ mod tests {
     }
 
     #[test]
-    fn r17_metadata_and_content_never_stand_in_for_fd_attestation() {
-        let raw = base();
-        let facts = l01_facts();
-        for attestation in [FdAttestation::Absent, FdAttestation::Refused] {
-            assert_eq!(
-                exposure_prerequisite(attestation, &raw, &facts),
-                PrerequisiteRefusal {
-                    attestation,
-                    metadata: None,
-                    footroom_violated: false,
-                    chroma_not_flat: false,
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn r18_composite_takes_each_content_field_from_its_own_predicate() {
-        let raw = base();
-        let cases = [
-            ("L01", l01_facts(), false, false),
-            ("L02", frame(2, 1, &[14, 10, 16, 240]), true, true),
-            ("C01", frame(2, 1, &[16, 10, 16, 240]), false, true),
-            (
-                "F02",
-                frame(100, 2, &luma_bytes(100, 2, 16, &[3, 150])),
-                true,
-                false,
-            ),
-        ];
-        for (name, facts, footroom_violated, chroma_not_flat) in cases {
-            for attestation in [FdAttestation::Absent, FdAttestation::Refused] {
-                assert_eq!(
-                    exposure_prerequisite(attestation, &raw, &facts),
-                    PrerequisiteRefusal {
-                        attestation,
-                        metadata: None,
-                        footroom_violated,
-                        chroma_not_flat,
-                    },
-                    "{name} facts {facts:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn r19_every_domain_colorspace_resolves_its_default_encoding() {
         // `V4L2_MAP_YCBCR_ENC_DEFAULT`, then `V4L2_MAP_QUANTIZATION_DEFAULT`.
         let domain: [(u32, u32); 10] = [
@@ -1235,12 +1017,11 @@ mod tests {
 
     #[test]
     fn l01_smallest_tight_payload_yields_exact_facts() {
-        let facts = l01_facts();
-        assert_eq!(facts.pixels(), 2);
-        assert_eq!(facts.raw_luma_sum(), 251);
-        assert_eq!(facts.below_15(), 0);
-        assert_eq!((facts.u_min(), facts.u_max()), (128, 128));
-        assert_eq!((facts.v_min(), facts.v_max()), (128, 128));
+        let facts = frame(2, 1, &L01);
+        assert_eq!(facts.pixels, 2);
+        assert_eq!(facts.below_15, 0);
+        assert_eq!((facts.u_min, facts.u_max), (128, 128));
+        assert_eq!((facts.v_min, facts.v_max), (128, 128));
         assert_eq!(facts.combined_chroma_span(), 0);
         assert!(!facts.footroom_violated());
         assert!(facts.chroma_flat());
@@ -1249,212 +1030,46 @@ mod tests {
     #[test]
     fn l02_low_luma_and_split_chroma_are_counted() {
         let facts = frame(2, 1, &[14, 10, 16, 240]);
-        assert_eq!(facts.raw_luma_sum(), 30);
-        assert_eq!(facts.below_15(), 1);
-        assert_eq!((facts.u_min(), facts.u_max()), (10, 10));
-        assert_eq!((facts.v_min(), facts.v_max()), (240, 240));
+        assert_eq!(facts.below_15, 1);
+        assert_eq!((facts.u_min, facts.u_max), (10, 10));
+        assert_eq!((facts.v_min, facts.v_max), (240, 240));
         assert_eq!(facts.combined_chroma_span(), 230);
         assert!(facts.footroom_violated());
         assert!(!facts.chroma_flat());
     }
 
     #[test]
-    fn l03_surplus_payload_never_changes_the_facts() {
-        let surplus = facts_of(
-            &base(),
-            &[16, 128, 235, 128, 0, 0, 0, 255],
-            &meta(8, Flags::empty()),
-        );
-        assert_eq!(surplus, l01_facts());
-    }
-
-    #[test]
-    fn l04_existing_geometry_and_stride_refusals_are_preserved() {
-        let metadata = meta(4, Flags::empty());
-        let error = refusal(&with(|raw| raw.width = 0), &L01, &metadata);
-        assert!(
-            matches!(
-                error,
-                YuyvFrameError::Layout(DequeuedBufferError::InvalidGeometry {
-                    width: 0,
-                    height: 1
-                })
-            ),
-            "{error:?}"
-        );
-        let error = refusal(&with(|raw| raw.height = 0), &L01, &metadata);
-        assert!(
-            matches!(
-                error,
-                YuyvFrameError::Layout(DequeuedBufferError::InvalidGeometry {
-                    width: 2,
-                    height: 0
-                })
-            ),
-            "{error:?}"
-        );
-        let odd = with(|raw| {
-            raw.width = 3;
-            raw.bytesperline = 6;
-        });
-        let error = refusal(&odd, &[16; 6], &meta(6, Flags::empty()));
-        assert!(
-            matches!(
-                error,
-                YuyvFrameError::Layout(DequeuedBufferError::InvalidGeometry {
-                    width: 3,
-                    height: 1
-                })
-            ),
-            "{error:?}"
-        );
-        for stride in [0, 6] {
-            let error = refusal(&with(|raw| raw.bytesperline = stride), &L01, &metadata);
-            assert!(
-                matches!(
-                    error,
-                    YuyvFrameError::Layout(DequeuedBufferError::UnsupportedStride {
-                        expected: 4,
-                        actual,
-                    }) if actual == stride as usize
-                ),
-                "{error:?}"
-            );
-        }
-        let tall = frame(2, 3, &[16, 128, 16, 128].repeat(3));
-        assert_eq!(tall.pixels(), 6);
-    }
-
-    #[test]
-    fn l05_short_payload_is_refused_without_partial_facts() {
-        let error = refusal(&base(), &[16; 8], &meta(3, Flags::empty()));
-        assert!(
-            matches!(
-                error,
-                YuyvFrameError::Dequeue(ValidatedDequeueError::Facts(
-                    DequeuedBufferError::PayloadTooShort {
-                        bytes_used: 3,
-                        minimum: 4
-                    }
-                ))
-            ),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn l06_payload_beyond_mapping_is_refused() {
-        let error = refusal(&base(), &L01, &meta(8, Flags::empty()));
-        assert!(
-            matches!(
-                error,
-                YuyvFrameError::Dequeue(ValidatedDequeueError::Facts(
-                    DequeuedBufferError::PayloadExceedsMapping {
-                        bytes_used: 8,
-                        mapped_len: 4
-                    }
-                ))
-            ),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn l07_driver_corruption_is_refused() {
-        let error = refusal(&base(), &L01, &meta(4, Flags::ERROR));
-        assert!(
-            matches!(
-                error,
-                YuyvFrameError::Dequeue(ValidatedDequeueError::Corrupt(_))
-            ),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn l08_arithmetic_limits_refuse_without_allocation() {
-        let wide = with(|raw| {
-            raw.width = 0x8000_0000;
-            raw.bytesperline = u32::MAX;
-        });
-        let error = refusal(&wide, &[0; 4], &meta(4, Flags::empty()));
-        #[cfg(target_pointer_width = "64")]
-        assert!(
-            matches!(
-                error,
-                YuyvFrameError::Layout(DequeuedBufferError::UnsupportedStride {
-                    expected,
-                    actual,
-                }) if expected == 1_usize << 32 && actual == u32::MAX as usize
-            ),
-            "{error:?}"
-        );
-        #[cfg(target_pointer_width = "32")]
-        assert!(
-            matches!(
-                error,
-                YuyvFrameError::Layout(DequeuedBufferError::PayloadSizeOverflow)
-            ),
-            "{error:?}"
-        );
-
-        let tall = with(|raw| raw.height = u32::MAX);
-        let error = refusal(&tall, &L01, &meta(4, Flags::empty()));
-        #[cfg(target_pointer_width = "64")]
-        assert!(
-            matches!(
-                error,
-                YuyvFrameError::Dequeue(ValidatedDequeueError::Facts(
-                    DequeuedBufferError::PayloadTooShort {
-                        bytes_used: 4,
-                        minimum,
-                    }
-                )) if minimum == 4 * (u32::MAX as usize)
-            ),
-            "{error:?}"
-        );
-        #[cfg(target_pointer_width = "32")]
-        assert!(
-            matches!(
-                error,
-                YuyvFrameError::Layout(DequeuedBufferError::PayloadSizeOverflow)
-            ),
-            "{error:?}"
-        );
-    }
-
-    #[test]
     fn f01_exactly_half_a_percent_below_15_passes() {
         let facts = frame(100, 2, &luma_bytes(100, 2, 16, &[57]));
-        assert_eq!(facts.pixels(), 200);
-        assert_eq!(facts.below_15(), 1);
+        assert_eq!(facts.pixels, 200);
+        assert_eq!(facts.below_15, 1);
         assert!(!facts.footroom_violated());
     }
 
     #[test]
     fn f02_one_percent_below_15_fails() {
         let facts = frame(100, 2, &luma_bytes(100, 2, 16, &[3, 150]));
-        assert_eq!(facts.below_15(), 2);
+        assert_eq!(facts.below_15, 2);
         assert!(facts.footroom_violated());
     }
 
     #[test]
     fn f03_integer_threshold_is_not_rounded_up() {
         let facts = frame(198, 1, &luma_bytes(198, 1, 16, &[0]));
-        assert_eq!((facts.pixels(), facts.below_15()), (198, 1));
+        assert_eq!((facts.pixels, facts.below_15), (198, 1));
         assert!(facts.footroom_violated());
         let facts = frame(202, 1, &luma_bytes(202, 1, 16, &[0]));
-        assert_eq!((facts.pixels(), facts.below_15()), (202, 1));
+        assert_eq!((facts.pixels, facts.below_15), (202, 1));
         assert!(!facts.footroom_violated());
     }
 
     #[test]
     fn f04_four_hundred_pixels_allow_two_low_samples() {
         let facts = frame(200, 2, &luma_bytes(200, 2, 16, &[1, 399]));
-        assert_eq!((facts.pixels(), facts.below_15()), (400, 2));
+        assert_eq!((facts.pixels, facts.below_15), (400, 2));
         assert!(!facts.footroom_violated());
         let facts = frame(200, 2, &luma_bytes(200, 2, 16, &[1, 200, 399]));
-        assert_eq!(facts.below_15(), 3);
+        assert_eq!(facts.below_15, 3);
         assert!(facts.footroom_violated());
     }
 
@@ -1462,11 +1077,11 @@ mod tests {
     fn f05_raw_15_is_not_counted_and_all_14_fails() {
         for luma in [15, 16] {
             let facts = frame(100, 2, &luma_bytes(100, 2, luma, &[]));
-            assert_eq!(facts.below_15(), 0, "luma {luma}");
+            assert_eq!(facts.below_15, 0, "luma {luma}");
             assert!(!facts.footroom_violated(), "luma {luma}");
         }
         let facts = frame(100, 2, &luma_bytes(100, 2, 14, &[]));
-        assert_eq!(facts.below_15(), facts.pixels());
+        assert_eq!(facts.below_15, facts.pixels);
         assert!(facts.footroom_violated());
     }
 
@@ -1476,8 +1091,7 @@ mod tests {
             let mut bytes = luma_bytes(4, 2, 16, &[]);
             bytes[byte] = 14;
             let facts = frame(4, 2, &bytes);
-            assert_eq!(facts.below_15(), 1, "low luma at byte {byte}");
-            assert_eq!(facts.raw_luma_sum(), 126, "low luma at byte {byte}");
+            assert_eq!(facts.below_15, 1, "low luma at byte {byte}");
             assert!(facts.footroom_violated(), "low luma at byte {byte}");
         }
     }
@@ -1487,7 +1101,6 @@ mod tests {
         let original = frame(4, 1, &[20, 100, 30, 101, 40, 102, 50, 103]);
         let reversed = frame(4, 1, &[40, 102, 50, 103, 20, 100, 30, 101]);
         let swapped = frame(4, 1, &[30, 100, 20, 101, 50, 102, 40, 103]);
-        assert_eq!(original.raw_luma_sum(), 140);
         assert_eq!(reversed, original);
         assert_eq!(swapped, original);
     }
@@ -1496,8 +1109,8 @@ mod tests {
     fn c01_chroma_span_pools_u_and_v() {
         let facts = frame(2, 1, &[16, 10, 16, 240]);
         assert!(!facts.footroom_violated());
-        assert_eq!(facts.u_max() - facts.u_min(), 0);
-        assert_eq!(facts.v_max() - facts.v_min(), 0);
+        assert_eq!(facts.u_max - facts.u_min, 0);
+        assert_eq!(facts.v_max - facts.v_min, 0);
         assert_eq!(facts.combined_chroma_span(), 230);
         assert!(!facts.chroma_flat());
     }
@@ -1515,13 +1128,13 @@ mod tests {
     #[test]
     fn c03_either_chroma_channel_can_break_flatness() {
         let v_varies = frame(4, 1, &[16, 100, 16, 100, 16, 100, 16, 103]);
-        assert_eq!(v_varies.u_max() - v_varies.u_min(), 0);
-        assert_eq!(v_varies.v_max() - v_varies.v_min(), 3);
+        assert_eq!(v_varies.u_max - v_varies.u_min, 0);
+        assert_eq!(v_varies.v_max - v_varies.v_min, 3);
         assert_eq!(v_varies.combined_chroma_span(), 3);
         assert!(!v_varies.chroma_flat());
         let u_varies = frame(4, 1, &[16, 100, 16, 100, 16, 103, 16, 100]);
-        assert_eq!(u_varies.u_max() - u_varies.u_min(), 3);
-        assert_eq!(u_varies.v_max() - u_varies.v_min(), 0);
+        assert_eq!(u_varies.u_max - u_varies.u_min, 3);
+        assert_eq!(u_varies.v_max - u_varies.v_min, 0);
         assert_eq!(u_varies.combined_chroma_span(), 3);
         assert!(!u_varies.chroma_flat());
     }

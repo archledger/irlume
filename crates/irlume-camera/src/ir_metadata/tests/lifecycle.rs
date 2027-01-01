@@ -86,7 +86,7 @@ impl FakeDevice {
     // request, just as required by the real ioctl boundary.
     pub(crate) unsafe fn ioctl(
         &mut self,
-        request: libc::c_ulong,
+        request: vidioc::_IOC_TYPE,
         argp: *mut libc::c_void,
         what: &str,
     ) -> Result<(), String> {
@@ -99,18 +99,20 @@ impl FakeDevice {
                 events.lock().unwrap().push("metadata-release");
             }
         }
-        if self.fail == Some(what) && request != vidioc_s_fmt() {
+        if self.fail == Some(what) && request != vidioc::VIDIOC_S_FMT {
             return Err(format!("injected {what} failure"));
         }
-        if request == vidioc_g_fmt() || request == vidioc_s_fmt() {
-            // SAFETY: the request identifies the V4l2Format provided by caller.
-            let f = unsafe { &mut *argp.cast::<V4l2Format>() };
-            assert_eq!(f.kind, META_CAPTURE);
-            if request == vidioc_s_fmt() {
-                self.writes.push((f.dataformat, f.buffersize));
+        if request == vidioc::VIDIOC_G_FMT || request == vidioc::VIDIOC_S_FMT {
+            // SAFETY: the request identifies the `v4l2_format` provided by caller.
+            let f = unsafe { &mut *argp.cast::<v4l2_format>() };
+            assert_eq!(f.type_, META_CAPTURE);
+            if request == vidioc::VIDIOC_S_FMT {
+                // SAFETY: `f.type_` is `META_CAPTURE`, so `f.fmt.meta` is active.
+                let meta = unsafe { f.fmt.meta };
+                self.writes.push((meta.dataformat, meta.buffersize));
                 if self.fail == Some(what) {
                     if self.failed_set_applies {
-                        self.format = (f.dataformat, f.buffersize.max(10240));
+                        self.format = (meta.dataformat, meta.buffersize.max(10240));
                     }
                     return Err("injected S_FMT failure".into());
                 }
@@ -118,24 +120,25 @@ impl FakeDevice {
                 self.format = self
                     .negotiated
                     .take()
-                    .unwrap_or((f.dataformat, f.buffersize.max(10240)));
+                    .unwrap_or((meta.dataformat, meta.buffersize.max(10240)));
             }
-            (f.dataformat, f.buffersize) = self.format;
-        } else if request == vidioc_reqbufs() {
-            // SAFETY: REQBUFS takes V4l2RequestBuffers.
-            let req = unsafe { &mut *argp.cast::<V4l2RequestBuffers>() };
+            f.fmt.meta.dataformat = self.format.0;
+            f.fmt.meta.buffersize = self.format.1;
+        } else if request == vidioc::VIDIOC_REQBUFS {
+            // SAFETY: REQBUFS takes `v4l2_requestbuffers`.
+            let req = unsafe { &mut *argp.cast::<v4l2_requestbuffers>() };
             if req.count == 0 {
                 assert_eq!(self.mapped, 0, "release must follow every unmap");
             } else {
                 req.count = self.count;
             }
-        } else if request == vidioc_querybuf() {
-            // SAFETY: QUERYBUF takes V4l2Buffer.
-            let buf = unsafe { &mut *argp.cast::<V4l2Buffer>() };
+        } else if request == vidioc::VIDIOC_QUERYBUF {
+            // SAFETY: QUERYBUF takes `v4l2_buffer`.
+            let buf = unsafe { &mut *argp.cast::<v4l2_buffer>() };
             buf.length = self.length.unwrap_or(self.format.1);
-        } else if request == vidioc_dqbuf() {
-            // SAFETY: DQBUF takes the initialized metadata V4l2Buffer.
-            let buf = unsafe { &mut *argp.cast::<V4l2Buffer>() };
+        } else if request == vidioc::VIDIOC_DQBUF {
+            // SAFETY: DQBUF takes the initialized metadata `v4l2_buffer`.
+            let buf = unsafe { &mut *argp.cast::<v4l2_buffer>() };
             if self.delivered > 0 || !self.frame_flags.is_empty() {
                 let Some(flags) = self.frame_flags.pop_front() else {
                     return Err("no metadata ready".into());
@@ -151,11 +154,11 @@ impl FakeDevice {
                 };
                 buf.flags = flags;
                 if let Some((sec, usec)) = self.raw_timevals.pop_front() {
-                    buf.timestamp.sec = sec;
-                    buf.timestamp.usec = usec;
+                    buf.timestamp.tv_sec = sec as libc::time_t;
+                    buf.timestamp.tv_usec = usec as libc::suseconds_t;
                 } else if let Some(timestamp) = self.timestamps.pop_front() {
-                    buf.timestamp.sec = timestamp / 1_000_000;
-                    buf.timestamp.usec = timestamp % 1_000_000;
+                    buf.timestamp.tv_sec = (timestamp / 1_000_000) as libc::time_t;
+                    buf.timestamp.tv_usec = (timestamp % 1_000_000) as libc::suseconds_t;
                 }
                 return Ok(());
             }
@@ -168,9 +171,9 @@ impl FakeDevice {
             buf.flags = if self.error_frame { 0x40 } else { 0 };
         } else {
             assert!(
-                request == vidioc_qbuf()
-                    || request == vidioc_streamon()
-                    || request == vidioc_streamoff(),
+                request == vidioc::VIDIOC_QBUF
+                    || request == vidioc::VIDIOC_STREAMON
+                    || request == vidioc::VIDIOC_STREAMOFF,
                 "unexpected ioctl {what}"
             );
         }
@@ -180,7 +183,7 @@ impl FakeDevice {
 
 pub(crate) fn map_buffer(
     device: &Arc<Mutex<FakeDevice>>,
-    buf: &V4l2Buffer,
+    buf: &v4l2_buffer,
 ) -> Result<MappedBuffer, String> {
     let mut state = device.lock().unwrap();
     state.events.push("map".into());
@@ -1348,11 +1351,17 @@ fn uvch_drain_dequeues_at_most_one_buffer_per_slot_and_resumes_next_call() {
     drop(uvch);
     assert_closed(&device, peer);
 
-    // The UVCM illumination reader still drains until EAGAIN in one call.
+    // The UVCM illumination reader caps dequeues at 2 * buffers.len() per call
+    // so a runaway queue cannot spin forever, and drains the remainder on the
+    // next call.
     let device = ready((UVCH, 10240));
     let (log, peer) = log_for(&device);
     let mut log = log.with_clock_frequency_hz(15_000_000);
     log.start().unwrap();
+    log.drain();
+    assert_eq!(count(&device, "DQBUF"), 4);
+    assert_eq!(device.lock().unwrap().frame_flags.len(), 1);
+    assert_eq!(log.clock_telemetry_snapshot().frames_observed, 4);
     log.drain();
     assert_eq!(count(&device, "DQBUF"), 6);
     assert!(device.lock().unwrap().frame_flags.is_empty());
@@ -1408,4 +1417,34 @@ fn uvch_telemetry_log_negotiates_uvch_restores_format_and_waits_for_producer() {
     producer.stopped();
     assert_closed(&device, peer);
     assert_eq!(device.lock().unwrap().format, (UVCM, 32768));
+}
+
+#[test]
+fn illumination_log_drain_and_drain_bounded_cap_dequeues_on_runaway_queue() {
+    let device = Arc::new(Mutex::new(FakeDevice::new((UVCH, 10240))));
+    let lit_payload = payload_with_stats_and_illum(true, 40_000, 400, 30, 1);
+    {
+        let mut fake = device.lock().unwrap();
+        fake.count = 4;
+        fake.payload = Some(lit_payload);
+        for i in 1..=50 {
+            fake.frame_flags.push_back(0);
+            fake.timestamps.push_back(i * 10_000);
+        }
+    }
+    let (mut log, peer) = log_for(&device);
+    log.start().unwrap();
+
+    // First drain() stops at buffers.len() * 2 = 8 dequeues.
+    log.drain();
+    assert_eq!(count(&device, "DQBUF"), 8);
+    assert_eq!(device.lock().unwrap().frame_flags.len(), 42);
+
+    // drain_bounded() also stops at buffers.len() * 2 = 8 dequeues.
+    log.drain_bounded(MAX_RETAINED_META);
+    assert_eq!(count(&device, "DQBUF"), 16);
+    assert_eq!(device.lock().unwrap().frame_flags.len(), 34);
+
+    drop(log);
+    assert_closed(&device, peer);
 }

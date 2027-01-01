@@ -58,11 +58,13 @@
 //! never fail because a camera declined to describe itself.
 
 use libc::c_int;
+use v4l::v4l2::vidioc;
+use v4l::v4l_sys::{v4l2_buffer, v4l2_format, v4l2_requestbuffers};
 
 /// `V4L2_BUF_TYPE_META_CAPTURE`.
-const META_CAPTURE: u32 = 13;
+const META_CAPTURE: u32 = v4l::v4l_sys::v4l2_buf_type_V4L2_BUF_TYPE_META_CAPTURE;
 /// `V4L2_MEMORY_MMAP`.
-const MEMORY_MMAP: u32 = 1;
+const MEMORY_MMAP: u32 = v4l::v4l_sys::v4l2_memory_V4L2_MEMORY_MMAP;
 /// `V4L2_META_FMT_UVC_MSXU_1_5`, four character code `UVCM`.
 const UVCM: u32 = fourcc(b"UVCM");
 /// `V4L2_META_FMT_UVC`, four character code `UVCH`. The kernel's default and
@@ -118,124 +120,9 @@ const fn fourcc(c: &[u8; 4]) -> u32 {
     (c[0] as u32) | ((c[1] as u32) << 8) | ((c[2] as u32) << 16) | ((c[3] as u32) << 24)
 }
 
-/// `struct v4l2_format`.
-///
-/// The union is 200 bytes and 8-byte aligned (it embeds `v4l2_window`, whose
-/// `__user` pointers force the alignment), so the payload starts at offset 8
-/// and the whole struct is 208 bytes. Getting this wrong does not fail loudly:
-/// the size is encoded in the ioctl request number, so every call returns
-/// ENOTTY, which reads exactly like a device that does not support metadata.
-/// The assertion below is the guard against that.
-/// `align(8)` is explicit because this Rust struct spells the union out as
-/// plain `u32`s and would otherwise align to 4, unlike the C type it stands in
-/// for.
-#[repr(C, align(8))]
-struct V4l2Format {
-    kind: u32,
-    _pad: u32,
-    /// `struct v4l2_meta_format { __u32 dataformat; __u32 buffersize; __u32
-    /// width; __u32 height; __u32 bytesperline; }` packed, followed by the rest
-    /// of the 200-byte union. Only the first two are set: the three line-based
-    /// fields do not apply to UVC metadata. The union is 200 bytes whichever
-    /// fields the kernel adds, so the layout below is unaffected by the three
-    /// that arrived after this comment was first written.
-    dataformat: u32,
-    buffersize: u32,
-    _rest: [u8; 192],
-}
-const _: () = assert!(core::mem::size_of::<V4l2Format>() == 208);
-const _: () = assert!(core::mem::align_of::<V4l2Format>() == 8);
-
-/// `struct v4l2_requestbuffers`.
-#[repr(C)]
-struct V4l2RequestBuffers {
-    count: u32,
-    kind: u32,
-    memory: u32,
-    capabilities: u32,
-    flags: u8,
-    _reserved: [u8; 3],
-}
-const _: () = assert!(core::mem::size_of::<V4l2RequestBuffers>() == 20);
-
-/// `struct timeval` on 64-bit Linux.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct Timeval {
-    sec: i64,
-    usec: i64,
-}
-
-/// `struct v4l2_timecode`.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct V4l2Timecode {
-    kind: u32,
-    flags: u32,
-    frames: u8,
-    seconds: u8,
-    minutes: u8,
-    hours: u8,
-    userbits: [u8; 4],
-}
-
-/// `struct v4l2_buffer`.
-#[repr(C)]
-struct V4l2Buffer {
-    index: u32,
-    kind: u32,
-    bytesused: u32,
-    flags: u32,
-    field: u32,
-    _pad: u32,
-    timestamp: Timeval,
-    timecode: V4l2Timecode,
-    sequence: u32,
-    memory: u32,
-    /// The `m` union; only `offset` is used, and only with `V4L2_MEMORY_MMAP`.
-    offset: u32,
-    _m_pad: u32,
-    length: u32,
-    _reserved2: u32,
-    _reserved: u32,
-    _tail_pad: u32,
-}
-const _: () = assert!(core::mem::size_of::<V4l2Buffer>() == 88);
-
-const fn iowr(nr: libc::c_ulong, size: usize) -> libc::c_ulong {
-    const DIR_RW: libc::c_ulong = 3;
-    (DIR_RW << 30) | ((size as libc::c_ulong) << 16) | ((b'V' as libc::c_ulong) << 8) | nr
-}
-
-const fn iow(nr: libc::c_ulong, size: usize) -> libc::c_ulong {
-    const DIR_W: libc::c_ulong = 1;
-    (DIR_W << 30) | ((size as libc::c_ulong) << 16) | ((b'V' as libc::c_ulong) << 8) | nr
-}
-
-fn vidioc_g_fmt() -> libc::c_ulong {
-    iowr(4, core::mem::size_of::<V4l2Format>())
-}
-fn vidioc_s_fmt() -> libc::c_ulong {
-    iowr(5, core::mem::size_of::<V4l2Format>())
-}
-fn vidioc_reqbufs() -> libc::c_ulong {
-    iowr(8, core::mem::size_of::<V4l2RequestBuffers>())
-}
-fn vidioc_querybuf() -> libc::c_ulong {
-    iowr(9, core::mem::size_of::<V4l2Buffer>())
-}
-fn vidioc_qbuf() -> libc::c_ulong {
-    iowr(15, core::mem::size_of::<V4l2Buffer>())
-}
-fn vidioc_dqbuf() -> libc::c_ulong {
-    iowr(17, core::mem::size_of::<V4l2Buffer>())
-}
-fn vidioc_streamon() -> libc::c_ulong {
-    iow(18, core::mem::size_of::<c_int>())
-}
-fn vidioc_streamoff() -> libc::c_ulong {
-    iow(19, core::mem::size_of::<c_int>())
-}
+// V4L2 ioctl request codes and kernel ABI types come directly from
+// `v4l::v4l_sys` and `v4l::v4l2::vidioc` so struct layouts and ioctl bit
+// encodings match the rest of the crate on every supported Linux target.
 
 // ---------------------------------------------------------------------------
 // Parsing. Pure; lifecycle fault injection is tested separately below.
@@ -1570,6 +1457,14 @@ impl IlluminationLog {
             }
         };
         let mut log = Self::from_fd(fd, node);
+        if let Err(why) = verify_metadata_node_fd(ir_device, node, fd) {
+            irlume_common::dlog!(
+                "{}: refusing metadata node {} ({why}); using brightness",
+                crate::camera_text(ir_device),
+                crate::camera_text(node)
+            );
+            return Err(why);
+        }
         match log.start_with_control(control) {
             Ok(()) => Ok(log),
             Err(why) => {
@@ -1663,49 +1558,48 @@ impl IlluminationLog {
 
     fn get_format(&self) -> std::result::Result<MetadataFormat, String> {
         let mut f = zeroed_format();
-        f.kind = META_CAPTURE;
+        f.type_ = META_CAPTURE;
         self.ioctl(
-            vidioc_g_fmt(),
-            &mut f as *mut _ as *mut libc::c_void,
+            vidioc::VIDIOC_G_FMT,
+            (&mut f as *mut v4l2_format).cast(),
             "G_FMT",
         )?;
+        // SAFETY: `f.type_` is `V4L2_BUF_TYPE_META_CAPTURE`, so `f.fmt.meta`
+        // is the active union member populated by `VIDIOC_G_FMT`.
+        let meta = unsafe { f.fmt.meta };
         Ok(MetadataFormat {
-            dataformat: f.dataformat,
-            buffersize: f.buffersize,
+            dataformat: meta.dataformat,
+            buffersize: meta.buffersize,
         })
     }
 
     fn set_format(&self, want: MetadataFormat) -> std::result::Result<MetadataFormat, String> {
         let mut f = zeroed_format();
-        f.kind = META_CAPTURE;
-        f.dataformat = want.dataformat;
-        f.buffersize = want.buffersize;
+        f.type_ = META_CAPTURE;
+        f.fmt.meta.dataformat = want.dataformat;
+        f.fmt.meta.buffersize = want.buffersize;
         self.ioctl(
-            vidioc_s_fmt(),
-            &mut f as *mut _ as *mut libc::c_void,
+            vidioc::VIDIOC_S_FMT,
+            (&mut f as *mut v4l2_format).cast(),
             "S_FMT",
         )?;
+        // SAFETY: `f.type_` is `V4L2_BUF_TYPE_META_CAPTURE`, so `f.fmt.meta`
+        // holds the negotiated metadata format returned by `VIDIOC_S_FMT`.
+        let meta = unsafe { f.fmt.meta };
         Ok(MetadataFormat {
-            dataformat: f.dataformat,
-            buffersize: f.buffersize,
+            dataformat: meta.dataformat,
+            buffersize: meta.buffersize,
         })
     }
 
     fn request_and_map(&mut self, check: impl Fn() -> Result<(), String>) -> Result<(), String> {
-        let mut req = V4l2RequestBuffers {
-            count: META_BUFFERS,
-            kind: META_CAPTURE,
-            memory: MEMORY_MMAP,
-            capabilities: 0,
-            flags: 0,
-            _reserved: [0; 3],
-        };
+        let mut req = request_buffers(META_BUFFERS);
         // Even an allocation error gets fd-scoped REQBUFS(0) cleanup: the
         // driver may have made partial progress before reporting failure.
         self.buffers_requested = true;
         self.ioctl(
-            vidioc_reqbufs(),
-            &mut req as *mut _ as *mut libc::c_void,
+            vidioc::VIDIOC_REQBUFS,
+            (&mut req as *mut v4l2_requestbuffers).cast(),
             "REQBUFS",
         )?;
         if req.count == 0 {
@@ -1718,8 +1612,8 @@ impl IlluminationLog {
             check()?;
             let mut buf = zeroed_buffer(index);
             self.ioctl(
-                vidioc_querybuf(),
-                &mut buf as *mut _ as *mut libc::c_void,
+                vidioc::VIDIOC_QUERYBUF,
+                (&mut buf as *mut v4l2_buffer).cast(),
                 "QUERYBUF",
             )?;
             if buf.length == 0 || buf.length > MAX_META_BUFFER_SIZE {
@@ -1731,16 +1625,23 @@ impl IlluminationLog {
             self.buffers.push(self.map_buffer(&buf)?);
             check()?;
             let mut q = zeroed_buffer(index);
-            self.ioctl(vidioc_qbuf(), &mut q as *mut _ as *mut libc::c_void, "QBUF")?;
+            self.ioctl(
+                vidioc::VIDIOC_QBUF,
+                (&mut q as *mut v4l2_buffer).cast(),
+                "QBUF",
+            )?;
         }
         Ok(())
     }
 
-    fn map_buffer(&self, buf: &V4l2Buffer) -> Result<MappedBuffer, String> {
+    fn map_buffer(&self, buf: &v4l2_buffer) -> Result<MappedBuffer, String> {
         #[cfg(test)]
         if let Some(device) = &self.lifecycle {
             return tests::lifecycle::map_buffer(device, buf);
         }
+        // SAFETY: `buf.memory` is `V4L2_MEMORY_MMAP`, so `buf.m.offset` is the
+        // active union member populated by `VIDIOC_QUERYBUF`.
+        let offset = unsafe { buf.m.offset };
         // SAFETY: offset and length are the driver's answer for this index;
         // the mapping is owned by MappedBuffer from here.
         let ptr = unsafe {
@@ -1750,7 +1651,7 @@ impl IlluminationLog {
                 libc::PROT_READ,
                 libc::MAP_SHARED,
                 self.fd,
-                i64::from(buf.offset),
+                offset.into(),
             )
         };
         if ptr == libc::MAP_FAILED {
@@ -1767,8 +1668,8 @@ impl IlluminationLog {
     fn stream_on(&self) -> std::result::Result<(), String> {
         let mut kind = META_CAPTURE as c_int;
         self.ioctl(
-            vidioc_streamon(),
-            &mut kind as *mut _ as *mut libc::c_void,
+            vidioc::VIDIOC_STREAMON,
+            (&mut kind as *mut c_int).cast(),
             "STREAMON",
         )
     }
@@ -1886,10 +1787,19 @@ impl IlluminationLog {
         }
     }
 
-    /// Pull every ready metadata buffer without blocking, keeping at most
-    /// `max_entries` newest timestamps in `by_timestamp`.
+    /// Maximum `DQBUF` iterations per drain call so a misbehaving driver or
+    /// queue that never returns `EAGAIN` cannot spin forever and trip the
+    /// daemon watchdog.
+    fn max_drain_dequeues(&self) -> usize {
+        self.buffers.len().max(1).saturating_mul(2)
+    }
+
+    /// Pull ready metadata buffers without blocking, keeping at most
+    /// `max_entries` newest timestamps in `by_timestamp` and capping dequeues
+    /// per call.
     pub(crate) fn drain_bounded(&mut self, max_entries: usize) {
-        self.drain_with_limit(Some(max_entries), None);
+        let max_dequeues = self.max_drain_dequeues();
+        self.drain_with_limit(Some(max_entries), Some(max_dequeues));
     }
 
     fn prune_oldest(&mut self, max_entries: usize) {
@@ -1902,13 +1812,14 @@ impl IlluminationLog {
         }
     }
 
-    /// Pull every metadata buffer the driver has ready, without blocking.
+    /// Pull ready metadata buffers without blocking, capped per call.
     ///
     /// Called between image dequeues rather than from its own thread: the two
-    /// queues advance together, so a drain per image frame keeps up, and a
-    /// missed record costs one frame's classification rather than a stall.
+    /// queues advance together, so a bounded drain per image frame keeps up,
+    /// and a missed record costs one frame's classification rather than a stall.
     pub(crate) fn drain(&mut self) {
-        self.drain_with_limit(None, None);
+        let max_dequeues = self.max_drain_dequeues();
+        self.drain_with_limit(None, Some(max_dequeues));
     }
 
     /// `max_dequeues` caps the successful `DQBUF` calls of this one drain,
@@ -2011,11 +1922,19 @@ impl IlluminationLog {
                                 meta.illumination.is_some() || meta.capture_stats.is_some()
                             })
                         {
-                            if let Some(us) = buf
-                                .timestamp
-                                .sec
-                                .checked_mul(1_000_000)
-                                .and_then(|s| s.checked_add(buf.timestamp.usec))
+                            #[cfg_attr(
+                                target_pointer_width = "64",
+                                expect(
+                                    clippy::useless_conversion,
+                                    reason = "timeval fields are i64 on 64-bit targets and i32 on 32-bit targets"
+                                )
+                            )]
+                            let (sec, usec) = (
+                                i64::from(buf.timestamp.tv_sec),
+                                i64::from(buf.timestamp.tv_usec),
+                            );
+                            if let Some(us) =
+                                sec.checked_mul(1_000_000).and_then(|s| s.checked_add(usec))
                             {
                                 self.by_timestamp.insert(us, parsed);
                                 if let Some(limit) = max_entries {
@@ -2029,8 +1948,8 @@ impl IlluminationLog {
             let mut again = zeroed_buffer(buf.index);
             if self
                 .ioctl(
-                    vidioc_qbuf(),
-                    &mut again as *mut _ as *mut libc::c_void,
+                    vidioc::VIDIOC_QBUF,
+                    (&mut again as *mut v4l2_buffer).cast(),
                     "QBUF",
                 )
                 .is_err()
@@ -2059,26 +1978,30 @@ impl IlluminationLog {
             .and_then(|meta| meta.capture_stats)
     }
 
-    fn dequeue_buffer(&self, buf: &mut V4l2Buffer) -> bool {
+    fn dequeue_buffer(&self, buf: &mut v4l2_buffer) -> bool {
         #[cfg(test)]
         if self.lifecycle.is_some() {
             return self
-                .ioctl(vidioc_dqbuf(), (buf as *mut V4l2Buffer).cast(), "DQBUF")
+                .ioctl(
+                    vidioc::VIDIOC_DQBUF,
+                    (buf as *mut v4l2_buffer).cast(),
+                    "DQBUF",
+                )
                 .is_ok();
         }
         // SAFETY: buf is a valid, correctly sized v4l2_buffer; fd is ours.
         unsafe {
             libc::ioctl(
                 self.fd,
-                vidioc_dqbuf(),
-                (buf as *mut V4l2Buffer).cast::<libc::c_void>(),
+                vidioc::VIDIOC_DQBUF,
+                (buf as *mut v4l2_buffer).cast::<libc::c_void>(),
             ) >= 0
         }
     }
 
     fn ioctl(
         &self,
-        request: libc::c_ulong,
+        request: vidioc::_IOC_TYPE,
         argp: *mut libc::c_void,
         what: &str,
     ) -> std::result::Result<(), String> {
@@ -2163,8 +2086,8 @@ impl Drop for IlluminationLog {
                 .stage(crate::capture_timing::Stage::MetadataStreamoff);
             let mut kind = META_CAPTURE as c_int;
             if let Err(error) = self.ioctl(
-                vidioc_streamoff(),
-                &mut kind as *mut _ as *mut libc::c_void,
+                vidioc::VIDIOC_STREAMOFF,
+                (&mut kind as *mut c_int).cast(),
                 "STREAMOFF",
             ) {
                 irlume_common::dlog!("{}: metadata stop failed: {error}", self.device);
@@ -2182,18 +2105,11 @@ impl Drop for IlluminationLog {
                 .timing
                 .stage(crate::capture_timing::Stage::MetadataBuffers);
             self.buffers.clear();
-            let mut release = V4l2RequestBuffers {
-                count: 0,
-                kind: META_CAPTURE,
-                memory: MEMORY_MMAP,
-                capabilities: 0,
-                flags: 0,
-                _reserved: [0; 3],
-            };
+            let mut release = request_buffers(0);
             if self.buffers_requested {
                 match self.ioctl(
-                    vidioc_reqbufs(),
-                    &mut release as *mut _ as *mut libc::c_void,
+                    vidioc::VIDIOC_REQBUFS,
+                    (&mut release as *mut v4l2_requestbuffers).cast(),
                     "REQBUFS(0)",
                 ) {
                     Ok(()) => buffers_released = true,
@@ -2347,6 +2263,14 @@ impl UvchTelemetryLog {
             }
         };
         let mut log = Self::from_fd(fd, node, clock_frequency_hz);
+        if let Err(why) = verify_metadata_node_fd(image_device, node, fd) {
+            irlume_common::dlog!(
+                "{}: refusing UVCH telemetry metadata node {} ({why})",
+                crate::camera_text(image_device),
+                crate::camera_text(node)
+            );
+            return Err(why);
+        }
         match log.inner.start_with_control(Some(control)) {
             Ok(()) => Ok(log),
             Err(why) => {
@@ -2399,35 +2323,28 @@ impl UvchTelemetryLog {
     }
 }
 
-fn zeroed_format() -> V4l2Format {
-    V4l2Format {
-        kind: 0,
-        _pad: 0,
-        dataformat: 0,
-        buffersize: 0,
-        _rest: [0; 192],
-    }
+fn zeroed_format() -> v4l2_format {
+    // SAFETY: `v4l2_format` is a plain C ABI struct/union of integers where
+    // all-zero is valid; callers set `type_` before every ioctl.
+    unsafe { std::mem::zeroed() }
 }
 
-fn zeroed_buffer(index: u32) -> V4l2Buffer {
-    V4l2Buffer {
-        index,
-        kind: META_CAPTURE,
-        bytesused: 0,
-        flags: 0,
-        field: 0,
-        _pad: 0,
-        timestamp: Timeval::default(),
-        timecode: V4l2Timecode::default(),
-        sequence: 0,
-        memory: MEMORY_MMAP,
-        offset: 0,
-        _m_pad: 0,
-        length: 0,
-        _reserved2: 0,
-        _reserved: 0,
-        _tail_pad: 0,
-    }
+fn request_buffers(count: u32) -> v4l2_requestbuffers {
+    // SAFETY: `v4l2_requestbuffers` is a plain C ABI struct where all-zero is valid.
+    let mut req: v4l2_requestbuffers = unsafe { std::mem::zeroed() };
+    req.count = count;
+    req.type_ = META_CAPTURE;
+    req.memory = MEMORY_MMAP;
+    req
+}
+
+fn zeroed_buffer(index: u32) -> v4l2_buffer {
+    // SAFETY: `v4l2_buffer` is a plain C ABI struct/union where all-zero is valid.
+    let mut buf: v4l2_buffer = unsafe { std::mem::zeroed() };
+    buf.index = index;
+    buf.type_ = META_CAPTURE;
+    buf.memory = MEMORY_MMAP;
+    buf
 }
 
 // ---------------------------------------------------------------------------
@@ -2453,11 +2370,19 @@ pub(crate) fn metadata_node_for(ir_device: &str) -> Option<String> {
         irlume_common::dlog!("{ir_device}: illumination metadata disabled (IRLUME_NO_ILLUM_META)");
         return None;
     }
+    let dev = crate::hostfs::dev_root();
+    let Some(canonical_image) = canonical_video_device_path(ir_device, &dev) else {
+        irlume_common::dlog!(
+            "{}: could not resolve video4linux class entry; illumination will come from brightness",
+            crate::camera_text(ir_device)
+        );
+        return None;
+    };
     let sysfs = crate::hostfs::video_class_root();
     let found = pick_metadata_sibling(
-        ir_device,
-        siblings_on_same_interface(ir_device, &sysfs, &crate::hostfs::dev_root()),
-        offers_uvcm,
+        &canonical_image,
+        siblings_on_same_interface(&canonical_image, &sysfs, &dev),
+        |candidate| offers_metadata_format_for_image(ir_device, candidate, UVCM),
     );
     if found.is_none() {
         irlume_common::dlog!(
@@ -2526,15 +2451,48 @@ fn pick_metadata_sibling(
 /// machine with a loopback device present — measured on a box where a real
 /// camera's metadata node existed and was never found because dummy nodes were
 /// enumerated first.
+fn resolve_video_node_name(
+    video_device: &str,
+    dev: &std::path::Path,
+) -> Option<std::ffi::OsString> {
+    let raw = std::path::Path::new(video_device);
+    let resolved = if raw.is_absolute() {
+        std::fs::canonicalize(raw).ok()
+    } else {
+        None
+    };
+    let target = resolved.as_deref().unwrap_or(raw);
+    let rel = target
+        .strip_prefix(dev)
+        .ok()
+        .or_else(|| {
+            std::fs::canonicalize(dev)
+                .ok()
+                .and_then(|canon_dev| target.strip_prefix(&canon_dev).ok())
+        })
+        .or_else(|| target.strip_prefix("/dev").ok())?;
+    let mut components = rel.components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(name)), None) => Some(name.to_os_string()),
+        _ => None,
+    }
+}
+
+fn canonical_video_device_path(video_device: &str, dev: &std::path::Path) -> Option<String> {
+    let entry = crate::video_class_entry_for_device(video_device)?;
+    let node_name = entry.file_name()?;
+    Some(dev.join(node_name).to_string_lossy().into_owned())
+}
+
 fn siblings_on_same_interface(
     video_device: &str,
     sysfs: &std::path::Path,
     dev: &std::path::Path,
 ) -> Vec<String> {
-    let Some(name) = std::path::Path::new(video_device).file_name() else {
+    let Some(name) = resolve_video_node_name(video_device, dev) else {
         return Vec::new();
     };
-    let Ok(want) = std::fs::canonicalize(sysfs.join(name).join("device")) else {
+    let Ok(want) = std::fs::canonicalize(sysfs.join(&name).join("device")) else {
         return Vec::new();
     };
     let Ok(entries) = std::fs::read_dir(sysfs) else {
@@ -2589,11 +2547,13 @@ fn uvch_metadata_node_for(image_device: &str) -> Option<String> {
     if std::env::var_os("IRLUME_NO_ILLUM_META").is_some_and(|v| v == "1") {
         return None;
     }
+    let dev = crate::hostfs::dev_root();
+    let canonical_image = canonical_video_device_path(image_device, &dev)?;
     let sysfs = crate::hostfs::video_class_root();
     pick_metadata_sibling(
-        image_device,
-        siblings_on_same_interface(image_device, &sysfs, &crate::hostfs::dev_root()),
-        offers_uvch,
+        &canonical_image,
+        siblings_on_same_interface(&canonical_image, &sysfs, &dev),
+        |candidate| offers_metadata_format_for_image(image_device, candidate, UVCH),
     )
 }
 
@@ -2627,32 +2587,108 @@ fn open_metadata_node_fd(node: &str) -> std::io::Result<c_int> {
     }
 }
 
+fn fd_interface_dir(fd: c_int) -> std::io::Result<std::path::PathBuf> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `st` provides writable storage for `fstat` and is assumed
+    // initialized only when `fstat` returns 0.
+    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fstat` returned 0 and initialized `st`.
+    let st = unsafe { st.assume_init() };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFCHR {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "metadata fd is not a character device",
+        ));
+    }
+    let major = libc::major(st.st_rdev);
+    let minor = libc::minor(st.st_rdev);
+    let char_node =
+        std::fs::canonicalize(crate::hostfs::sys_dev_char_root().join(format!("{major}:{minor}")))?;
+    if char_node.parent().and_then(|parent| parent.file_name())
+        != Some(std::ffi::OsStr::new("video4linux"))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "metadata fd is not a video4linux device",
+        ));
+    }
+    std::fs::canonicalize(char_node.join("device"))
+}
+
+fn verify_metadata_node_fd(image_device: &str, node: &str, fd: c_int) -> Result<(), String> {
+    crate::verify_pinned_fd(node, fd).map_err(|error| error.to_string())?;
+    let expected_iface = crate::uvc_descriptor::interface_dir(image_device).map_err(|error| {
+        format!(
+            "could not resolve USB interface for {}: {error}",
+            crate::camera_text(image_device)
+        )
+    })?;
+    let opened_iface = fd_interface_dir(fd).map_err(|error| {
+        format!(
+            "could not resolve USB interface for metadata node {}: {error}",
+            crate::camera_text(node)
+        )
+    })?;
+    if opened_iface != expected_iface {
+        return Err(format!(
+            "metadata node {} does not share a USB interface with {}",
+            crate::camera_text(node),
+            crate::camera_text(image_device)
+        ));
+    }
+    Ok(())
+}
+
+fn try_metadata_format_on_fd(fd: c_int, dataformat: u32) -> bool {
+    let mut f = zeroed_format();
+    f.type_ = META_CAPTURE;
+    f.fmt.meta.dataformat = dataformat;
+    // SAFETY: fd is open and `f` is a correctly sized `v4l2_format`.
+    let rc = unsafe {
+        libc::ioctl(
+            fd,
+            vidioc::VIDIOC_TRY_FMT,
+            (&mut f as *mut v4l2_format).cast::<libc::c_void>(),
+        )
+    };
+    // SAFETY: `f.type_` is `V4L2_BUF_TYPE_META_CAPTURE`, so `f.fmt.meta` holds
+    // the driver's response from `VIDIOC_TRY_FMT`.
+    let got = unsafe { f.fmt.meta.dataformat };
+    rc >= 0 && got == dataformat
+}
+
+fn offers_metadata_format_for_image(image_device: &str, node: &str, dataformat: u32) -> bool {
+    let Ok(fd) = open_metadata_node_fd(node) else {
+        return false;
+    };
+    let ok = verify_metadata_node_fd(image_device, node, fd).is_ok()
+        && try_metadata_format_on_fd(fd, dataformat);
+    // SAFETY: fd was opened above and is closed exactly once.
+    unsafe { libc::close(fd) };
+    ok
+}
+
+#[cfg(test)]
 fn offers_metadata_format(node: &str, dataformat: u32) -> bool {
     let Ok(fd) = open_metadata_node_fd(node) else {
         return false;
     };
-    let mut f = zeroed_format();
-    f.kind = META_CAPTURE;
-    f.dataformat = dataformat;
-    // SAFETY: fd is open and f is a correctly sized v4l2_format.
-    let rc = unsafe {
-        libc::ioctl(
-            fd,
-            iowr(64, core::mem::size_of::<V4l2Format>()), // VIDIOC_TRY_FMT
-            &mut f as *mut _ as *mut libc::c_void,
-        )
-    };
+    let ok = crate::verify_pinned_fd(node, fd).is_ok() && try_metadata_format_on_fd(fd, dataformat);
     // SAFETY: fd was opened above and is closed exactly once.
     unsafe { libc::close(fd) };
-    rc >= 0 && f.dataformat == dataformat
+    ok
 }
 
 /// Whether `node` is a metadata node that offers the Microsoft format (`UVCM`).
+#[cfg(test)]
 fn offers_uvcm(node: &str) -> bool {
     offers_metadata_format(node, UVCM)
 }
 
 /// Whether `node` is a metadata node that offers standard UVC headers (`UVCH`).
+#[cfg(test)]
 fn offers_uvch(node: &str) -> bool {
     offers_metadata_format(node, UVCH)
 }
@@ -4370,5 +4406,151 @@ mod tests {
         let err = super::open_metadata_node_fd(link.to_str().unwrap())
             .expect_err("O_NOFOLLOW must refuse symlink metadata node");
         assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+    }
+
+    #[test]
+    fn by_id_and_by_path_aliases_resolve_siblings_and_node_number_for_single_interface_camera() {
+        let fixture = crate::hostfs::test::fixture_with(|dev, sys| {
+            let iface = sys.join("devices/pci0000:00/0000:00:14.0/usb3/3-5/3-5:1.0");
+            std::fs::create_dir_all(&iface).unwrap();
+            for name in ["video0", "video1", "video2", "video3"] {
+                let class = sys.join("class/video4linux").join(name);
+                std::fs::create_dir_all(&class).unwrap();
+                std::os::unix::fs::symlink(&iface, class.join("device")).unwrap();
+                std::fs::write(dev.join(name), b"").unwrap();
+            }
+            std::fs::create_dir_all(dev.join("v4l/by-id")).unwrap();
+            std::fs::create_dir_all(dev.join("v4l/by-path")).unwrap();
+            // Symlink names end in `index0`, NOT `video2`, so raw `node_number`
+            // on the alias would return 0 and wrongly borrow RGB metadata `video1`.
+            std::os::unix::fs::symlink(
+                "../../video2",
+                dev.join("v4l/by-id/usb-Logitech_BRIO-video-index0"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                "../../video2",
+                dev.join("v4l/by-path/pci-0000:00:14.0-usb-0:5:1.0-video-index0"),
+            )
+            .unwrap();
+        });
+
+        let sysfs = crate::hostfs::video_class_root();
+        let dev = crate::hostfs::dev_root();
+        for alias in [
+            fixture
+                .dev()
+                .join("v4l/by-id/usb-Logitech_BRIO-video-index0"),
+            fixture
+                .dev()
+                .join("v4l/by-path/pci-0000:00:14.0-usb-0:5:1.0-video-index0"),
+        ] {
+            let alias_str = alias.to_str().unwrap();
+            let siblings = siblings_on_same_interface(alias_str, &sysfs, &dev);
+            assert_eq!(
+                siblings,
+                vec![
+                    dev.join("video0").to_string_lossy().into_owned(),
+                    dev.join("video1").to_string_lossy().into_owned(),
+                    dev.join("video3").to_string_lossy().into_owned(),
+                ],
+                "siblings must resolve symlink target video2 and exclude video2 itself"
+            );
+            let canonical = canonical_video_device_path(alias_str, &dev)
+                .expect("canonical video device path for alias");
+            let chosen = pick_metadata_sibling(&canonical, siblings, |c| {
+                c.ends_with("video1") || c.ends_with("video3")
+            });
+            assert_eq!(
+                chosen,
+                Some(dev.join("video3").to_string_lossy().into_owned()),
+                "must pair video2 with video3, never borrow earlier RGB metadata video1"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_metadata_node_fd_enforces_pinning_and_matching_usb_interface() {
+        use std::os::fd::AsRawFd as _;
+
+        let fixture = crate::hostfs::test::fixture_with(|dev, sys| {
+            let usb_dev = sys.join("devices/pci0000:00/0000:00:14.0/usb3/3-5");
+            let iface_ir = usb_dev.join("3-5:1.2");
+            let iface_rgb = usb_dev.join("3-5:1.0");
+            std::fs::create_dir_all(&iface_ir).unwrap();
+            std::fs::create_dir_all(&iface_rgb).unwrap();
+            std::fs::write(usb_dev.join("idVendor"), "3277\n").unwrap();
+            std::fs::write(usb_dev.join("idProduct"), "0059\n").unwrap();
+            std::fs::write(usb_dev.join("removable"), "fixed\n").unwrap();
+
+            for (name, iface) in [("video2", &iface_ir), ("video0", &iface_rgb)] {
+                let class = sys.join("class/video4linux").join(name);
+                std::fs::create_dir_all(&class).unwrap();
+                std::os::unix::fs::symlink(iface, class.join("device")).unwrap();
+                std::fs::write(dev.join(name), b"").unwrap();
+            }
+            std::fs::create_dir_all(dev.join("v4l/by-id")).unwrap();
+            std::os::unix::fs::symlink(
+                "../../video2",
+                dev.join("v4l/by-id/usb-ASUS_IR-video-index0"),
+            )
+            .unwrap();
+            let v3 = iface_ir.join("video4linux/video3");
+            std::fs::create_dir_all(&v3).unwrap();
+            std::os::unix::fs::symlink(&iface_ir, v3.join("device")).unwrap();
+        });
+
+        // A regular file fd must be refused by verify_pinned_fd (not a char device).
+        let regular_path = fixture.dev().join("video3-regular");
+        let regular = std::fs::File::create(&regular_path).unwrap();
+        let err = verify_metadata_node_fd(
+            fixture.dev().join("video2").to_str().unwrap(),
+            regular_path.to_str().unwrap(),
+            regular.as_raw_fd(),
+        )
+        .expect_err("regular file fd must be rejected");
+        assert!(err.contains("not a character device"), "{err}");
+
+        // Real char device (/dev/null, 1:3) mapped in fixture sys/dev/char to
+        // video3 on interface 3-5:1.2.
+        let null_dev = std::fs::File::open("/dev/null").unwrap();
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `null_dev` is an open fd and `st` is valid writable storage for `libc::stat`.
+        let fstat_rc = unsafe { libc::fstat(null_dev.as_raw_fd(), st.as_mut_ptr()) };
+        assert_eq!(fstat_rc, 0);
+        // SAFETY: fstat returned 0 and initialized `st`.
+        let st = unsafe { st.assume_init() };
+        let major = libc::major(st.st_rdev);
+        let minor = libc::minor(st.st_rdev);
+        let dev_char = fixture.sys().join("dev/char");
+        std::fs::create_dir_all(&dev_char).unwrap();
+        let v3 = fixture
+            .sys()
+            .join("devices/pci0000:00/0000:00:14.0/usb3/3-5/3-5:1.2/video4linux/video3");
+        std::os::unix::fs::symlink(&v3, dev_char.join(format!("{major}:{minor}"))).unwrap();
+
+        // Same USB interface (including through a by-id symlink!) succeeds.
+        verify_metadata_node_fd(
+            fixture
+                .dev()
+                .join("v4l/by-id/usb-ASUS_IR-video-index0")
+                .to_str()
+                .unwrap(),
+            "/dev/null",
+            null_dev.as_raw_fd(),
+        )
+        .expect("matching USB interface must pass");
+
+        // Different USB interface (video0 is on 3-5:1.0 while fd is on 3-5:1.2) fails closed.
+        let mismatch = verify_metadata_node_fd(
+            fixture.dev().join("video0").to_str().unwrap(),
+            "/dev/null",
+            null_dev.as_raw_fd(),
+        )
+        .expect_err("swapped metadata node on another USB interface must fail closed");
+        assert!(
+            mismatch.contains("does not share a USB interface"),
+            "{mismatch}"
+        );
     }
 }

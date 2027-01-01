@@ -3,7 +3,7 @@
 
 //! Exact, bounded V4L2 frame-interval capability enumeration.
 
-use std::{cmp::Ordering, fs::File, num::NonZeroU32, os::fd::AsRawFd};
+use std::{cmp::Ordering, num::NonZeroU32};
 
 const MAX_DISCRETE_INTERVALS: u32 = 256;
 
@@ -482,10 +482,6 @@ fn enumerate_via<S: RecordSource>(
     }
 }
 
-struct DirectSource {
-    file: File,
-}
-
 struct BorrowedFdSource {
     fd: std::os::fd::RawFd,
 }
@@ -497,16 +493,6 @@ impl RecordSource for BorrowedFdSource {
         index: u32,
     ) -> Result<RawRecord, std::io::Error> {
         direct_record(self.fd, query, index)
-    }
-}
-
-impl RecordSource for DirectSource {
-    fn record(
-        &mut self,
-        query: FrameIntervalQuery,
-        index: u32,
-    ) -> Result<RawRecord, std::io::Error> {
-        direct_record(self.file.as_raw_fd(), query, index)
     }
 }
 
@@ -613,112 +599,10 @@ pub(crate) fn frame_interval_capabilities_for_fd(
     enumerate_via(query, &mut source).map_err(|error| error.with_device(device))
 }
 
-/// Enumerates exact frame-interval capabilities without changing device state.
-///
-/// The endpoint is pinned and covered by a Diagnostics operation permit before
-/// the node is opened read-only. Coverage is revalidated after the complete
-/// bounded enumeration, and no partial domain is ever returned.
-///
-/// # Errors
-///
-/// Returns a fail-closed error for invalid geometry, pin/permit/open failures,
-/// malformed driver responses, unexpected errno, or protocol/capacity breach.
-pub fn frame_interval_capabilities(
-    device: &str,
-    fourcc: [u8; 4],
-    width: u32,
-    height: u32,
-) -> Result<FrameIntervalDomain, FrameIntervalError> {
-    entrypoint_via(device, fourcc, width, height, &mut DeviceEntrypoint)
-}
-
-// One lifecycle for the real endpoint and deterministic tests. The owned permit
-// stays alive until enumeration and the final coverage check have completed.
-trait EntrypointHooks {
-    type Permit;
-    type Source: RecordSource;
-
-    fn verify(&mut self, device: &str) -> Result<(), FrameIntervalError>;
-    fn permit(&mut self, device: &str) -> Result<Self::Permit, FrameIntervalError>;
-    fn require_endpoint(
-        &mut self,
-        permit: &Self::Permit,
-        device: &str,
-    ) -> Result<(), FrameIntervalError>;
-    fn open(&mut self, device: &str) -> Result<Self::Source, FrameIntervalError>;
-}
-
-struct DeviceEntrypoint;
-
-impl EntrypointHooks for DeviceEntrypoint {
-    type Permit = crate::lease::CameraLease;
-    type Source = DirectSource;
-
-    fn verify(&mut self, device: &str) -> Result<(), FrameIntervalError> {
-        crate::verify_pinned(device).map_err(|error| FrameIntervalError::Device {
-            device: device.to_owned(),
-            message: error.to_string(),
-        })
-    }
-
-    fn permit(&mut self, device: &str) -> Result<Self::Permit, FrameIntervalError> {
-        crate::lease::permit_for_endpoint(
-            device,
-            crate::lease::CameraOperationKind::Diagnostics,
-            std::time::Duration::from_secs(2),
-        )
-        .map_err(|error| FrameIntervalError::Device {
-            device: device.to_owned(),
-            message: error.to_string(),
-        })
-    }
-
-    fn require_endpoint(
-        &mut self,
-        permit: &Self::Permit,
-        device: &str,
-    ) -> Result<(), FrameIntervalError> {
-        permit
-            .require_endpoint(device)
-            .map_err(|error| FrameIntervalError::Device {
-                device: device.to_owned(),
-                message: error.to_string(),
-            })
-    }
-
-    fn open(&mut self, device: &str) -> Result<Self::Source, FrameIntervalError> {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .open(device)
-            .map(|file| DirectSource { file })
-            .map_err(|error| FrameIntervalError::Device {
-                device: device.to_owned(),
-                message: error.to_string(),
-            })
-    }
-}
-
-fn entrypoint_via<H: EntrypointHooks>(
-    device: &str,
-    fourcc: [u8; 4],
-    width: u32,
-    height: u32,
-    hooks: &mut H,
-) -> Result<FrameIntervalDomain, FrameIntervalError> {
-    let query = FrameIntervalQuery::new(fourcc, width, height)?;
-    hooks.verify(device)?;
-    let permit = hooks.permit(device)?;
-    hooks.require_endpoint(&permit, device)?;
-    let mut source = hooks.open(device)?;
-    let domain = enumerate_via(query, &mut source).map_err(|error| error.with_device(device))?;
-    hooks.require_endpoint(&permit, device)?;
-    Ok(domain)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+    use std::{collections::VecDeque, fs::File, os::fd::AsRawFd};
 
     fn interval(numerator: u32, denominator: u32) -> FrameInterval {
         FrameInterval::new(numerator, denominator).unwrap()
@@ -1226,221 +1110,16 @@ mod tests {
         );
     }
 
-    struct TestPermit(Rc<RefCell<Vec<&'static str>>>);
-
-    impl Drop for TestPermit {
-        fn drop(&mut self) {
-            self.0.borrow_mut().push("release");
-        }
-    }
-
-    struct LoggedSource {
-        source: FixtureSource,
-        log: Rc<RefCell<Vec<&'static str>>>,
-    }
-
-    impl RecordSource for LoggedSource {
-        fn record(
-            &mut self,
-            query: FrameIntervalQuery,
-            index: u32,
-        ) -> Result<RawRecord, std::io::Error> {
-            self.log.borrow_mut().push("record");
-            self.source.record(query, index)
-        }
-    }
-
-    impl Drop for LoggedSource {
-        fn drop(&mut self) {
-            self.log.borrow_mut().push("close");
-        }
-    }
-
-    struct Hooks {
-        log: Rc<RefCell<Vec<&'static str>>>,
-        source: Option<FixtureSource>,
-        coverage: VecDeque<Result<(), FrameIntervalError>>,
-        fail_at: Option<&'static str>,
-    }
-
-    impl Hooks {
-        fn new(last_errno: i32) -> Self {
-            Self {
-                log: Rc::new(RefCell::new(Vec::new())),
-                source: Some(FixtureSource::new([
-                    Ok(discrete(0, interval(1, 30))),
-                    Err(errno(last_errno)),
-                ])),
-                coverage: [Ok(()), Ok(())].into(),
-                fail_at: None,
-            }
-        }
-
-        fn step(&mut self, device: &str, name: &'static str) -> Result<(), FrameIntervalError> {
-            assert_eq!(device, "/dev/video-test");
-            self.log.borrow_mut().push(name);
-            if self.fail_at == Some(name) {
-                Err(FrameIntervalError::Device {
-                    device: device.into(),
-                    message: name.into(),
-                })
-            } else {
-                Ok(())
-            }
-        }
-    }
-
-    impl EntrypointHooks for Hooks {
-        type Permit = TestPermit;
-        type Source = LoggedSource;
-
-        fn verify(&mut self, device: &str) -> Result<(), FrameIntervalError> {
-            self.step(device, "verify")
-        }
-
-        fn permit(&mut self, device: &str) -> Result<Self::Permit, FrameIntervalError> {
-            self.step(device, "permit")?;
-            Ok(TestPermit(Rc::clone(&self.log)))
-        }
-
-        fn require_endpoint(
-            &mut self,
-            _permit: &Self::Permit,
-            device: &str,
-        ) -> Result<(), FrameIntervalError> {
-            self.step(device, "coverage")?;
-            self.coverage
-                .pop_front()
-                .expect("fixture must cover every endpoint check")
-        }
-
-        fn open(&mut self, device: &str) -> Result<Self::Source, FrameIntervalError> {
-            self.step(device, "open")?;
-            Ok(LoggedSource {
-                source: self.source.take().unwrap(),
-                log: Rc::clone(&self.log),
-            })
-        }
-    }
-
     #[test]
-    fn entrypoint_orders_guards_and_never_returns_partial_capabilities() {
-        let mut hooks = Hooks::new(libc::EINVAL);
-        let domain = entrypoint_via("/dev/video-test", *b"YUYV", 640, 480, &mut hooks).unwrap();
-        assert_eq!(domain.discrete_values().unwrap(), &[interval(1, 30)]);
-        assert_eq!(
-            &*hooks.log.borrow(),
-            &[
-                "verify", "permit", "coverage", "open", "record", "record", "coverage", "close",
-                "release"
-            ]
-        );
-
-        let mut fail_hooks = Hooks::new(libc::ENODEV);
-        assert!(matches!(
-            entrypoint_via("/dev/video-test", *b"YUYV", 640, 480, &mut fail_hooks),
-            Err(FrameIntervalError::Io { device: Some(device), index: 1, errno: Some(libc::ENODEV), .. })
-                if device == "/dev/video-test"
-        ));
-        assert_eq!(
-            &*fail_hooks.log.borrow(),
-            &["verify", "permit", "coverage", "open", "record", "record", "close", "release"]
-        );
-
-        let mut post_hooks = Hooks::new(libc::EINVAL);
-        let stale = FrameIntervalError::Device {
-            device: "/dev/video-test".into(),
-            message: "stale endpoint".into(),
-        };
-        post_hooks.coverage = [Ok(()), Err(stale.clone())].into();
-        assert_eq!(
-            entrypoint_via("/dev/video-test", *b"YUYV", 640, 480, &mut post_hooks),
-            Err(stale)
-        );
-        assert_eq!(
-            &*post_hooks.log.borrow(),
-            &[
-                "verify", "permit", "coverage", "open", "record", "record", "coverage", "close",
-                "release"
-            ]
-        );
-    }
-
-    #[test]
-    fn duplicate_enumeration_keeps_postcheck_and_resource_release() {
-        for stale in [false, true] {
-            let mut hooks = Hooks::new(libc::EINVAL);
-            hooks.source = Some(FixtureSource::new([
-                Ok(discrete(0, interval(1, 30))),
-                Ok(discrete(1, interval(1, 30))),
-                Err(errno(libc::EINVAL)),
-            ]));
-            let refusal = FrameIntervalError::Device {
-                device: "/dev/video-test".into(),
-                message: "stale endpoint".into(),
-            };
-            if stale {
-                hooks.coverage = [Ok(()), Err(refusal.clone())].into();
-            }
-            let result = entrypoint_via("/dev/video-test", *b"YUYV", 640, 480, &mut hooks);
-            if stale {
-                assert_eq!(result, Err(refusal));
-            } else {
-                assert_eq!(
-                    result.unwrap().discrete_values().unwrap(),
-                    &[interval(1, 30)]
-                );
-            }
-            assert_eq!(
-                &*hooks.log.borrow(),
-                &[
-                    "verify", "permit", "coverage", "open", "record", "record", "record",
-                    "coverage", "close", "release"
-                ]
-            );
-        }
-    }
-
-    #[test]
-    fn entrypoint_invalid_geometry_has_no_device_side_effects() {
+    fn frame_interval_capabilities_for_fd_rejects_invalid_geometry_before_ioctl() {
         for (width, height, expected) in [
             (0, 480, FrameIntervalError::ZeroWidth),
             (640, 0, FrameIntervalError::ZeroHeight),
         ] {
-            let mut hooks = Hooks::new(libc::EINVAL);
             assert_eq!(
-                entrypoint_via("/dev/video-test", *b"YUYV", width, height, &mut hooks),
-                Err(expected.clone())
-            );
-            assert!(hooks.log.borrow().is_empty());
-            assert_eq!(
-                frame_interval_capabilities("/dev/video-test", *b"YUYV", width, height),
+                frame_interval_capabilities_for_fd("/dev/video-test", -1, *b"YUYV", width, height),
                 Err(expected)
             );
-        }
-    }
-
-    #[test]
-    fn entrypoint_stops_before_device_access_on_guard_or_open_failure() {
-        for (stage, expected) in [
-            ("verify", vec!["verify"]),
-            ("permit", vec!["verify", "permit"]),
-            ("coverage", vec!["verify", "permit", "coverage", "release"]),
-            (
-                "open",
-                vec!["verify", "permit", "coverage", "open", "release"],
-            ),
-        ] {
-            let mut hooks = Hooks::new(libc::EINVAL);
-            hooks.fail_at = Some(stage);
-            assert_eq!(
-                entrypoint_via("/dev/video-test", *b"YUYV", 640, 480, &mut hooks),
-                Err(FrameIntervalError::Device {
-                    device: "/dev/video-test".into(),
-                    message: stage.into(),
-                })
-            );
-            assert_eq!(&*hooks.log.borrow(), &expected);
         }
     }
 }

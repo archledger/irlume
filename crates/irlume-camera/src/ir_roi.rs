@@ -11,7 +11,7 @@
 //! and the 16-byte `#[repr(C)]` [`RoiRect`] layout are defined here explicitly
 //! so builds against `< 6.15` kernel headers compile identically.
 
-use crate::emitter_journal::filing_key;
+use crate::emitter_journal::{filing_key, synchronization_key};
 use crate::uvc_descriptor::CameraIdentity;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -468,9 +468,10 @@ impl RoiStoreSlot {
         }
         let _ = irlume_common::restrict(store_dir, 0o700);
 
-        let key = filing_key(id);
-        let lock_path = store_dir.join(format!("{key}.lock"));
-        let record_path = store_dir.join(format!("{key}.json"));
+        let lock_key = synchronization_key(id);
+        let record_key = filing_key(id);
+        let lock_path = store_dir.join(format!("{lock_key}.lock"));
+        let record_path = store_dir.join(format!("{record_key}.json"));
 
         let file = match std::fs::OpenOptions::new()
             .read(true)
@@ -549,9 +550,6 @@ impl RoiStoreSlot {
         displaced: RoiPair,
         previous_applied: Option<RoiPair>,
     ) -> bool {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-
         let record = RoiWriteRecord {
             schema_version: SCHEMA_VERSION,
             descriptor_sha256: self.descriptor_sha256.clone(),
@@ -576,18 +574,42 @@ impl RoiStoreSlot {
         };
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = parent.join(format!(".ir-roi-tmp-{}-{seq}.json", std::process::id()));
-        let write_ok = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .and_then(|mut f| f.write_all(&payload));
-        if write_ok.is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        Self::write_and_rename_temp(&tmp, &self.record_path, &payload)
+    }
+
+    fn write_and_rename_temp(tmp: &Path, record_path: &Path, payload: &[u8]) -> bool {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let open_tmp = || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(tmp)
+        };
+        let mut file = match open_tmp() {
+            // A crashed prior process with the same recycled PID and sequence
+            // number can leave an unrenamed temp file behind; remove and retry.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if std::fs::remove_file(tmp).is_err() {
+                    return false;
+                }
+                match open_tmp() {
+                    Ok(f) => f,
+                    Err(_) => return false,
+                }
+            }
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        if file.write_all(payload).is_err() {
+            let _ = std::fs::remove_file(tmp);
             return false;
         }
-        if std::fs::rename(&tmp, &self.record_path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        drop(file);
+        if std::fs::rename(tmp, record_path).is_err() {
+            let _ = std::fs::remove_file(tmp);
             return false;
         }
         true
@@ -4425,5 +4447,60 @@ mod tests {
             assert!(core.armed.is_none());
             let _ = std::fs::remove_dir_all(&store);
         }
+    }
+
+    #[test]
+    fn roi_store_slot_lock_excludes_when_transient_serial_read_differs() {
+        let store = temp_store("lock-serial-stable");
+        let id_with_serial = test_identity();
+        assert!(id_with_serial.serial.is_some());
+        let mut id_without_serial = test_identity();
+        id_without_serial.serial = None;
+
+        let LockAcquire::Acquired(slot) = RoiStoreSlot::acquire(&store, &id_with_serial) else {
+            panic!("first acquire with serial must succeed");
+        };
+        assert_eq!(
+            slot.record_path,
+            store.join(format!("{}.json", filing_key(&id_with_serial))),
+            "record path remains keyed by filing_key"
+        );
+        assert!(
+            matches!(
+                RoiStoreSlot::acquire(&store, &id_without_serial),
+                LockAcquire::Contended
+            ),
+            "second acquire without transient serial must contend on the same synchronization_key lock"
+        );
+        drop(slot);
+
+        assert!(
+            matches!(
+                RoiStoreSlot::acquire(&store, &id_without_serial),
+                LockAcquire::Acquired(_)
+            ),
+            "lock must be acquirable once released"
+        );
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
+    #[test]
+    fn roi_store_slot_publish_clears_stale_temp_file_on_eexist() {
+        let store = temp_store("publish-stale-tmp");
+        std::fs::create_dir_all(&store).expect("create temp store");
+        let tmp = store.join(".ir-roi-tmp-stale.json");
+        let record_path = store.join("record.json");
+        std::fs::write(&tmp, b"stale partial write from crashed pid").expect("plant stale temp");
+
+        assert!(
+            RoiStoreSlot::write_and_rename_temp(&tmp, &record_path, b"{\"ok\":true}"),
+            "publish helper must clear stale EEXIST temp file and rename record"
+        );
+        assert!(!tmp.exists(), "temp file must be renamed away");
+        assert_eq!(
+            std::fs::read(&record_path).expect("read published record"),
+            b"{\"ok\":true}"
+        );
+        let _ = std::fs::remove_dir_all(&store);
     }
 }

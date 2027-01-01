@@ -67,7 +67,7 @@ pub fn node_access(path: &Path) -> NodeAccess {
     if meta.gid() != 0 {
         return NodeAccess::Shared(format!("group {} can open it", meta.gid()));
     }
-    match read_access_acl(path) {
+    match read_posix_access_acl_path(path) {
         Err(_) => return NodeAccess::Unreadable,
         // No ACL: the mode alone governs.
         Ok(None) => {
@@ -148,58 +148,99 @@ fn db_content_records_seat_tag(content: &str) -> Option<bool> {
     Some(content.lines().any(|line| line == "Q:uaccess"))
 }
 
+/// Extended attribute name for POSIX access ACLs (`acl(5)`).
+pub(crate) const POSIX_ACCESS_ACL_XATTR: &[u8] = b"system.posix_acl_access\0";
+
+/// Whether an xattr error means no POSIX access ACL exists or the filesystem
+/// does not support POSIX ACLs (`ENODATA` or `ENOTSUP`).
+pub(crate) fn access_acl_absent_or_unsupported(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::ENODATA) | Some(libc::ENOTSUP)
+    )
+}
+
+const MAX_ACL_READ_RETRIES: usize = 8;
+
+/// Shared two-pass xattr read for `system.posix_acl_access`. Returns `Ok(None)`
+/// when the attribute is absent (`ENODATA`) or unsupported (`ENOTSUP`) on
+/// either pass, short-circuits `size == 0` so `query` is never called with a
+/// non-null pointer and zero length, and retries up to `MAX_ACL_READ_RETRIES`
+/// times when a concurrent ACL update grows the attribute (`ERANGE`).
+fn read_posix_access_acl_with(
+    mut query: impl FnMut(*mut libc::c_void, usize) -> std::io::Result<usize>,
+) -> std::io::Result<Option<Vec<u8>>> {
+    for _ in 0..MAX_ACL_READ_RETRIES {
+        let size = match query(std::ptr::null_mut(), 0) {
+            Ok(size) => size,
+            Err(error) if access_acl_absent_or_unsupported(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if size == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let mut buf = vec![0u8; size];
+        let got = match query(buf.as_mut_ptr().cast(), buf.len()) {
+            Ok(got) => got,
+            Err(error) if access_acl_absent_or_unsupported(&error) => return Ok(None),
+            Err(error) if error.raw_os_error() == Some(libc::ERANGE) => continue,
+            Err(error) => return Err(error),
+        };
+        if got > buf.len() {
+            continue;
+        }
+        buf.truncate(got);
+        return Ok(Some(buf));
+    }
+    Err(std::io::Error::from_raw_os_error(libc::ERANGE))
+}
+
+/// Read an open file descriptor's `system.posix_acl_access`, or `None` when it
+/// has only ordinary mode entries or the filesystem does not support ACLs.
+pub(crate) fn read_posix_access_acl_fd(fd: libc::c_int) -> std::io::Result<Option<Vec<u8>>> {
+    read_posix_access_acl_with(|buf, len| {
+        // SAFETY: `POSIX_ACCESS_ACL_XATTR` is NUL-terminated; when `len == 0`
+        // `buf` is null (kernel size query), otherwise `buf` points to `len`
+        // writable bytes owned by the caller.
+        let rc = unsafe { libc::fgetxattr(fd, POSIX_ACCESS_ACL_XATTR.as_ptr().cast(), buf, len) };
+        if rc < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(rc as usize)
+        }
+    })
+}
+
 /// The node's `system.posix_acl_access`, or `None` when it has only its
-/// ordinary mode entries. A filesystem without ACL support (ENOTSUP) reads as
+/// ordinary mode entries. A filesystem without ACL support (`ENOTSUP`) reads as
 /// no ACL, because the mode alone governs there. Reads by path, never by
 /// opening the node: a hardened node refuses an unprivileged open, which is
 /// the state this check exists to report.
-fn read_access_acl(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
-    const NAME: &[u8] = b"system.posix_acl_access\0";
-    let c_path = match std::ffi::CString::new(path.as_os_str().as_bytes()) {
-        Ok(c_path) => c_path,
-        Err(_) => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "node path carries an interior NUL",
-            ))
-        }
-    };
-    // SAFETY: both pointers stay valid for the call; a null buffer with size 0
-    // asks the kernel for the required size.
-    let size = unsafe {
-        libc::getxattr(
-            c_path.as_ptr(),
-            NAME.as_ptr().cast(),
-            std::ptr::null_mut(),
-            0,
+pub(crate) fn read_posix_access_acl_path(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "node path carries an interior NUL",
         )
-    };
-    if size < 0 {
-        let error = std::io::Error::last_os_error();
-        return if matches!(
-            error.raw_os_error(),
-            Some(libc::ENODATA) | Some(libc::ENOTSUP)
-        ) {
-            Ok(None)
-        } else {
-            Err(error)
+    })?;
+    read_posix_access_acl_with(|buf, len| {
+        // SAFETY: `c_path` and `POSIX_ACCESS_ACL_XATTR` are NUL-terminated;
+        // when `len == 0` `buf` is null (kernel size query), otherwise `buf`
+        // points to `len` writable bytes owned by the caller.
+        let rc = unsafe {
+            libc::getxattr(
+                c_path.as_ptr(),
+                POSIX_ACCESS_ACL_XATTR.as_ptr().cast(),
+                buf,
+                len,
+            )
         };
-    }
-    let mut buf = vec![0u8; size as usize];
-    // SAFETY: buf is size bytes; both pointers stay valid for the call.
-    let got = unsafe {
-        libc::getxattr(
-            c_path.as_ptr(),
-            NAME.as_ptr().cast(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-        )
-    };
-    if got < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    buf.truncate(got as usize);
-    Ok(Some(buf))
+        if rc < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(rc as usize)
+        }
+    })
 }
 
 /// Whether an access ACL keeps the node closed to everyone but root: no named
@@ -479,5 +520,112 @@ mod tests {
                 "a node owned by the seat user must read shared, got {state:?}"
             );
         }
+    }
+
+    #[test]
+    fn shared_posix_acl_reader_treats_enodata_and_enotsup_as_none_on_both_passes() {
+        for errno in [libc::ENODATA, libc::ENOTSUP] {
+            let mut calls = 0usize;
+            let pass1 = read_posix_access_acl_with(|_, _| {
+                calls += 1;
+                Err(std::io::Error::from_raw_os_error(errno))
+            })
+            .expect("absent or unsupported ACL on size pass returns Ok(None)");
+            assert_eq!(pass1, None);
+            assert_eq!(calls, 1);
+
+            let mut calls = 0usize;
+            let pass2 = read_posix_access_acl_with(|_, len| {
+                calls += 1;
+                if len == 0 {
+                    Ok(12)
+                } else {
+                    Err(std::io::Error::from_raw_os_error(errno))
+                }
+            })
+            .expect("absent or unsupported ACL on read pass returns Ok(None)");
+            assert_eq!(pass2, None);
+            assert_eq!(calls, 2);
+        }
+
+        let eperm =
+            read_posix_access_acl_with(|_, _| Err(std::io::Error::from_raw_os_error(libc::EPERM)));
+        assert_eq!(eperm.unwrap_err().raw_os_error(), Some(libc::EPERM));
+    }
+
+    #[test]
+    fn shared_posix_acl_path_and_fd_readers_agree_on_plain_file() {
+        use std::os::fd::AsRawFd as _;
+
+        let path = std::env::temp_dir().join(format!(
+            "irlume-node-access-acl-agreement-{}",
+            std::process::id()
+        ));
+        let file = std::fs::File::create(&path).expect("create temp file");
+        let by_path = read_posix_access_acl_path(&path).expect("read ACL by path");
+        let by_fd = read_posix_access_acl_fd(file.as_raw_fd()).expect("read ACL by fd");
+        assert_eq!(by_path, by_fd);
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn shared_posix_acl_reader_retries_erange_short_circuits_zero_and_caps_retries() {
+        // 1. size == 0 returns Ok(Some(vec![])) without issuing a second query.
+        let mut zero_calls = 0usize;
+        let zero = read_posix_access_acl_with(|buf, len| {
+            zero_calls += 1;
+            assert!(buf.is_null() && len == 0);
+            Ok(0)
+        })
+        .expect("zero-length ACL returns empty vec");
+        assert_eq!(zero, Some(Vec::new()));
+        assert_eq!(zero_calls, 1);
+
+        // 2. Transient ERANGE on pass 2 retries and returns the resized ACL bytes.
+        let mut attempt = 0usize;
+        let retried = read_posix_access_acl_with(|buf, len| {
+            attempt += 1;
+            match attempt {
+                1 => {
+                    assert!(buf.is_null() && len == 0);
+                    Ok(4)
+                }
+                2 => {
+                    assert!(!buf.is_null() && len == 4);
+                    Err(std::io::Error::from_raw_os_error(libc::ERANGE))
+                }
+                3 => {
+                    assert!(buf.is_null() && len == 0);
+                    Ok(8)
+                }
+                4 => {
+                    assert!(!buf.is_null() && len == 8);
+                    // SAFETY: `buf` points to `len == 8` writable bytes owned by `read_posix_access_acl_with`.
+                    let slice = unsafe { std::slice::from_raw_parts_mut(buf.cast::<u8>(), len) };
+                    slice.copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+                    Ok(8)
+                }
+                other => panic!("unexpected query call {other}"),
+            }
+        })
+        .expect("ERANGE retry succeeds");
+        assert_eq!(retried, Some(vec![1, 2, 3, 4, 5, 6, 7, 8]));
+        assert_eq!(attempt, 4);
+
+        // 3. Persistent ERANGE exhausts MAX_ACL_READ_RETRIES and returns ERANGE.
+        let mut exhaust_calls = 0usize;
+        let err = read_posix_access_acl_with(|buf, len| {
+            exhaust_calls += 1;
+            if len == 0 {
+                assert!(buf.is_null());
+                Ok(4)
+            } else {
+                Err(std::io::Error::from_raw_os_error(libc::ERANGE))
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ERANGE));
+        assert_eq!(exhaust_calls, MAX_ACL_READ_RETRIES * 2);
     }
 }

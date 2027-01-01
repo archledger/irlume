@@ -107,6 +107,20 @@ from the 0.20.0 one in `engine_version`, `version`'s additive
 and `login-status` reflecting the guest's present unwired `sddm` and `kde`
 PAM services.
 
+The `*-0.22.0.json` fixtures were captured the same way from the installed
+0.22.0 candidate (`2b39f408`) in a disposable Ubuntu 24.04 guest with an
+emulated TPM (`swtpm`) and enforcing AppArmor right after a clean install,
+using `--non-root-user` for the representative unprivileged captures. The
+set adds four newly captured fixtures (`config-get`, `config-list`,
+`doctor-nonroot` exercising `requires_admin`, and user-scoped
+`support-report`), and differs from the 0.21.0 set in `engine_version`,
+`status-daemon-running`'s additive `recovery.recovery_setup_available` and
+`recovery.tpm_present` fields, `doctor`'s `info` state for unenrolled
+`recovery-passphrase` and `templates` checks plus ASCII-hyphen
+`stage-*-model` details and local `.deb` `install-origin` wording, and
+`login-status` reflecting the guest's absent `sddm` and `kde` PAM services
+(leaving only `sudo` and `polkit-1` present and unwired).
+
 Three things are not verbatim, and all are deliberate:
 
 - the account name in the sealed-storage detail is replaced with `user`,
@@ -122,7 +136,7 @@ Three things are not verbatim, and all are deliberate:
   Read them as shapes, not as expected values.
 
 Regenerate before a release in an authorized disposable installation (never
-from a personal host with private history), retaining historical `-0.21.0`
+from a personal host with private history), retaining historical `-0.22.0`
 and earlier fixtures so contract checks continue validating both absence and
 presence of additive optional fields (`tpm_present`,
 `recovery_setup_available`, `requires_admin`, `event_query`, `readiness`,
@@ -141,7 +155,7 @@ Run the capture command from a root shell (or with `sudo`) when passing
 because an ordinary run already captures non-root `doctor` and user-scoped
 `support-report`. Use `--version-suffix X.Y.Z` so candidate captures (`status`, root and
 representative non-root `doctor`, `config-list`, `config-get`, and sanitized
-`support-report`) land beside the retained `-0.21.0` fixtures without
+`support-report`) land beside the retained `-0.22.0` fixtures without
 overwriting them. Passing `--non-root-user` when capturing as root also
 produces a representative non-root `doctor` fixture exercising
 `reason: "requires_admin"` and captures `support-report --json` under that

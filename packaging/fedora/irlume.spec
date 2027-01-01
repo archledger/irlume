@@ -435,6 +435,12 @@ restorecon /run/irlume.sock 2>/dev/null || :
 
 
 %changelog
+* Fri Jan 01 2027 Wisbendji Fimerlus <archledger236@gmail.com> - 0.22.0-1
+- Add immutable and atomic Linux host detection and lifecycle support (rpm-ostree/bootc, NixOS, SteamOS, openSUSE transactional-update, Vanilla OS abroot, and read-only /usr), /usr/etc/pam.d vendor lookup, the optional irlume-bitwarden-polkit noarch subpackage, bootc Containerfile, and experimental systemd-sysext builder
+- Activate constant-time Q15/Q30 face matching and SO(512) cross-spectral IR-to-RGB isometric calibration (ir_calibs_v2, ADR-0049), deny-only near-field 3D-mesh NIR photometry (ADR-0050), and algebraic 3-of-5 early-spoof ViT short-circuiting (ADR-0051); add bounded low-light coaching, non-denying Phase 4 shadow diagnostics (ADR-0052), and default-off opt-in V4L2 manual capture lock controls (ADR-0053)
+- Harden TPM 2.0 sealing, PCRlock pre-checks, EK anchor verification, keyring reseal/unseal flows, greeter PAM inspection and NixOS chains, camera/emitter/ROI locking, V4L2 lifecycle guards, retry-lock contention reporting, TUI/CLI diagnostic parity, and KDE KCM markup escaping
+- Parallelize hosted CI and coverage lanes while preserving all required check names, test floors, and coverage gates
+
 * Sun Dec 27 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.21.0-1
 - Add the typed /etc/irlume/settings.conf registry, live SettingsStatus IPC, and irlume config CLI (list/get/set/reset with Machine API Contract 1 --json)
 - Add RGB backlight-compensation policy controls (rgb_blc, rgb_blc_policy, profile_rgb_blc), cameras.d schema v3 preferred_rgb_blc with closed-loop settle, proactive Round-1 native-IR Face-AE ROI (ADR-0048), passive split-pair setup, MIPI/ISP census detection, vendor IR emitter safety denylist and fallbacks, and Realtek/SunplusIT IR framing support

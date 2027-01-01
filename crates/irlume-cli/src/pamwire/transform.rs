@@ -274,18 +274,49 @@ pub(super) fn wire_lock(content: &str) -> (String, bool) {
     (format!("{}\n", out.join("\n")), true)
 }
 
-/// Wire the `keyring` unseal line into a fingerprint login service
-/// (`gdm-fingerprint`): insert it right after the `pam_fprintd.so` auth line,
-/// where it marks the post-auth landing (the release itself happens in the
-/// `reseal` session line; ADR-0003, 2026-10-06 amendment).
-pub(super) fn wire_fp_keyring(content: &str, service: &str) -> (String, bool) {
+/// Wire a separate fingerprint login service (`gdm-fingerprint`).
+///
+/// When `keyring` is true, inserts `KEYRING_UNSEAL` right after the
+/// `pam_fprintd.so` auth line (and adds tagged `pam_gnome_keyring.so` lines
+/// when no complete keyring consumer exists), plus `RESEAL_SESSION` and the
+/// attempt-boundary marker `RESEAL_BEGIN` (ADR-0003, 2026-10-06 amendment).
+///
+/// When `keyring` is false (no fingerprint reader attached or `method=face`),
+/// omits the fingerprint `keyring` auth landing while still wiring
+/// `RESEAL_BEGIN`, a tagged `pam_gnome_keyring.so auto_start` session line if
+/// no session consumer exists, and `RESEAL_SESSION`, so GNOME keyring token
+/// delivery stays satisfied on GDM without a reader and unplugging a USB
+/// reader does not drop the delivery line.
+pub(super) fn wire_fp_greeter(content: &str, service: &str, keyring: bool) -> (String, bool) {
     if has_line_continuation(content) || unreadable_line(content).is_some() {
         return (content.to_string(), false);
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    if !keyring {
+        if content_has_module(content) {
+            return (content.to_string(), false);
+        }
+        if !lines
+            .iter()
+            .any(|l| is_auth_directive(l) || is_at_include(l))
+        {
+            return (content.to_string(), false);
+        }
+        let has_session_consumer = KEYRING_CONSUMERS.iter().copied().any(|module| {
+            lines
+                .iter()
+                .any(|l| is_session_directive(l) && consumer_active_for(l, service) == Some(module))
+        });
+        let mut out: Vec<String> = lines.iter().map(|l| (*l).to_string()).collect();
+        if !has_session_consumer {
+            out.push(FP_GKR_SESSION.to_string());
+        }
+        out.push(RESEAL_SESSION.to_string());
+        return (finish_login_stack(out), true);
     }
     if content.lines().any(|l| irlume_rule_has_arg(l, "keyring")) {
         return (content.to_string(), false); // already wired
     }
-    let lines: Vec<&str> = content.lines().collect();
     let Some(fp_at) = lines.iter().position(|l| is_fingerprint_auth(l)) else {
         return (content.to_string(), false);
     };
@@ -350,6 +381,13 @@ pub(super) fn wire_fp_keyring(content: &str, service: &str) -> (String, bool) {
         out.push(RESEAL_SESSION.to_string());
     }
     (finish_login_stack(out), true)
+}
+
+/// Wire the `keyring` unseal line into a fingerprint login service
+/// (`gdm-fingerprint`).
+#[cfg(test)]
+pub(super) fn wire_fp_keyring(content: &str, service: &str) -> (String, bool) {
+    wire_fp_greeter(content, service, true)
 }
 
 /// Wire a single-stanza verify service (`sudo`, `polkit-1`): the stanza goes

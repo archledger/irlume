@@ -104,7 +104,7 @@ pub(super) fn read_stack_file(path: &Path) -> std::io::Result<String> {
 
 /// [`token_delivery_refusal`] with the login manager, the stack reader and the
 /// autologin reader passed in.
-fn delivery_refusal_with(
+pub(super) fn delivery_refusal_with(
     dm: Option<&str>,
     user: &str,
     stack: impl Fn(&str) -> Result<Option<String>, String>,

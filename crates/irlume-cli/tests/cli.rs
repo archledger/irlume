@@ -3215,7 +3215,7 @@ fn wallet_forget_refuses_failed_or_unexpected_inspection_even_with_force() {
     ] {
         let sb = Sandbox::new(&format!("forget-inspection-{tag}"));
         let log = serve(&sock(&sb), move |request| match request {
-            Request::KeyringInfo { .. } => response.clone(),
+            Request::KeyringMetadata { .. } => response.clone(),
             Request::ForgetPassword { .. } => Response::PasswordForgotten,
             _ => panic!("unexpected request"),
         });
@@ -3223,7 +3223,7 @@ fn wallet_forget_refuses_failed_or_unexpected_inspection_even_with_force() {
         assert_ne!(code, 0);
         assert!(err.contains("refusing to erase"), "{err}");
         assert!(
-            matches!(log.lock().unwrap().as_slice(), [Request::KeyringInfo { user }] if user == "tester")
+            matches!(log.lock().unwrap().as_slice(), [Request::KeyringMetadata { user }] if user == "tester")
         );
         let (code, out, err) =
             run(&mut sb.cmd(&["keyring", "forget", "--force", "--user", "tester"]));
@@ -3232,7 +3232,7 @@ fn wallet_forget_refuses_failed_or_unexpected_inspection_even_with_force() {
             .lock()
             .unwrap()
             .iter()
-            .all(|request| matches!(request, Request::KeyringInfo { .. })));
+            .all(|request| matches!(request, Request::KeyringMetadata { .. })));
     }
 }
 
@@ -3273,7 +3273,7 @@ fn wallet_forget_refuses_a_token_before_asking_or_sending_anything() {
     .unwrap();
     listener.set_nonblocking(true).unwrap();
     let log = serve(&sock(&sb), |request| match request {
-        Request::KeyringInfo { .. } => Response::KeyringInfo {
+        Request::KeyringMetadata { .. } => Response::KeyringInfo {
             armed: true,
             policy: None,
             pcrs: Vec::new(),
@@ -3282,7 +3282,7 @@ fn wallet_forget_refuses_a_token_before_asking_or_sending_anything() {
         },
         // Answered and logged, so the assertions below see any request
         // beyond the kind query.
-        _ => Response::Error("fixture: only KeyringInfo is expected".into()),
+        _ => Response::Error("fixture: only KeyringMetadata is expected".into()),
     });
     for (sent, args) in [
         (1, &["keyring", "forget", "--user", "tester"][..]),
@@ -3300,7 +3300,7 @@ fn wallet_forget_refuses_a_token_before_asking_or_sending_anything() {
         assert_eq!(log.len(), sent, "{args:?}: {log:?}");
         assert!(
             log.iter()
-                .all(|request| matches!(request, Request::KeyringInfo { .. })),
+                .all(|request| matches!(request, Request::KeyringMetadata { .. })),
             "{args:?}: {log:?}"
         );
     }
@@ -3318,7 +3318,7 @@ fn wallet_forget_requires_new_daemon_and_never_retries_legacy_delete() {
     ] {
         let sb = Sandbox::new("forget-old-daemon");
         let log = serve(&sock(&sb), move |request| match request {
-            Request::KeyringInfo { .. } => Response::KeyringInfo {
+            Request::KeyringMetadata { .. } => Response::KeyringInfo {
                 armed: true,
                 policy: None,
                 pcrs: Vec::new(),
@@ -3334,7 +3334,10 @@ fn wallet_forget_requires_new_daemon_and_never_retries_legacy_delete() {
         assert!(err.contains("newer irlumed"), "{err}");
         assert!(matches!(
             log.lock().unwrap().as_slice(),
-            [Request::KeyringInfo { .. }, Request::DisarmKeyring { .. }]
+            [
+                Request::KeyringMetadata { .. },
+                Request::DisarmKeyring { .. }
+            ]
         ));
     }
 }
@@ -3343,7 +3346,7 @@ fn wallet_forget_requires_new_daemon_and_never_retries_legacy_delete() {
 fn wallet_forget_stale_non_token_snapshot_cannot_bypass_daemon_refusal() {
     let sb = Sandbox::new("forget-stale-kind");
     let log = serve(&sock(&sb), |request| match request {
-        Request::KeyringInfo { .. } => Response::KeyringInfo {
+        Request::KeyringMetadata { .. } => Response::KeyringInfo {
             armed: true,
             policy: None,
             pcrs: Vec::new(),
@@ -3368,11 +3371,9 @@ fn keyring_success_paths_with_a_live_daemon() {
         Request::SealPassword { .. } => Response::PasswordSealed,
         Request::HasSealedPassword { .. } => Response::HasPassword(true),
         Request::DisarmKeyring { .. } => Response::PasswordForgotten,
-        // `forget` asks what is armed before erasing it, and refuses when it
-        // cannot tell: erasing a GNOME keyring token leaves the login keyring
-        // encrypted under a secret nothing can reproduce. This user has a
-        // password armed, which irlumed erases on `DisarmKeyring`.
-        Request::KeyringInfo { .. } => Response::KeyringInfo {
+        // `forget` asks what is armed before erasing it (via KeyringMetadata),
+        // and `status` asks KeyringInfo; both answer with the armed kind.
+        Request::KeyringMetadata { .. } | Request::KeyringInfo { .. } => Response::KeyringInfo {
             armed: true,
             policy: None,
             pcrs: Vec::new(),
@@ -4168,7 +4169,7 @@ fn keyring_arm_keeps_an_armed_token_where_oo7_provides_secrets() {
     sb.fake_tester_home_without_keyring();
     let log = serve(&sock(&sb), |req| match req {
         Request::SealPassword { .. } => Response::PasswordSealed,
-        Request::KeyringInfo { .. } => Response::KeyringInfo {
+        Request::KeyringMetadata { .. } => Response::KeyringInfo {
             armed: true,
             policy: None,
             pcrs: Vec::new(),
@@ -4201,6 +4202,10 @@ fn keyring_arm_keeps_an_armed_token_where_oo7_provides_secrets() {
     }
     assert_ne!(code, 0, "{out} {err}");
     assert_eq!(sent, None, "nothing may reach irlumed's seal");
+    assert!(
+        !out.contains("Enter this user's LOGIN password"),
+        "preflight refusal must happen before prompting for the password: {out}"
+    );
     for part in [
         "GNOME keyring token armed",
         "nothing was changed",
@@ -6753,7 +6758,14 @@ fn a_flag_with_no_value_is_refused_before_anything_is_destroyed() {
     let destructive: &[&[&str]] = &[
         &["enroll", "--reset", "--user"],
         &["recovery", "forget", "--user"],
+        &["recovery", "forget", "--user="],
+        &["recovery", "forget", "--usr", "bob"],
         &["keyring", "forget", "--user"],
+        &["keyring", "forget", "--user="],
+        &["keyring", "forget", "--usr", "bob"],
+        &["reseal", "--user"],
+        &["reseal", "--user="],
+        &["reseal", "--usr", "bob"],
         &["profiles", "delete", "--profile", "P", "--user"],
         &["profiles", "forget-model", "shipped", "--user"],
         &["profiles", "delete", "--profile", "P", "--scan"],
@@ -6762,8 +6774,8 @@ fn a_flag_with_no_value_is_refused_before_anything_is_destroyed() {
         let (code, _, err) = run(sb.cmd(argv).env("SUDO_USER", "victim"));
         assert_eq!(code, 2, "`{}` must be a usage error: {err}", argv.join(" "));
         assert!(
-            err.contains("requires a"),
-            "`{}` must say what is missing: {err}",
+            err.contains("requires a") || err.contains("unknown option"),
+            "`{}` must say what is wrong: {err}",
             argv.join(" ")
         );
     }

@@ -740,15 +740,55 @@ fn diag_reports_both_seals_from_daemon_when_envelopes_are_unreadable() {
             tpm_present: true,
             key_present: false,
         },
+        Request::ListProfiles { .. } => Response::Enrollment {
+            backend_generation: None,
+            profiles: one_profile(),
+            require_eyes_open: false,
+            closure_calibrated: false,
+            ir_ratio_calibrated: false,
+            camera_groups: Vec::new(),
+            camera_store_error: None,
+            primary_camera: None,
+        },
         _ => Response::Error("unexpected request".into()),
     });
     let (code, out, _) = run(&mut sb2.cmd(&["diag", "--user", "tester"]), "diag");
     assert_eq!(code, 0);
     assert!(out.contains("keyring seal  : not armed"), "{out}");
     assert!(
-        out.contains("template seal : not present (templates are plaintext at rest)"),
+        out.contains("template seal : not present (plaintext templates at rest"),
         "{out}"
     );
+
+    let sb3 = Sandbox::new("diagempty");
+    serve(&sb3.sock(), |request| match request {
+        Request::HasSealedPassword { .. } => Response::HasPassword(false),
+        Request::RecoveryStatus { .. } => Response::RecoveryStatus {
+            encrypted: false,
+            recovery_set: false,
+            tpm_present: true,
+            key_present: false,
+        },
+        Request::ListProfiles { .. } => Response::Enrollment {
+            backend_generation: None,
+            profiles: Vec::new(),
+            require_eyes_open: false,
+            closure_calibrated: false,
+            ir_ratio_calibrated: false,
+            camera_groups: Vec::new(),
+            camera_store_error: None,
+            primary_camera: None,
+        },
+        _ => Response::Error("unexpected request".into()),
+    });
+    let (code, out, _) = run(&mut sb3.cmd(&["diag", "--user", "tester"]), "diag");
+    assert_eq!(code, 0);
+    assert!(out.contains("keyring seal  : not armed"), "{out}");
+    assert!(
+        out.contains("template seal : not present (no enrollment stored yet"),
+        "{out}"
+    );
+    assert!(!out.contains("plaintext"), "{out}");
 }
 
 #[test]

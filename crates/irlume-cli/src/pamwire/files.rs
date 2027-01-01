@@ -609,20 +609,11 @@ pub(crate) const UNREADABLE: &str = "unreadable";
 /// general-purpose write-anywhere-as-root primitive whose only gate was a
 /// directory mode. Any future way to plant a record would then be total.
 ///
-/// So the paths are checked against the surfaces irlume wires, plus their
+/// So the paths are checked against the surfaces irlume wires (including every
+/// supported lock surface so a disable or rollback across a desktop transition
+/// can always manage and restore any previously wired lock stack), plus their
 /// `.pre-irlume` sidecars, and nothing else is restorable.
 pub(crate) fn is_managed_path(path: &str) -> bool {
-    is_managed_path_for(
-        irlume_common::platform::omarchy_present(),
-        std::path::Path::new("/etc/pam.d/cinnamon-screensaver").exists(),
-        path,
-    )
-}
-
-/// Testable core of [`is_managed_path`]. Includes every supported lock surface
-/// (KDE, Cinnamon, Omarchy) so a disable or rollback across a desktop
-/// transition can always manage and restore any previously wired lock stack.
-pub(crate) fn is_managed_path_for(_omarchy: bool, _cinnamon: bool, path: &str) -> bool {
     let bare = path.strip_suffix(BACKUP).unwrap_or(path);
     // Built from the same lists the wiring uses, so a surface added there is
     // restorable without anyone remembering to update a second list.

@@ -672,21 +672,44 @@ in
           # is inert, anything else is unproven.
           (
             if rendered == [ ] then
-              { ok = true; unsealOrder = 11000; unsealControl = "[success=1 default=ignore]"; landingEnable = false; landingOrder = 11000; }
+              { ok = true; unsealOrder = 11000; unsealControl = "sufficient"; landingEnable = false; landingOrder = 11000; }
             else
               reject "no pam_unix rule and no include/substack delegation to anchor the face line on"
           )
         else
           let
+            # Flat chains take `sufficient` (with `kr` in pamArgsLogin),
+            # matching include anchors: on a cold login with an armed login
+            # password, pam_irlume sets PAM_AUTHTOK and returns IGNORE so
+            # pam_unix and keyring rules below run; without a sealed login
+            # password (or on a warm unlock), pam_irlume returns SUCCESS and
+            # grants outright instead of jumping past one rule onto pam_deny.
+            # Because `sufficient` returns at the face line, reject any fatal
+            # password/deny rule above firstUnix (empty-Enter arm would fail)
+            # and validate everything from firstUnix onward with scanStack so
+            # no policy gate, extended control, non-password/keyring module,
+            # or unconditional denial is bypassed.
+            up = lib.filter (r: r.order < firstUnix.order) others;
+            tail = lib.filter (r: r.order >= firstUnix.order) others;
+            fatalResult = fatalAbove { inherit innerOf; seen = [ ]; rules = up; };
+            tailResult = scanStack { inherit innerOf; seen = [ ]; rules = tail; };
             before = slotBefore { rendered = rendered; anchor = firstUnix; };
           in
-          if before ? bad then
+          if fatalResult ? fatal then
+            reject "the ${norm fatalResult.fatal.control} rule '${fatalResult.fatal.name}' runs before '${firstUnix.name}', so an empty-Enter face grant can never complete"
+          else if fatalResult ? unproven then
+            reject "a delegation above '${firstUnix.name}' cannot be inspected: ${fatalResult.unproven}"
+          else if tailResult ? gate then
+            reject "the ${norm tailResult.gate.control} rule '${tailResult.gate.name}' sits at or after '${firstUnix.name}', and the sufficient form returns at the face line, so a face login would bypass it"
+          else if tailResult ? unproven then
+            reject "the flat chain from '${firstUnix.name}' onward cannot be proven safe: ${tailResult.unproven}"
+          else if before ? bad then
             reject before.bad
           else
             {
               ok = true;
               unsealOrder = before.slot;
-              unsealControl = "[success=1 default=ignore]";
+              unsealControl = "sufficient";
               landingEnable = false;
               landingOrder = 11000;
             };

@@ -80,7 +80,7 @@ sudo irlume keyring arm
 
 The module classifies named PAM services automatically:
 
-- **Login greeters (`sddm`, `gdm-password`, `greetd`, `ly`, `login`):** Receive `[success=1 default=ignore]` (plus the `kr` keyring-continue argument) so face success skips the password prompt while still letting `pam_kwallet` or `pam_gnome_keyring` and `pam_unix` run with the unsealed token.
+- **Login greeters (`sddm`, `gdm-password`, `greetd`, `ly`, `login`):** Receive the `kr` keyring-continue argument so cold face login lets `pam_kwallet` or `pam_gnome_keyring` and `pam_unix` run with the unsealed login password when one is armed, and grants outright when none is armed. `substack` greeters (such as current nixpkgs SDDM) use `[success=1 default=ignore]` with a `pam_permit.so` landing; flat chains and `include` stacks use `sufficient` with no landing.
 - **Lock screens (`kde`, `swaylock`, `hyprlock`, `gtklock`, `waylock`):** Receive `sufficient` without `kr`, because the wallet is already open and verify-only unlock stacks grant outright.
 
 Unrecognized service names default to `"login"`. Override explicitly when needed:
@@ -94,7 +94,7 @@ services.irlume.pam.services.my-custom-locker.profile = "lock";
 The module derives rule placement from the rendered PAM stack and refuses at Nix evaluation time whenever a jump cannot be proven safe:
 
 - **`substack` greeters (such as current nixpkgs SDDM `substack login`):** Places the face line directly before the recognized password substack, with a `pam_permit.so` landing directly after it. Empty Enter triggers face; face success jumps over the substack onto `pam_permit.so`. A failed password still fails the required substack.
-- **Flat chains:** Places the face line directly before prompting `pam_unix` (no landing), so a jump skips the prompt while keyring modules and `try_first_pass` `pam_unix` still see the unsealed token. (A flat chain with only one `pam_unix` and no keyring/second-unix rule cannot complete a greeter grant and falls back to password.)
+- **Flat chains:** Places a `sufficient` face line (with `kr` and no landing) directly before the first `pam_unix` rule, running the same pre-anchor and post-anchor safety checks used for `include` stacks. When a login password is armed on a cold login, `kr` returns `PAM_IGNORE` so `pam_unix` and keyring modules below receive `PAM_AUTHTOK`; when no login password is armed, `sufficient` grants outright instead of falling through to `pam_deny`.
 - **`include` password stacks:** Uses `sufficient` with no jump or landing, because `libpam` expands `include` inline.
 - **Cold-login `kr` handoff:** Every greeter face line includes `kr`. On a cold login where face match placed the password in `PAM_AUTHTOK`, `pam_irlume` returns `PAM_IGNORE` instead of `PAM_SUCCESS` so neither delegation form skips the password stack, allowing `pam_unix` and `kwallet`/`gnome-keyring` inside the stack to unlock the wallet.
 
@@ -103,7 +103,7 @@ Evaluation refuses unsafe stacks rather than emitting broken PAM files:
 - Ambiguous delegations (must resolve exactly one known password stack) or conflicting order slots.
 - Numeric jumps in the outer chain or inside an `include` expansion (`substack` internal jumps remain safe because substacks are atomic).
 - Required gates (such as `pam_nologin` or `pam_faillock`), non-password/non-keyring/non-deny modules inside the skipped stack, or a `pam_unix`/`pam_deny` above the anchor.
-- For `include` anchors, any `required`/`requisite` rule after the anchor (which `sufficient` would bypass).
+- For `include` anchors and flat chains, any bypassed gate, extended control, non-password/keyring/deny module, or unconditional denial after the anchor (which `sufficient` would bypass).
 - Unresolvable, cyclic, or `text`-overridden delegated services, extended controls, or a `substack` anchor with no required rule.
 
 Control keywords are compared case-insensitively with whitespace trimmed, matching `libpam`.

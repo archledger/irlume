@@ -222,6 +222,97 @@ pub(crate) fn read_password(prompt: &str) -> Result<zeroize::Zeroizing<String>, 
     }
 }
 
+/// Validate argv for commands that accept only `--user <name>` (or
+/// `--user=<name>`) and optionally a single subcommand and `--force`.
+/// Rejects mistyped flags (such as `--usr bob`), empty `--user=` / `--user ""`,
+/// dangling `--user`, and stray positionals before any destructive action can
+/// fall back to the invoking account.
+pub(crate) fn validate_user_only_args(
+    args: &[String],
+    cmd: &str,
+    sub: Option<&str>,
+    allow_force: bool,
+) -> Result<(), String> {
+    let mut i = usize::from(args.first().map(String::as_str) == Some(cmd));
+    let mut saw_sub = false;
+    let mut saw_user = false;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--user" {
+            if saw_user {
+                return Err(format!("{cmd}: duplicate --user option"));
+            }
+            match args.get(i + 1).map(String::as_str) {
+                None => return Err(format!("{cmd}: --user requires a username")),
+                Some("") => return Err(format!("{cmd}: --user requires a non-empty username")),
+                Some(val) if val.starts_with('-') => {
+                    return Err(format!(
+                        "{cmd}: --user requires a username (got option '{val}')"
+                    ));
+                }
+                Some(_) => {
+                    saw_user = true;
+                    i += 2;
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--user=") {
+            if saw_user {
+                return Err(format!("{cmd}: duplicate --user option"));
+            }
+            if val.is_empty() {
+                return Err(format!("{cmd}: --user requires a non-empty username"));
+            }
+            if val.starts_with('-') {
+                return Err(format!(
+                    "{cmd}: --user requires a username (got option '{val}')"
+                ));
+            }
+            saw_user = true;
+            i += 1;
+        } else if allow_force && arg == "--force" {
+            i += 1;
+        } else if !saw_sub && sub.is_some_and(|s| arg == s) {
+            saw_sub = true;
+            i += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!("{cmd}: unknown option '{arg}'"));
+        } else {
+            return Err(format!("{cmd}: unexpected argument '{arg}'"));
+        }
+    }
+    Ok(())
+}
+
+/// Query envelope-only `Request::KeyringMetadata` (no TPM PCR replay), falling
+/// back to legacy `Request::KeyringInfo` only on an exact legacy `"bad request"`
+/// or `"no such request"` reply. Returns `(reply, from_metadata)`.
+pub(crate) fn keyring_metadata_with(
+    user: &str,
+    mut ask: impl FnMut(&irlume_common::Request) -> Result<irlume_common::Response, String>,
+) -> (Result<irlume_common::Response, String>, bool) {
+    let reply = ask(&irlume_common::Request::KeyringMetadata {
+        user: user.to_string(),
+    });
+    match &reply {
+        Ok(irlume_common::Response::Error(msg))
+            if msg == "bad request" || msg == "no such request" =>
+        {
+            (
+                ask(&irlume_common::Request::KeyringInfo {
+                    user: user.to_string(),
+                }),
+                false,
+            )
+        }
+        _ => (reply, true),
+    }
+}
+
+/// [`keyring_metadata_with`] over the live daemon socket.
+pub(crate) fn query_keyring_metadata(user: &str) -> Result<irlume_common::Response, String> {
+    keyring_metadata_with(user, daemon_request).0
+}
+
 /// Ask irlumed to disarm `user`'s keyring unlock. `DisarmKeyring` is the only
 /// request sent: an irlumed that does not know it answers `bad request`, which
 /// is reported without sending `ForgetPassword` in its place.
@@ -310,7 +401,7 @@ pub(crate) fn keyring_drift_remedy_short(
     use irlume_common::KeyringSecretKind as K;
     match kind {
         Some(K::LoginPassword | K::KdeWalletKey) => {
-            "run `sudo irlume reseal` or `irlume keyring arm` after checking docs/user/KEYRING.md"
+            "run `irlume reseal` or `irlume keyring arm` after checking docs/user/KEYRING.md"
         }
         Some(K::GnomeKeyringToken) => {
             "sign in once with your typed password at the wired login screen to re-bind; keep the existing token envelope"
@@ -379,14 +470,14 @@ fn format_armed_keyring_status(
             let drift_remedy = match kind {
                 Some(K::LoginPassword | K::KdeWalletKey) => {
                     "[keyring] PCR DRIFT detected: TPM PCRs changed since sealing, so automatic \
-                     wallet unlock may fail until re-bound. Run `sudo irlume reseal` (or re-arm \
+                     wallet unlock may fail until re-bound. Run `irlume reseal` (or re-arm \
                      with `irlume keyring arm`); see docs/user/KEYRING.md."
                 }
                 Some(K::GnomeKeyringToken) => {
                     "[keyring] PCR DRIFT detected: TPM PCRs changed since sealing, so automatic \
                      keyring unlock may fail until re-bound. Sign in once with your typed password \
                      at the wired login screen so the token re-binds from its password wrap \
-                     (`sudo irlume reseal` does not re-bind token arms; keep the token envelope; \
+                     (`irlume reseal` does not re-bind token arms; keep the token envelope; \
                      see docs/user/KEYRING.md)."
                 }
                 None => {
@@ -450,12 +541,28 @@ fn format_armed_keyring_status(
 /// that lets a face login unlock the GNOME-keyring / KWallet. Talks to `irlumed`
 /// over the socket (the daemon owns the TPM + the root-only sealed store).
 pub(crate) fn keyring(sub: Option<&str>, args: &[String]) -> std::process::ExitCode {
+    let Some(sub @ ("arm" | "status" | "forget")) = sub else {
+        eprintln!(
+            "usage: irlume keyring <arm|status|forget> [--user U]\n\n\
+             \x20 arm      seal a secret so a login opens your wallet; what is\n\
+             \x20          sealed depends on the wallet you run\n\
+             \x20 status   whether a secret is armed, and which kind\n\
+             \x20 forget   erase a sealed login password or KDE wallet key; a GNOME\n\
+             \x20          keyring token stays armed (token disarm is currently\n\
+             \x20          unavailable), with or without --force"
+        );
+        return std::process::ExitCode::from(2);
+    };
+    if let Err(err) = validate_user_only_args(args, "keyring", Some(sub), sub == "forget") {
+        eprintln!("[keyring] {err}");
+        return std::process::ExitCode::from(2);
+    }
     let user = user_arg(args);
     match sub {
-        Some("arm") => {
-            // Before the password prompt: on NixOS an account that has or
-            // would get a kind other than the login password is refused
-            // without asking for anything.
+        "arm" => {
+            // Run every local preflight refusal before prompting for the login
+            // password twice: NixOS kind constraints, KDE wallet salt lookup,
+            // oo7 Secret Service hint, and GNOME token delivery / session check.
             let seal = match crate::nixos::seal_kind(&user) {
                 Ok(seal) => seal,
                 Err(refusal) => {
@@ -463,6 +570,38 @@ pub(crate) fn keyring(sub: Option<&str>, args: &[String]) -> std::process::ExitC
                     return std::process::ExitCode::FAILURE;
                 }
             };
+            let (kind, wallet_salt) = match seal.request_fields(&user) {
+                Ok(fields) => fields,
+                Err(e) => {
+                    eprintln!("[keyring] arm failed: {e}");
+                    return std::process::ExitCode::FAILURE;
+                }
+            };
+            // On NixOS the module's rules decide (a login password).
+            // Elsewhere the daemon judges from what the user has, unless oo7
+            // runs this session's Secret Service (it takes the login
+            // password); an armed GNOME keyring token stops the arm there
+            // before anything is prompted or sent.
+            let kind = match kind {
+                Some(kind) => Some(kind),
+                None => match crate::secrets::arm_kind_hint(&user, wallet_salt.as_ref()) {
+                    Ok(kind) => kind,
+                    Err(e) => {
+                        eprintln!("[keyring] arm failed: {e}");
+                        return std::process::ExitCode::FAILURE;
+                    }
+                },
+            };
+            // Where the daemon judges, it may mint a GNOME keyring token, so
+            // a session that could never deliver one stops the arm before
+            // prompting or sealing, and nothing armed is replaced. A requested
+            // login password mints no token and skips this check.
+            if kind.is_none() {
+                if let Some(why) = gkr_session::token_arm_refusal(&user, wallet_salt.as_ref()) {
+                    eprintln!("[keyring] not armed: {why}. Nothing was changed.");
+                    return std::process::ExitCode::FAILURE;
+                }
+            }
             let what = match seal {
                 crate::nixos::SealKind::DaemonDecides => {
                     "Depending on the wallet you run, what gets sealed is the password \
@@ -480,81 +619,27 @@ pub(crate) fn keyring(sub: Option<&str>, args: &[String]) -> std::process::ExitC
                 "[keyring] Arming face-driven keyring unlock for '{user}'.\n\
                  Enter this user's LOGIN password. {what}"
             );
-            // No-echo prompt on a real terminal; fall back to a plain stdin line
-            // when piped (scripts / tests), where /dev/tty isn't available.
-            // Every branch keeps the login password inside `Zeroizing` for its
-            // whole life, matching the TUI's `Pending::KeyringPw`: this is the
-            // user's real login password, and a plain `String` copy of it would
-            // sit in swappable heap until the process exits.
-            let pw = if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                let first = match read_password("Login password: ") {
-                    Ok(p) => p,
-                    Err(e) => {
-                        eprintln!("[keyring] {e}");
-                        return std::process::ExitCode::FAILURE;
-                    }
-                };
-                // Confirm to catch typos: a mistyped seal silently fails to
-                // unlock the wallet at the next face login (key mismatch).
-                let confirm = match read_password("Confirm login password: ") {
-                    Ok(p) => p,
-                    Err(e) => {
-                        eprintln!("[keyring] {e}");
-                        return std::process::ExitCode::FAILURE;
-                    }
-                };
-                if first != confirm {
+            let pw = match crate::commands::prompt_login_password_checked() {
+                Ok(pw) => pw,
+                Err(crate::commands::PasswordPromptError::Read(e)) => {
+                    eprintln!("[keyring] {e}");
+                    return std::process::ExitCode::FAILURE;
+                }
+                Err(crate::commands::PasswordPromptError::Mismatch) => {
                     eprintln!("[keyring] passwords do not match; aborted (nothing sealed).");
                     return std::process::ExitCode::from(2);
                 }
-                first
-            } else {
-                match read_password("Login password: ") {
-                    Ok(p) => p,
-                    Err(e) => {
-                        eprintln!("[keyring] {e}");
-                        return std::process::ExitCode::FAILURE;
-                    }
+                Err(crate::commands::PasswordPromptError::Empty) => {
+                    eprintln!("[keyring] empty password; aborted");
+                    return std::process::ExitCode::from(2);
                 }
             };
-            if pw.is_empty() {
-                eprintln!("[keyring] empty password; aborted");
-                return std::process::ExitCode::from(2);
-            }
-            let (kind, wallet_salt) = match seal.request_fields(&user) {
-                Ok(fields) => fields,
-                Err(e) => {
-                    eprintln!("[keyring] arm failed: {e}");
-                    return std::process::ExitCode::FAILURE;
-                }
-            };
-            // On NixOS the module's rules decide (a login password).
-            // Elsewhere the daemon judges from what the user has, unless oo7
-            // runs this session's Secret Service (it takes the login
-            // password); an armed GNOME keyring token stops the arm there
-            // before anything is sent.
-            let kind = match kind {
-                Some(kind) => Ok(Some(kind)),
-                None => crate::secrets::arm_kind_hint(&user, wallet_salt.as_ref()),
-            };
-            // Where the daemon judges, it may mint a GNOME keyring token, so
-            // a session that could never deliver one stops the arm before
-            // sealing, and nothing armed is replaced. A requested login
-            // password mints no token and skips this check.
-            if matches!(kind, Ok(None)) {
-                if let Some(why) = gkr_session::token_arm_refusal(&user, wallet_salt.as_ref()) {
-                    eprintln!("[keyring] not armed: {why}. Nothing was changed.");
-                    return std::process::ExitCode::FAILURE;
-                }
-            }
-            let reply = kind.and_then(|kind| {
-                daemon_request(&irlume_common::Request::SealPassword {
-                    kind,
-                    user: user.clone(),
-                    password: irlume_common::SecretBytes::new(pw.as_bytes().to_vec()),
-                    wallet_salt,
-                    wallet_salt_checked: true,
-                })
+            let reply = daemon_request(&irlume_common::Request::SealPassword {
+                kind,
+                user: user.clone(),
+                password: irlume_common::SecretBytes::new(pw.as_bytes().to_vec()),
+                wallet_salt,
+                wallet_salt_checked: true,
             });
             match reply {
                 Ok(irlume_common::Response::PasswordSealed) => {
@@ -605,7 +690,7 @@ pub(crate) fn keyring(sub: Option<&str>, args: &[String]) -> std::process::ExitC
                 }
             }
         }
-        Some("status") => match query_keyring_status_with(&user, daemon_request) {
+        "status" => match query_keyring_status_with(&user, daemon_request) {
             Ok((lines, is_token)) => {
                 for line in lines {
                     println!("{line}");
@@ -620,12 +705,13 @@ pub(crate) fn keyring(sub: Option<&str>, args: &[String]) -> std::process::ExitC
                 std::process::ExitCode::FAILURE
             }
         },
-        Some("forget") => {
+        "forget" => {
             // irlumed decides a disarm on the envelope it holds at that
             // moment (`DisarmKeyring`) and keeps a GNOME keyring token. A
-            // token is refused here on the read-only `KeyringInfo` reply,
-            // with no prompt and no disarm request; `--force` changes
-            // nothing.
+            // token is refused here on the envelope-only `KeyringMetadata`
+            // reply (falling back to legacy `KeyringInfo` only on exact legacy
+            // unknown-request errors), with no prompt and no disarm request;
+            // `--force` changes nothing.
             //
             // Three outcomes, not two. "Armed with something we could not
             // identify" must not collapse into "not a token": a daemon from
@@ -633,30 +719,27 @@ pub(crate) fn keyring(sub: Option<&str>, args: &[String]) -> std::process::ExitC
             // an error, and deleting a token envelope on either reading leaves
             // the login keyring encrypted under a secret nothing can
             // reproduce. Unknown therefore always refuses.
-            let (token_armed, unknown) =
-                match daemon_request(&irlume_common::Request::KeyringInfo { user: user.clone() }) {
-                    Ok(irlume_common::Response::KeyringInfo { armed: false, .. }) => (false, false),
-                    Ok(irlume_common::Response::KeyringInfo { kind: Some(k), .. }) => (
-                        k == irlume_common::KeyringSecretKind::GnomeKeyringToken,
-                        false,
-                    ),
-                    // Armed, and the daemon could not say what with: an older
-                    // daemon, or an envelope it failed to parse. This is the
-                    // dangerous reading, so refuse.
-                    Ok(irlume_common::Response::KeyringInfo { kind: None, .. }) => (false, true),
-                    // A failed inspection is not permission to erase: a transient
-                    // failure can be followed by a successful destructive request.
-                    Ok(irlume_common::Response::Error(error)) | Err(error) => {
-                        eprintln!("[keyring] forget failed: {error} (sealed secret inspection)");
-                        (false, true)
-                    }
-                    _ => {
-                        eprintln!(
-                            "[keyring] unexpected response while inspecting the sealed secret"
-                        );
-                        (false, true)
-                    }
-                };
+            let (token_armed, unknown) = match query_keyring_metadata(&user) {
+                Ok(irlume_common::Response::KeyringInfo { armed: false, .. }) => (false, false),
+                Ok(irlume_common::Response::KeyringInfo { kind: Some(k), .. }) => (
+                    k == irlume_common::KeyringSecretKind::GnomeKeyringToken,
+                    false,
+                ),
+                // Armed, and the daemon could not say what with: an older
+                // daemon, or an envelope it failed to parse. This is the
+                // dangerous reading, so refuse.
+                Ok(irlume_common::Response::KeyringInfo { kind: None, .. }) => (false, true),
+                // A failed inspection is not permission to erase: a transient
+                // failure can be followed by a successful destructive request.
+                Ok(irlume_common::Response::Error(error)) | Err(error) => {
+                    eprintln!("[keyring] forget failed: {error} (sealed secret inspection)");
+                    (false, true)
+                }
+                _ => {
+                    eprintln!("[keyring] unexpected response while inspecting the sealed secret");
+                    (false, true)
+                }
+            };
             if unknown {
                 eprintln!(
                     "[keyring] cannot tell what '{user}' has armed, so refusing to erase it: \
@@ -692,18 +775,7 @@ pub(crate) fn keyring(sub: Option<&str>, args: &[String]) -> std::process::ExitC
                 }
             }
         }
-        _ => {
-            eprintln!(
-                "usage: irlume keyring <arm|status|forget> [--user U]\n\n\
-                 \x20 arm      seal a secret so a login opens your wallet; what is\n\
-                 \x20          sealed depends on the wallet you run\n\
-                 \x20 status   whether a secret is armed, and which kind\n\
-                 \x20 forget   erase a sealed login password or KDE wallet key; a GNOME\n\
-                 \x20          keyring token stays armed (token disarm is currently\n\
-                 \x20          unavailable), with or without --force"
-            );
-            std::process::ExitCode::from(2)
-        }
+        _ => unreachable!(),
     }
 }
 
@@ -790,7 +862,8 @@ mod keyring_status_tests {
             match kind {
                 Some(K::LoginPassword | K::KdeWalletKey) => {
                     assert!(
-                        drifted.contains("sudo irlume reseal")
+                        drifted.contains("`irlume reseal`")
+                            && !drifted.contains("sudo irlume reseal")
                             && drifted.contains("docs/user/KEYRING.md"),
                         "kind={kind:?}: {drifted}"
                     );
@@ -867,7 +940,8 @@ mod keyring_status_tests {
             match kind {
                 Some(K::LoginPassword | K::KdeWalletKey) => {
                     assert!(
-                        drifted.contains("sudo irlume reseal")
+                        drifted.contains("`irlume reseal`")
+                            && !drifted.contains("sudo irlume reseal")
                             && drifted.contains("irlume keyring arm"),
                         "{drifted}"
                     );
@@ -960,5 +1034,204 @@ mod keyring_status_tests {
             assert!(result.is_err(), "expected failure for {reply:?}");
             assert_eq!(calls, 1, "must not fall back on {reply:?}");
         }
+    }
+
+    #[test]
+    fn destructive_verbs_reject_unknown_flags_and_empty_user_value() {
+        use super::validate_user_only_args;
+        let argv = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        // Valid invocations pass.
+        assert!(validate_user_only_args(
+            &argv(&["keyring", "forget", "--user", "bob"]),
+            "keyring",
+            Some("forget"),
+            true
+        )
+        .is_ok());
+        assert!(validate_user_only_args(
+            &argv(&["keyring", "forget", "--user=bob", "--force"]),
+            "keyring",
+            Some("forget"),
+            true
+        )
+        .is_ok());
+        assert!(validate_user_only_args(
+            &argv(&["recovery", "forget", "--user", "bob"]),
+            "recovery",
+            Some("forget"),
+            false
+        )
+        .is_ok());
+        assert!(
+            validate_user_only_args(&argv(&["reseal", "--user=bob"]), "reseal", None, false)
+                .is_ok()
+        );
+
+        // Mistyped flags (`--usr bob`), empty `--user=`, empty `--user ""`,
+        // dangling `--user`, disallowed `--force`, and stray positionals fail.
+        for (args, cmd, sub, allow_force) in [
+            (
+                argv(&["keyring", "forget", "--usr", "bob"]),
+                "keyring",
+                Some("forget"),
+                true,
+            ),
+            (
+                argv(&["keyring", "forget", "--user="]),
+                "keyring",
+                Some("forget"),
+                true,
+            ),
+            (
+                argv(&["keyring", "forget", "--user", ""]),
+                "keyring",
+                Some("forget"),
+                true,
+            ),
+            (
+                argv(&["keyring", "forget", "--user"]),
+                "keyring",
+                Some("forget"),
+                true,
+            ),
+            (
+                argv(&["keyring", "forget", "bob"]),
+                "keyring",
+                Some("forget"),
+                true,
+            ),
+            (
+                argv(&["keyring", "arm", "--force"]),
+                "keyring",
+                Some("arm"),
+                false,
+            ),
+            (
+                argv(&["recovery", "forget", "--usr", "bob"]),
+                "recovery",
+                Some("forget"),
+                false,
+            ),
+            (
+                argv(&["recovery", "forget", "--user="]),
+                "recovery",
+                Some("forget"),
+                false,
+            ),
+            (
+                argv(&["recovery", "forget", "--force"]),
+                "recovery",
+                Some("forget"),
+                false,
+            ),
+            (argv(&["reseal", "--usr", "bob"]), "reseal", None, false),
+            (argv(&["reseal", "--user="]), "reseal", None, false),
+            (argv(&["reseal", "--force"]), "reseal", None, false),
+            (
+                argv(&["keyring", "forget", "--user", "alice", "--user", "bob"]),
+                "keyring",
+                Some("forget"),
+                true,
+            ),
+            (
+                argv(&["keyring", "forget", "--user=alice", "--user", "bob"]),
+                "keyring",
+                Some("forget"),
+                true,
+            ),
+            (
+                argv(&["recovery", "forget", "--user", "alice", "--user=bob"]),
+                "recovery",
+                Some("forget"),
+                false,
+            ),
+            (
+                argv(&["keyring", "forget", "--user=-bob"]),
+                "keyring",
+                Some("forget"),
+                true,
+            ),
+            (argv(&["reseal", "--user=-bob"]), "reseal", None, false),
+        ] {
+            assert!(
+                validate_user_only_args(&args, cmd, sub, allow_force).is_err(),
+                "must reject {args:?}"
+            );
+        }
+
+        // Direct handler exit code must be 2 without contacting a daemon.
+        assert_eq!(
+            super::keyring(
+                Some("forget"),
+                &argv(&["keyring", "forget", "--usr", "bob"])
+            ),
+            std::process::ExitCode::from(2)
+        );
+        assert_eq!(
+            super::keyring(Some("forget"), &argv(&["keyring", "forget", "--user="])),
+            std::process::ExitCode::from(2)
+        );
+        assert_eq!(
+            crate::recovery::run(
+                Some("forget"),
+                &argv(&["recovery", "forget", "--usr", "bob"])
+            ),
+            std::process::ExitCode::from(2)
+        );
+        assert_eq!(
+            crate::recovery::run(Some("forget"), &argv(&["recovery", "forget", "--user="])),
+            std::process::ExitCode::from(2)
+        );
+        assert_eq!(
+            crate::commands::reseal(&argv(&["reseal", "--usr", "bob"])),
+            std::process::ExitCode::from(2)
+        );
+        assert_eq!(
+            crate::commands::reseal(&argv(&["reseal", "--user="])),
+            std::process::ExitCode::from(2)
+        );
+    }
+
+    #[test]
+    fn keyring_metadata_falls_back_only_on_exact_legacy_errors() {
+        use super::keyring_metadata_with;
+        for legacy in ["bad request", "no such request"] {
+            let mut seen = Vec::new();
+            let (reply, from_metadata) = keyring_metadata_with("alice", |req| {
+                seen.push(match req {
+                    Request::KeyringMetadata { .. } => "KeyringMetadata",
+                    Request::KeyringInfo { .. } => "KeyringInfo",
+                    _ => "other",
+                });
+                match req {
+                    Request::KeyringMetadata { .. } => Ok(Response::Error(legacy.into())),
+                    Request::KeyringInfo { .. } => Ok(Response::KeyringInfo {
+                        armed: true,
+                        policy: None,
+                        pcrs: Vec::new(),
+                        drifted: None,
+                        kind: Some(K::LoginPassword),
+                    }),
+                    _ => unreachable!(),
+                }
+            });
+            assert_eq!(seen, vec!["KeyringMetadata", "KeyringInfo"]);
+            assert!(!from_metadata);
+            assert!(matches!(
+                reply,
+                Ok(Response::KeyringInfo { armed: true, .. })
+            ));
+        }
+
+        // Non-legacy errors must not fall back to TPM-replaying KeyringInfo.
+        let mut calls = 0usize;
+        let (reply, from_metadata) = keyring_metadata_with("alice", |_| {
+            calls += 1;
+            Ok(Response::Error("daemon busy".into()))
+        });
+        assert_eq!(calls, 1);
+        assert!(from_metadata);
+        assert!(matches!(reply, Ok(Response::Error(ref e)) if e == "daemon busy"));
     }
 }

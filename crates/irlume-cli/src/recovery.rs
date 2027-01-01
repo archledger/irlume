@@ -14,16 +14,25 @@ use std::process::ExitCode;
 use crate::daemon_request;
 
 pub fn run(sub: Option<&str>, args: &[String]) -> ExitCode {
+    let valid_sub = match sub {
+        None => None,
+        Some(s @ ("status" | "setup" | "restore" | "forget")) => Some(s),
+        _ => {
+            eprintln!("usage: irlume recovery <status|setup|restore|forget> [--user U]");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(err) = crate::validate_user_only_args(args, "recovery", valid_sub, false) {
+        eprintln!("[recovery] {err}");
+        return ExitCode::from(2);
+    }
     let user = crate::user_arg(args);
-    match sub {
+    match valid_sub {
         None | Some("status") => status(&user),
         Some("setup") => setup(&user),
         Some("restore") => restore(&user),
         Some("forget") => forget(&user),
-        _ => {
-            eprintln!("usage: irlume recovery <status|setup|restore|forget> [--user U]");
-            ExitCode::from(2)
-        }
+        _ => unreachable!(),
     }
 }
 
@@ -244,6 +253,78 @@ pub(crate) fn assess_template_recovery(
     }
 }
 
+/// Query the daemon for the number of enrolled profiles for `user`, returning
+/// `None` if the listing fails or the daemon cannot be reached. Shared by
+/// `recovery status` and `diag` so empty stores are never reported as
+/// "plaintext at rest".
+pub(crate) fn query_enrolled_profile_count(user: &str) -> Option<usize> {
+    match daemon_request(&Request::ListProfiles {
+        user: user.into(),
+        structured_errors: false,
+        handles: false,
+        report_backend_generation: false,
+    }) {
+        Ok(Response::Enrollment { profiles, .. }) => Some(profiles.len()),
+        _ => None,
+    }
+}
+
+fn format_status_lines(
+    user: &str,
+    encrypted: bool,
+    recovery_set: bool,
+    key_present: bool,
+    tpm_present: bool,
+    enrolled_profiles: Option<usize>,
+) -> Vec<String> {
+    let assessment = assess_template_recovery(
+        user,
+        encrypted,
+        recovery_set,
+        key_present,
+        tpm_present,
+        enrolled_profiles,
+    );
+    let mut lines = vec![
+        format!("[recovery] '{user}':"),
+        format!(
+            "  templates encrypted : {}",
+            match (encrypted, key_present) {
+                (true, true) => "yes ✓ (template key sealed in the TPM)".to_string(),
+                (true, false) => format!(
+                    "yes, but the TEMPLATE KEY IS GONE: {}",
+                    missing_key_advice(recovery_set)
+                ),
+                (false, _) => assessment.status_templates_line,
+            }
+        ),
+        format!(
+            "  recovery passphrase : {}",
+            if recovery_set {
+                "SET ✓".to_string()
+            } else {
+                assessment.status_recovery_line
+            }
+        ),
+        format!(
+            "  TPM present         : {}",
+            if tpm_present {
+                "yes"
+            } else {
+                "no (templates stay plaintext on this host)"
+            }
+        ),
+    ];
+    if encrypted && key_present && !recovery_set {
+        lines.push(
+            "  → no backstop: if the TPM seal breaks (dbx/firmware update, TPM clear, disk move),"
+                .to_string(),
+        );
+        lines.push("    you'd have to re-enroll. Set one now:  irlume recovery setup".to_string());
+    }
+    lines
+}
+
 fn status(user: &str) -> ExitCode {
     match daemon_request(&Request::RecoveryStatus { user: user.into() }) {
         Ok(Response::RecoveryStatus {
@@ -252,33 +333,18 @@ fn status(user: &str) -> ExitCode {
             tpm_present,
             key_present,
         }) => {
-            println!("[recovery] '{user}':");
-            println!(
-                "  templates encrypted : {}",
-                match (encrypted, key_present) {
-                    (true, true) => "yes ✓ (template key sealed in the TPM)".into(),
-                    (true, false) => format!(
-                        "yes, but the TEMPLATE KEY IS GONE: {}",
-                        missing_key_advice(recovery_set)
-                    ),
-                    (false, _) => "no (plaintext at rest)".to_string(),
-                }
-            );
-            println!(
-                "  recovery passphrase : {}",
-                if recovery_set { "SET ✓" } else { "not set" }
-            );
-            println!(
-                "  TPM present         : {}",
-                if tpm_present {
-                    "yes"
-                } else {
-                    "no (templates stay plaintext on this host)"
-                }
-            );
-            if encrypted && key_present && !recovery_set {
-                println!("  → no backstop: if the TPM seal breaks (dbx/firmware update, TPM clear, disk move),");
-                println!("    you'd have to re-enroll. Set one now:  irlume recovery setup");
+            let enrolled_profiles = (!encrypted)
+                .then(|| query_enrolled_profile_count(user))
+                .flatten();
+            for line in format_status_lines(
+                user,
+                encrypted,
+                recovery_set,
+                key_present,
+                tpm_present,
+                enrolled_profiles,
+            ) {
+                println!("{line}");
             }
             ExitCode::SUCCESS
         }
@@ -636,5 +702,26 @@ mod tests {
         }
         accepts_only_a_wiping_prompt(read_passphrase_confirmed);
         accepts_only_a_wiping_prompt_with_text(read_passphrase_once);
+    }
+
+    #[test]
+    fn recovery_status_does_not_report_empty_store_as_plaintext() {
+        let empty =
+            super::format_status_lines("alice", false, false, false, true, Some(0)).join("\n");
+        assert!(
+            !empty.contains("plaintext"),
+            "empty store must not claim plaintext at rest: {empty}"
+        );
+        assert!(
+            empty.contains("no enrollment stored yet"),
+            "empty store must report no enrollment yet: {empty}"
+        );
+
+        let plaintext =
+            super::format_status_lines("alice", false, false, false, true, Some(1)).join("\n");
+        assert!(
+            plaintext.contains("plaintext"),
+            "enrolled plaintext store must warn: {plaintext}"
+        );
     }
 }

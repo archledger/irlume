@@ -168,6 +168,15 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden CLI keyring, `pamwire`, NixOS PAM wiring, and uninstall guards:
+  verify `root_uid` trust boundaries and `O_PATH | O_NOFOLLOW` `(dev, ino, uid,
+  nlink)` invariants before unlinking sealed envelopes during
+  `irlume uninstall --keep-data` so unprivileged files cannot abort uninstall or
+  bypass token protection, sanitize uninstall diagnostics with `terminal_safe`,
+  harden `pamwire` `FpGreeter` inference and `/usr/etc/pam.d` fallback, fix
+  NixOS flat-chain `pam_irlume` ordering comments and tests, gate recovery
+  profile queries on unencrypted state, and update `irlume reseal` docs.
+
 - Harden greeter PAM inspection, LightDM view/mirror handling, autologin
   detection, and user docs: harden LightDM executable validation and atomic
   mirror-symlink promotion with inode-verified cleanup, expand `@include`,

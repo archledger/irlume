@@ -18,7 +18,7 @@ irlume logs --since "20 min ago"
 |---|---|
 | `irlumed: UnsealPassword: attempt for 'x'` | Greeter or lock screen requested a face login (camera starts). |
 | `irlumed: UnsealPassword: OK for 'x' (score 0.8800), <kind> unsealed` | Face matched and TPM released the secret (`login password`, `KDE wallet key`, or `GNOME keyring token`). |
-| `...face matched ... but TPM unseal FAILED` | Face matched, but TPM PCR drift kept the keyring locked. Run `irlume diag`, then `sudo irlume reseal`. |
+| `...face matched ... but TPM unseal FAILED` | Face matched, but TPM PCR drift kept the keyring locked. Run `irlume diag`, then `irlume reseal`. |
 | `irlumed: face auth 'x': no decision: <error>` | Attempt ended before a decision (camera, window, or engine error). Logged on convenience tier or under `IRLUME_LOG=debug`. |
 | `irlumed: face auth 'x': grant withdrawn at the completion boundary (<error>)` | Face matched, but the window expired, a binding check failed, or retry state could not be written before delivery (same suffix after `UnsealPassword: 'x':` at notice level). |
 | `irlumed: face auth 'x': refused by the retry accounting (<reason>)` | `too many recent face attempts` (cooldown or 50-request ceiling), `face retry state unavailable`, or `face retry state is busy` (temporary lock contention, not damaged files; see [Retry accounting](RETRY-ACCOUNTING.md)). Rate-limited to once a minute per account. |

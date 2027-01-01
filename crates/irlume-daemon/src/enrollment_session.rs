@@ -5,6 +5,7 @@
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,6 +16,11 @@ use irlume_core::storage::MAX_SCANS_PER_PROFILE;
 
 type FramingSlot = Arc<Mutex<Option<EnrollmentEvent>>>;
 
+struct SeatOwner {
+    uid: u32,
+    holds_active_seat: Box<dyn Fn(u32) -> Option<bool> + Send>,
+}
+
 // A partially written framing line must finish before the next wire line.
 // Keep room for all required events while it yields to a slow reader: each
 // capture stage can restart once, plus Started and at most two merge prompts.
@@ -24,6 +30,7 @@ pub(super) struct Worker {
     events: SyncSender<EnrollmentEvent>,
     decisions: Receiver<bool>,
     stop: super::arbiter::CancelToken,
+    revoked: Arc<AtomicBool>,
     deadline: Instant,
     framing: Option<FramingSlot>,
 }
@@ -31,6 +38,8 @@ pub(super) struct Worker {
 pub(super) struct Connection {
     events: Receiver<EnrollmentEvent>,
     decisions: SyncSender<bool>,
+    revoked: Arc<AtomicBool>,
+    seat_owner: Option<SeatOwner>,
     waiting: bool,
     input: Vec<u8>,
     framing: Option<FramingSlot>,
@@ -49,17 +58,21 @@ pub(super) fn channel_with_framing(
     let (events, read_events) = mpsc::sync_channel(if framing { GUIDED_EVENT_CAPACITY } else { 8 });
     let (decisions, read_decisions) = mpsc::sync_channel(1);
     let framing = framing.then(|| Arc::new(Mutex::new(None)));
+    let revoked = Arc::new(AtomicBool::new(false));
     (
         Worker {
             events,
             decisions: read_decisions,
             stop,
+            revoked: Arc::clone(&revoked),
             deadline: Instant::now() + super::WORKER_REPLY_TIMEOUT,
             framing: framing.clone(),
         },
         Connection {
             events: read_events,
             decisions,
+            revoked,
+            seat_owner: None,
             waiting: false,
             input: Vec::new(),
             framing,
@@ -85,7 +98,10 @@ impl Worker {
 
 impl EnrollmentObserver for Worker {
     fn check(&self) -> irlume_common::Result<()> {
-        if self.stop.stop_requested() || Instant::now() >= self.deadline {
+        if self.stop.stop_requested()
+            || self.revoked.load(Ordering::SeqCst)
+            || Instant::now() >= self.deadline
+        {
             Err(stopped())
         } else {
             Ok(())
@@ -134,9 +150,42 @@ impl EnrollmentObserver for Worker {
 }
 
 impl Connection {
+    pub(super) fn with_seat_owner(self, uid: u32) -> Self {
+        self.with_seat_check(uid, super::attempt_record::holds_an_active_seat)
+    }
+
+    pub(super) fn with_seat_check(
+        mut self,
+        uid: u32,
+        holds_active_seat: impl Fn(u32) -> Option<bool> + Send + 'static,
+    ) -> Self {
+        if uid != 0 {
+            self.seat_owner = Some(SeatOwner {
+                uid,
+                holds_active_seat: Box::new(holds_active_seat),
+            });
+        }
+        self
+    }
+
+    fn check_active_seat(&self) -> io::Result<()> {
+        let Some(owner) = &self.seat_owner else {
+            return Ok(());
+        };
+        if (owner.holds_active_seat)(owner.uid) == Some(true) {
+            return Ok(());
+        }
+        self.revoked.store(true, Ordering::SeqCst);
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "enrollment owner no longer holds an active local seat",
+        ))
+    }
+
     /// Only the connection thread writes to the socket. A slow reader cannot
     /// hold the camera worker in a write syscall.
     pub(super) fn pump(&mut self, stream: &UnixStream) -> io::Result<()> {
+        self.check_active_seat()?;
         self.pump_inner(stream, true)
     }
 
@@ -532,5 +581,47 @@ mod tests {
             .unwrap();
         assert!(connection.pump(&server).is_err());
         assert!(worker.decisions.try_recv().is_err());
+    }
+
+    #[test]
+    fn non_root_enrollment_session_is_revoked_when_owner_loses_active_seat() {
+        for lost_seat in [Some(false), None] {
+            let active = Arc::new(AtomicBool::new(true));
+            let seat_flag = Arc::clone(&active);
+            let (worker, connection) = channel(super::super::arbiter::CancelToken::new());
+            let mut connection = connection.with_seat_check(1000, move |uid| {
+                assert_eq!(uid, 1000);
+                if seat_flag.load(Ordering::SeqCst) {
+                    Some(true)
+                } else {
+                    lost_seat
+                }
+            });
+            let (server, _client) = UnixStream::pair().unwrap();
+            worker.started().unwrap();
+            connection.pump(&server).unwrap();
+            assert!(worker.check().is_ok());
+
+            active.store(false, Ordering::SeqCst);
+            let err = connection
+                .pump(&server)
+                .expect_err("off-seat enrollment owner must be revoked on pump");
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert!(
+                worker.check().is_err(),
+                "worker must stop immediately after seat revocation"
+            );
+            assert!(worker.progress(1, 5).is_err());
+        }
+    }
+
+    #[test]
+    fn root_enrollment_session_is_exempt_from_seat_revocation() {
+        let (worker, connection) = channel(super::super::arbiter::CancelToken::new());
+        let mut connection = connection.with_seat_check(0, |_| Some(false));
+        let (server, _client) = UnixStream::pair().unwrap();
+        worker.started().unwrap();
+        connection.pump(&server).unwrap();
+        assert!(worker.check().is_ok());
     }
 }

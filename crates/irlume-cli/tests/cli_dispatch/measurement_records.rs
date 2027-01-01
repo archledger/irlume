@@ -423,7 +423,6 @@ fn separate_verifications_do_not_reuse_the_output_directory() {
 fn explicit_export_resolves_symlinks_without_overwriting_existing_files() {
     let sb = Sandbox::new("measurement-export-paths");
     std::os::unix::fs::symlink(SHARED, sb.path("work/shared")).unwrap();
-    std::os::unix::fs::symlink("/tmp", sb.path("work/private-tmp")).unwrap();
     let result = invoke(
         &sb,
         &["camera-tune", "--emit-record", "shared/export.json"],
@@ -431,10 +430,27 @@ fn explicit_export_resolves_symlinks_without_overwriting_existing_files() {
         true,
     );
     assert_eq!(result.code, 0, "{}", result.error);
-    assert_eq!(
-        result.emitted,
-        Some(PathBuf::from("/var/lib/irlume/export.json"))
+    let staged = result
+        .emitted
+        .expect("TuneCaptureMode must receive a staged path");
+    assert!(
+        staged.starts_with(SHARED) && staged != PathBuf::from("/var/lib/irlume/export.json"),
+        "daemon must write into a private staging dir under {SHARED}, got {}",
+        staged.display()
     );
+    assert_eq!(result.parent_mode, Some(0o700));
+    assert!(!result.parent_remains, "staging dir must be cleaned up");
+    let exported = sb.path("state/export.json");
+    assert_eq!(std::fs::read_to_string(&exported).unwrap(), valid_text());
+    assert_eq!(
+        std::fs::symlink_metadata(&exported)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
     let existing = sb.path("state/existing.json");
     std::fs::write(&existing, "keep me").unwrap();
     std::os::unix::fs::symlink("absent", sb.path("state/dangling")).unwrap();
@@ -443,9 +459,6 @@ fn explicit_export_resolves_symlinks_without_overwriting_existing_files() {
         "shared/dangling",
         "shared/missing/output",
         "shared/",
-        "/tmp/forbidden.json",
-        "/var/tmp/forbidden.json",
-        "private-tmp/forbidden.json",
     ] {
         let result = invoke(&sb, &["camera-tune", "--emit-record", path], None, true);
         assert_eq!(result.code, 2, "{path}: {}", result.error);
@@ -456,6 +469,79 @@ fn explicit_export_resolves_symlinks_without_overwriting_existing_files() {
         .unwrap()
         .file_type()
         .is_symlink());
+}
+
+#[test]
+fn emit_record_stages_through_state_dir_and_publishes_to_arbitrary_user_path() {
+    let sb = Sandbox::new("emit-record-staged-user-path");
+    let user_dest = sb.path("work/user-camera-record.json");
+    let result = invoke(
+        &sb,
+        &["camera-tune", "--emit-record", user_dest.to_str().unwrap()],
+        Some(valid_text()),
+        true,
+    );
+    assert_eq!(result.code, 0, "{}", result.error);
+    assert_eq!(result.requests, 1);
+    let staged = result
+        .emitted
+        .expect("TuneCaptureMode must receive a staging path");
+    assert!(
+        staged.starts_with(SHARED) && staged != user_dest,
+        "TuneCaptureMode must receive a path inside {SHARED}, got {}",
+        staged.display()
+    );
+    assert_eq!(result.parent_mode, Some(0o700));
+    assert!(!result.parent_remains, "staging dir must be removed");
+    assert_eq!(std::fs::read_dir(sb.path("state")).unwrap().count(), 0);
+    assert_eq!(std::fs::read_to_string(&user_dest).unwrap(), valid_text());
+    assert_eq!(
+        std::fs::symlink_metadata(&user_dest)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    // If a file appears at the user's destination during tuning (TOCTOU race),
+    // publication refuses overwrite, omits the attachment instruction, and cleans up staging.
+    let sb_race = Sandbox::new("emit-record-staged-toctou");
+    let race_dest = sb_race.path("work/raced.json");
+    let plant_dest = race_dest.clone();
+    let state = sb_race.path("state");
+    serve(&sb_race.sock(), move |request| match request {
+        Request::TuneCaptureMode {
+            emit_record_path: Some(output),
+            ..
+        } => {
+            let local = disk_path(&state, Path::new(output));
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&local)
+                .unwrap();
+            file.write_all(valid_text().as_bytes()).unwrap();
+            std::fs::write(&plant_dest, "preexisting content").unwrap();
+            Response::Ok("measured".into())
+        }
+        _ => Response::Error("unexpected request".into()),
+    });
+    let (code, _, err) = run(
+        &mut command(
+            &sb_race,
+            &["camera-tune", "--emit-record", race_dest.to_str().unwrap()],
+        ),
+        "emit record TOCTOU race",
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(!err.contains("is MEASUREMENT EVIDENCE"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(&race_dest).unwrap(),
+        "preexisting content"
+    );
+    assert_eq!(std::fs::read_dir(sb_race.path("state")).unwrap().count(), 0);
 }
 
 #[test]
@@ -707,8 +793,19 @@ fn emit_record_prints_attachment_instruction_only_when_published() {
             emit_record_path: Some(output),
             ..
         } => {
+            assert!(
+                Path::new(output).starts_with(SHARED)
+                    && Path::new(output) != Path::new("/var/lib/irlume/partial.json"),
+                "expected staging path inside {SHARED}, got {output}"
+            );
             let local = disk_path(&state, Path::new(output));
-            std::fs::write(&local, valid_text()).unwrap();
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&local)
+                .unwrap();
+            file.write_all(valid_text().as_bytes()).unwrap();
             Response::Error(
                 "measurement evidence published; capture qualification: store read-only".into(),
             )

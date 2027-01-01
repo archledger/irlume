@@ -202,6 +202,49 @@ mod worker_wait;
 
 use reply_encoding::{respond_admitted, respond_admitted_after};
 
+/// Mark every inherited file descriptor above stdio (`fd >= 3`) close-on-exec
+/// in the child immediately before `execve`, so daemon helper processes never
+/// inherit leaked camera, socket, or library descriptors that lacked `O_CLOEXEC`.
+///
+/// Uses `CLOSE_RANGE_CLOEXEC` rather than immediate close so Rust's internal
+/// `O_CLOEXEC` exec-error pipe remains intact when `execve` fails, falling back
+/// to an async-signal-safe `fcntl(F_SETFD, FD_CLOEXEC)` loop on older kernels.
+pub(crate) fn close_fds_above_stdio(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: The closure runs between fork() and execve() in a multithreaded
+    // daemon and executes only async-signal-safe raw syscalls with no heap
+    // allocation, locks, or Rust standard-library I/O.
+    unsafe {
+        command.pre_exec(|| {
+            const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+            let rc = libc::syscall(
+                libc::SYS_close_range,
+                3 as libc::c_uint,
+                libc::c_uint::MAX,
+                CLOSE_RANGE_CLOEXEC,
+            );
+            if rc == 0 {
+                return Ok(());
+            }
+            let max_fd = {
+                let mut limit = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur > 3 {
+                    limit.rlim_cur.min(65_536) as libc::c_int
+                } else {
+                    4096
+                }
+            };
+            for fd in 3..max_fd {
+                let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            Ok(())
+        });
+    }
+}
+
 /// Release checksums of the bundled models (models/SHA256SUMS, committed next
 /// to the weights and embedded at build time).
 const MODEL_MANIFEST: &str = include_str!("../../../models/SHA256SUMS");
@@ -1796,34 +1839,32 @@ fn main() {
             // qualification's context no longer matches the live cameras
             // (kernel upgrade, USB replug, driver update), the daemon falls
             // back to the conservative sequential default (ADR-0007). Check
-            // after a 60s settle without running an unprompted replacement
-            // probe, and log clearly when qualification is stale or lookup
-            // fails. Cloned because `build_engine` below moves the originals.
-            let rgb_for_requalify = rgb_dev.clone();
-            let ir_for_requalify = ir_dev.clone();
+            // after a 60s settle (or cancel immediately on shutdown), dispatch
+            // through the camera arbiter using the current camera pair, skip
+            // built-in cameras while the lid is closed, and log clearly when
+            // qualification is stale or lookup fails.
+            let requalification_arbiter = std::sync::Arc::clone(&arbiter);
             let requalification_diagnostics = std::sync::Arc::clone(&diagnostic_state);
             let _ = launch_startup_qualification_check(&ir_dev, startup_policy, move || {
                 std::thread::Builder::new()
                     .name("irlume-requalify".into())
                     .spawn(move || {
-                        std::thread::sleep(std::time::Duration::from_secs(60));
-                        if !permits_background_requalification(
-                            irlume_common::config::observe_face_sensor_policy(),
-                        ) {
-                            return;
-                        }
-                        // The lookup takes the pair lease and opens the
-                        // devices, so the watchdog and live status cover it.
-                        with_background_progress(|_progress| {
-                            let _live_background = requalification_diagnostics
-                                .begin_background_qualification();
-                            let _ = report_startup_qualification_lookup(
-                                irlume_auth::stored_capture_qualification(
-                                    &rgb_for_requalify,
-                                    &ir_for_requalify,
-                                ),
-                            );
-                        });
+                        let _ = run_startup_qualification_check_with(
+                            &requalification_arbiter,
+                            requalification_diagnostics,
+                            std::time::Duration::from_secs(60),
+                            StartupQualificationHooks {
+                                permitted: || {
+                                    permits_background_requalification(
+                                        irlume_common::config::observe_face_sensor_policy(),
+                                    )
+                                },
+                                current_pair: current_requalify_pair,
+                                observe_lid: lid_state::observe,
+                                is_built_in: requalify_pair_is_built_in,
+                                lookup: irlume_auth::stored_capture_qualification,
+                            },
+                        );
                     })
                     .map(|_| ())
             });
@@ -6527,14 +6568,14 @@ fn serve_peer_until(
                     arbiter.cancel_token(),
                     enrollment_framing_allowed(&peer, user, viewfinder, authorization.is_some()),
                 );
-                (Some(worker), Some(connection))
+                (Some(worker), Some(connection.with_seat_owner(peer.uid)))
             } else {
                 (None, None)
             };
             let (position, position_connection) = if matches!(req, Request::PositionSession { .. })
             {
                 let (worker, connection) = position_session::channel(arbiter.cancel_token());
-                (Some(worker), Some(connection))
+                (Some(worker), Some(connection.with_seat_owner(peer.uid)))
             } else {
                 (None, None)
             };
@@ -6669,7 +6710,9 @@ fn serve_peer_until(
                     plain_throttled = true;
                     Err((arbiter::Refusal::AlreadyHoldsPlainSlot, false))
                 } else {
-                    arbiter.submit_checked(class, peer.uid, queued)
+                    arbiter.submit_checked_with_seat(class, peer.uid, queued, |uid| {
+                        attempt_record::holds_an_active_seat(uid) == Some(true)
+                    })
                 };
                 if admitted.is_ok() {
                     if let Some(activity) = &activity {
@@ -9659,15 +9702,39 @@ fn probe_verdict_storable(
     probe_rounds_complete(report, requested_rounds) && report.conclusive()
 }
 
-/// Run the contention probe on the engine's camera pair, persist the verdict
-/// per `policy`, and summarize what was measured.
+/// Pre-validate a `--emit-record` output path before starting capture so an
+/// invalid destination fails fast rather than after a full contention probe.
 ///
-/// One path for both callers (`camera-tune` and the enrollment probe), so the
-/// watchdog contract holds everywhere: the probe reports progress between
-/// Writes the ADR-0023 measurement-record evidence artifact for one tune:
-/// a JSON array with one record per completed arm, created 0600. Evidence
-/// only: this file is what a contributor attaches to a profile PR; it is
-/// never read back by the daemon and changes no capture behavior.
+/// # Errors
+///
+/// Returns a human-readable error when the path is empty, ends with `/`, has
+/// no file name, has a missing parent directory, or already exists on disk.
+fn validate_measurement_record_target(path: &str) -> Result<(), String> {
+    if path.is_empty() || path.ends_with('/') || std::path::Path::new(path).file_name().is_none() {
+        return Err(format!("invalid measurement record target path: {path:?}"));
+    }
+    let parent = std::path::Path::new(path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| ".".into());
+    if !std::path::Path::new(&parent).is_dir() {
+        return Err(format!(
+            "measurement record parent directory does not exist: {parent}"
+        ));
+    }
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Err(format!(
+            "refusing to overwrite through {path}: something already exists there"
+        ));
+    }
+    Ok(())
+}
+
+/// Write the ADR-0023 measurement-record evidence artifact for one tune: a JSON
+/// array with one record per completed arm, created 0600. Evidence only: this
+/// file is what a contributor attaches to a profile PR; it is never read back
+/// by the daemon and changes no capture behavior.
 ///
 /// # Errors
 ///
@@ -9688,21 +9755,7 @@ fn write_measurement_record_artifact(
     if records.is_empty() {
         return Err(format!("no completed arm to record; {path} not written"));
     }
-    let parent = std::path::Path::new(path)
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| ".".into());
-    if !std::path::Path::new(&parent).is_dir() {
-        return Err(format!(
-            "measurement record parent directory does not exist: {parent}"
-        ));
-    }
-    if std::fs::symlink_metadata(path).is_ok() {
-        return Err(format!(
-            "refusing to overwrite through {path}: something already exists there"
-        ));
-    }
+    validate_measurement_record_target(path)?;
     let serialized = serde_json::to_string_pretty(&records).map_err(|e| e.to_string())?;
     control.check().map_err(tune_error)?;
     let mut file = irlume_common::artifact::SecureArtifact::create(
@@ -9815,6 +9868,135 @@ fn launch_startup_qualification_check(
     spawn: impl FnOnce() -> std::io::Result<()>,
 ) -> bool {
     launch_startup_qualification_check_with(ir_dev, policy, spawn, |msg| jout_warn!("{msg}"))
+}
+
+fn current_requalify_pair() -> Option<(String, String)> {
+    let bits = engine_bits().lock().unwrap_or_else(|e| e.into_inner());
+    let rgb = bits.rgb_dev.clone().filter(|s| !s.is_empty())?;
+    let ir = bits.ir_dev.clone().filter(|s| !s.is_empty())?;
+    Some((rgb, ir))
+}
+
+fn node_removable_is_fixed(device: &str) -> bool {
+    let canonical = if device.starts_with('/') {
+        std::fs::canonicalize(device)
+            .ok()
+            .and_then(|path| path.into_os_string().into_string().ok())
+    } else {
+        None
+    };
+    let resolved = canonical.as_deref().unwrap_or(device);
+    let Some(node) = resolved.strip_prefix("/dev/") else {
+        return false;
+    };
+    if node.is_empty() || node.contains('/') || node == "." || node == ".." {
+        return false;
+    }
+    let link = std::path::Path::new("/sys/class/video4linux")
+        .join(node)
+        .join("device");
+    let Ok(mut dir) = std::fs::canonicalize(&link) else {
+        return false;
+    };
+    let sys_devices = std::path::Path::new("/sys/devices");
+    loop {
+        let attr = dir.join("removable");
+        if attr.exists() {
+            return std::fs::read_to_string(&attr)
+                .map(|raw| raw.trim() == "fixed")
+                .unwrap_or(false);
+        }
+        let Some(parent) = dir.parent() else {
+            return false;
+        };
+        if !parent.starts_with(sys_devices) {
+            return false;
+        }
+        dir = parent.to_path_buf();
+    }
+}
+
+fn requalify_pair_is_built_in(rgb_dev: &str, ir_dev: &str) -> bool {
+    let canonical = |path: &str| {
+        std::fs::canonicalize(path)
+            .ok()
+            .and_then(|p| p.into_os_string().into_string().ok())
+            .unwrap_or_else(|| path.to_owned())
+    };
+    let rgb_canon = canonical(rgb_dev);
+    let ir_canon = canonical(ir_dev);
+    let view = irlume_auth::connected_pairs();
+    if let Some(pair) = view.pairs.iter().find(|pair| {
+        (pair.rgb == rgb_dev || pair.rgb == rgb_canon) && (pair.ir == ir_dev || pair.ir == ir_canon)
+    }) {
+        return pair.fixed;
+    }
+    node_removable_is_fixed(rgb_dev) && node_removable_is_fixed(ir_dev)
+}
+
+struct StartupQualificationHooks<P, C, L, B, K> {
+    permitted: P,
+    current_pair: C,
+    observe_lid: L,
+    is_built_in: B,
+    lookup: K,
+}
+
+fn run_startup_qualification_check_with<T, P, C, L, B, K>(
+    arbiter: &arbiter::Arbiter<T>,
+    diagnostic_state: std::sync::Arc<diagnostics::DiagnosticState>,
+    settle: std::time::Duration,
+    hooks: StartupQualificationHooks<P, C, L, B, K>,
+) -> bool
+where
+    T: Send + 'static,
+    P: Fn() -> bool + Send + 'static,
+    C: Fn() -> Option<(String, String)> + Send + 'static,
+    L: Fn() -> irlume_auth::LidState + Send + 'static,
+    B: Fn(&str, &str) -> bool + Send + 'static,
+    K: Fn(&str, &str) -> irlume_common::Result<irlume_auth::QualificationResolution>
+        + Send
+        + 'static,
+{
+    if arbiter.wait_until_closed(settle) || !(hooks.permitted)() {
+        return false;
+    }
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let task: arbiter::BackgroundTask = Box::new(move |token| {
+        if token.stop_requested() || !(hooks.permitted)() {
+            let _ = done_tx.send(false);
+            return;
+        }
+        let Some((rgb_dev, ir_dev)) = (hooks.current_pair)() else {
+            let _ = done_tx.send(false);
+            return;
+        };
+        if (hooks.observe_lid)() == irlume_auth::LidState::Closed
+            && (hooks.is_built_in)(&rgb_dev, &ir_dev)
+        {
+            irlume_common::dlog!(
+                "startup camera qualification check skipped: lid closed on built-in camera"
+            );
+            let _ = done_tx.send(false);
+            return;
+        }
+        // The lookup takes the pair lease and opens the devices, so the
+        // watchdog and live status cover it on the serialized camera worker.
+        with_background_progress(|_progress| {
+            let _live_background = diagnostic_state.begin_background_qualification();
+            let _ = report_startup_qualification_lookup((hooks.lookup)(&rgb_dev, &ir_dev));
+        });
+        let _ = done_tx.send(true);
+    });
+    match arbiter.submit_background(task) {
+        Ok(()) => done_rx.recv().unwrap_or(false),
+        Err(refusal) => {
+            irlume_common::dlog!(
+                "startup camera qualification check skipped: arbiter refused background task ({refusal:?})"
+            );
+            false
+        }
+    }
 }
 
 fn report_startup_qualification_lookup_with(
@@ -9945,6 +10127,9 @@ fn run_capture_mode_probe_selected(
     } else {
         None
     };
+    if let Some(path) = emit_record_path {
+        validate_measurement_record_target(path)?;
+    }
     let measurement = if let Some(operation) = &operation {
         irlume_auth::measure_capture_qualification_in_operation_with_control(
             rgb_dev, ir_dev, rounds, &control, operation,
@@ -41559,6 +41744,178 @@ mod tests {
         );
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("lookup failed"), "{}", warnings[0]);
+    }
+
+    #[test]
+    fn startup_qualification_check_dispatches_via_arbiter_uses_current_pair_and_respects_lid() {
+        use std::sync::{Arc, Mutex};
+
+        // 1. Shutdown during the settle window cancels cleanly without lookup.
+        let closing = Arc::new(arbiter::Arbiter::<&'static str>::new());
+        let closer = Arc::clone(&closing);
+        let lookups = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let seen = Arc::clone(&lookups);
+        let diag = Arc::new(diagnostics::DiagnosticState::default());
+        let runner = std::thread::spawn(move || {
+            run_startup_qualification_check_with(
+                &closing,
+                diag,
+                std::time::Duration::from_secs(5),
+                StartupQualificationHooks {
+                    permitted: || true,
+                    current_pair: || Some(("/dev/video0".into(), "/dev/video2".into())),
+                    observe_lid: || irlume_auth::LidState::OpenOrUnknown,
+                    is_built_in: |_: &str, _: &str| true,
+                    lookup: move |rgb: &str, ir: &str| {
+                        seen.lock().unwrap().push((rgb.into(), ir.into()));
+                        Ok(irlume_auth::QualificationResolution::ConcurrentQualified)
+                    },
+                },
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        closer.close();
+        assert!(!runner.join().unwrap());
+        assert!(lookups.lock().unwrap().is_empty());
+
+        // 2. Active/queued Auth refuses background submission before opening any camera.
+        let busy = arbiter::Arbiter::<&'static str>::new();
+        busy.submit(arbiter::Class::Auth, 0, "login").unwrap();
+        let ran = run_startup_qualification_check_with(
+            &busy,
+            Arc::new(diagnostics::DiagnosticState::default()),
+            std::time::Duration::ZERO,
+            StartupQualificationHooks {
+                permitted: || true,
+                current_pair: || Some(("/dev/video0".into(), "/dev/video2".into())),
+                observe_lid: || irlume_auth::LidState::OpenOrUnknown,
+                is_built_in: |_: &str, _: &str| false,
+                lookup: |_: &str, _: &str| {
+                    panic!("lookup must not run while authentication is pending")
+                },
+            },
+        );
+        assert!(!ran);
+
+        // 3. Dispatched on the worker: reads the CURRENT pair (not stale startup values),
+        // skips built-in cameras on LidState::Closed, and still checks external cameras.
+        for (lid, built_in, expect_run) in [
+            (irlume_auth::LidState::Closed, true, false),
+            (irlume_auth::LidState::Closed, false, true),
+            (irlume_auth::LidState::OpenOrUnknown, true, true),
+        ] {
+            let arb = Arc::new(arbiter::Arbiter::<&'static str>::new());
+            let worker_arb = Arc::clone(&arb);
+            let live_pair = Arc::new(Mutex::new((
+                "/dev/video4".to_owned(),
+                "/dev/video6".to_owned(),
+            )));
+            let read_pair = Arc::clone(&live_pair);
+            let seen_pairs = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+            let record_pair = Arc::clone(&seen_pairs);
+            let worker = std::thread::spawn(move || {
+                if let Some(arbiter::Work::Background(task)) = worker_arb.take_work() {
+                    let token = worker_arb.cancel_token();
+                    task(&token);
+                    worker_arb.finish(arbiter::Class::Camera, 0);
+                }
+            });
+            let ran = run_startup_qualification_check_with(
+                &arb,
+                Arc::new(diagnostics::DiagnosticState::default()),
+                std::time::Duration::ZERO,
+                StartupQualificationHooks {
+                    permitted: || true,
+                    current_pair: move || Some(read_pair.lock().unwrap().clone()),
+                    observe_lid: move || lid,
+                    is_built_in: move |_: &str, _: &str| built_in,
+                    lookup: move |rgb: &str, ir: &str| {
+                        record_pair.lock().unwrap().push((rgb.into(), ir.into()));
+                        Ok(irlume_auth::QualificationResolution::ConcurrentQualified)
+                    },
+                },
+            );
+            arb.close();
+            worker.join().unwrap();
+            assert_eq!(ran, expect_run, "lid={lid:?} built_in={built_in}");
+            if expect_run {
+                assert_eq!(
+                    *seen_pairs.lock().unwrap(),
+                    vec![("/dev/video4".to_owned(), "/dev/video6".to_owned())]
+                );
+            } else {
+                assert!(seen_pairs.lock().unwrap().is_empty());
+            }
+        }
+
+        // 4. Closing the arbiter while a background task sits unpopped in the
+        // queue must drop the queued task (releasing its completion sender) so
+        // run_startup_qualification_check_with returns promptly instead of
+        // deadlocking on done_rx.recv().
+        {
+            let arb = Arc::new(arbiter::Arbiter::<&'static str>::new());
+            let close_arb = Arc::clone(&arb);
+            let closer = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                close_arb.close();
+            });
+            let started = std::time::Instant::now();
+            let ran = run_startup_qualification_check_with(
+                &arb,
+                Arc::new(diagnostics::DiagnosticState::default()),
+                std::time::Duration::ZERO,
+                StartupQualificationHooks {
+                    permitted: || true,
+                    current_pair: || Some(("/dev/video4".into(), "/dev/video6".into())),
+                    observe_lid: || irlume_auth::LidState::OpenOrUnknown,
+                    is_built_in: |_: &str, _: &str| false,
+                    lookup: |_: &str, _: &str| {
+                        panic!("lookup must not run when arbiter closes before worker pops task")
+                    },
+                },
+            );
+            closer.join().unwrap();
+            assert!(!ran);
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(2),
+                "closing arbiter with a queued background task must unblock promptly"
+            );
+        }
+    }
+
+    #[test]
+    fn close_fds_above_stdio_strips_non_cloexec_fds_and_preserves_exec_errors() {
+        if crate::test_support::isolated(
+            "tests::close_fds_above_stdio_strips_non_cloexec_fds_and_preserves_exec_errors",
+        ) {
+            return;
+        }
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+
+        let base = std::fs::File::open("/dev/null").unwrap();
+        // SAFETY: `base` owns a valid fd; `F_DUPFD` duplicates it onto a fresh
+        // fd >= 42 with FD_CLOEXEC clear so /bin/sh startup will not reuse it.
+        let leaked_fd = unsafe { libc::fcntl(base.as_raw_fd(), libc::F_DUPFD, 42) };
+        assert!(leaked_fd >= 42, "failed to dup fixture fd >= 42");
+        // SAFETY: `leaked_fd` is newly allocated and uniquely owned here.
+        let leaked = unsafe { std::fs::File::from_raw_fd(leaked_fd) };
+        drop(base);
+
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", &format!("test ! -e /proc/self/fd/{leaked_fd}")]);
+        close_fds_above_stdio(&mut cmd);
+        let status = cmd.status().unwrap();
+        assert!(
+            status.success(),
+            "child inherited non-CLOEXEC fd {leaked_fd} across exec"
+        );
+        drop(leaked);
+
+        // Rust's internal O_CLOEXEC exec-error pipe must still report execve ENOENT.
+        let mut missing = std::process::Command::new("/nonexistent/irlume-missing-helper-binary");
+        close_fds_above_stdio(&mut missing);
+        let err = missing.spawn().expect_err("missing binary must fail spawn");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     }
 
     #[test]

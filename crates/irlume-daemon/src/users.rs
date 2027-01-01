@@ -100,6 +100,7 @@ fn lookup(query: Query) -> Lookup {
     // /proc/self/exe retains this running image across a package replacement;
     // neither PATH nor the request chooses an executable.
     let mut command = Command::new("/proc/self/exe");
+    crate::close_fds_above_stdio(&mut command);
     #[cfg(not(test))]
     command.arg(HELPER_ARG);
     #[cfg(test)]

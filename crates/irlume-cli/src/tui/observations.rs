@@ -997,7 +997,9 @@ impl App {
                         .rgb_dev
                         .as_deref()
                         .zip(health.ir_dev.as_deref())
-                        .is_some_and(|(rgb, ir)| rgb != ir && self.camera_choice(rgb, ir).is_some())
+                        .is_some_and(|(rgb, ir)| {
+                            rgb != ir && self.matched_camera_pair(rgb, ir).is_some()
+                        })
             })
             && matches!(
                 self.preference_state().face_sensor_policy.resolve(),
@@ -1032,7 +1034,9 @@ impl App {
                         .rgb_dev
                         .as_deref()
                         .zip(health.ir_dev.as_deref())
-                        .is_some_and(|(rgb, ir)| self.camera_choice(rgb, ir).is_some())
+                        .is_some_and(|(rgb, ir)| {
+                            rgb != ir && self.matched_camera_pair(rgb, ir).is_some()
+                        })
             });
         if self.caps.rgb != rgb || self.caps.ir_pair != ir_pair {
             self.caps = irlume_camera::Caps { rgb, ir_pair };
@@ -1136,6 +1140,47 @@ impl App {
         })
     }
 
+    pub(super) fn split_camera_choice(&self, rgb: &str, ir: &str) -> Option<SplitCameraChoice> {
+        if rgb == ir
+            || self
+                .health
+                .as_ref()
+                .is_none_or(|health| health.split_trust != Some(true))
+        {
+            return None;
+        }
+        let inventory = self.current_inventory()?;
+        let supervisor = inventory.supervisor_id.clone()?;
+        let (rgb_idx, rgb_candidate) = inventory
+            .candidates
+            .iter()
+            .enumerate()
+            .find(|(_, candidate)| candidate.endpoint_paths.iter().any(|path| path == rgb))?;
+        let (_, ir_candidate) =
+            inventory
+                .candidates
+                .iter()
+                .enumerate()
+                .find(|(idx, candidate)| {
+                    *idx != rgb_idx && candidate.endpoint_paths.iter().any(|path| path == ir)
+                })?;
+        Some(SplitCameraChoice {
+            supervisor,
+            rgb_candidate: rgb_candidate.clone(),
+            ir_candidate: ir_candidate.clone(),
+            rgb: rgb.into(),
+            ir: ir.into(),
+        })
+    }
+
+    pub(super) fn matched_camera_pair(&self, rgb: &str, ir: &str) -> Option<MatchedCameraPair> {
+        if let Some(single) = self.camera_choice(rgb, ir) {
+            return Some(MatchedCameraPair::Single(single));
+        }
+        self.split_camera_choice(rgb, ir)
+            .map(MatchedCameraPair::Split)
+    }
+
     pub(super) fn camera_choice_current(&self, choice: &CameraChoice) -> bool {
         self.camera_choice(&choice.rgb, &choice.ir)
             .is_some_and(|current| {
@@ -1184,9 +1229,13 @@ impl App {
         } else {
             (None, None)
         };
-        let camera_choice = match (rgb_dev.as_deref(), ir_dev.as_deref()) {
-            (Some(rgb), Some(ir)) => self.camera_choice(rgb, ir),
-            _ => None,
+        let (camera_choice, split_camera_choice) = match (rgb_dev.as_deref(), ir_dev.as_deref()) {
+            (Some(rgb), Some(ir)) => match self.matched_camera_pair(rgb, ir) {
+                Some(MatchedCameraPair::Single(single)) => (Some(single), None),
+                Some(MatchedCameraPair::Split(split)) => (None, Some(split)),
+                None => (None, None),
+            },
+            _ => (None, None),
         };
         let matched_pair = match (
             self.source_usable(Source::Cameras),
@@ -1200,6 +1249,7 @@ impl App {
             rgb_dev,
             ir_dev,
             camera_choice,
+            split_camera_choice,
             pair_identity: matched_pair.and_then(|p| p.identity.clone()),
             pair_handle: matched_pair.and_then(|p| p.handle.clone()),
             pair_descriptor: matched_pair.and_then(|p| p.descriptor_token.clone()),

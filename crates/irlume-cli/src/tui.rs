@@ -1136,6 +1136,7 @@ struct ConfiguredPairIdentity {
     rgb_dev: Option<String>,
     ir_dev: Option<String>,
     camera_choice: Option<CameraChoice>,
+    split_camera_choice: Option<SplitCameraChoice>,
     pair_identity: Option<String>,
     pair_handle: Option<String>,
     pair_descriptor: Option<String>,
@@ -1755,6 +1756,21 @@ struct CameraChoice {
     candidate: irlume_common::live_camera::CameraCandidate,
     rgb: String,
     ir: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SplitCameraChoice {
+    supervisor: String,
+    rgb_candidate: irlume_common::live_camera::CameraCandidate,
+    ir_candidate: irlume_common::live_camera::CameraCandidate,
+    rgb: String,
+    ir: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MatchedCameraPair {
+    Single(CameraChoice),
+    Split(SplitCameraChoice),
 }
 
 /// TUI state. `Option` fields act as modal overlays; when several are

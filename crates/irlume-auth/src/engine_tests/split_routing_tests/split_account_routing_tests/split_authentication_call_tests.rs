@@ -539,6 +539,10 @@ fn a_pin_beside_an_ordinary_pin_line_routes_without_reading_as_automatic() {
     rig.authorize(true);
     let _admitted = rig.recorder.admit_split_trust(&[Authentication]);
     let standing = Standing::new(&mut shared.engine);
+    // Unprepared Engine advisory (used before prepare_authentication_camera_request
+    // to defer standing-tier refusals on login / UnsealPassword) must recognize a
+    // selected admitted split pair even beside an ordinary rgb=/ir= pin line.
+    assert!(standing.engine.may_select_account_camera());
     {
         let mut request = standing
             .engine
@@ -698,5 +702,57 @@ fn a_split_choice_never_installs_into_an_override_or_enrollment_choice_request()
         );
     }
     clear_override();
+    assert!(rig.recorder.calls().is_empty());
+}
+
+#[test]
+fn unprepared_may_select_account_camera_follows_selected_split_beside_pinned_rgb() {
+    let _env = env_guard();
+    let mut shared = shared();
+    let rig = Rig::new(WITH_ORDINARY);
+    // Convenience-tier standing engine (RGB-only pin in cameras.conf) paired
+    // with an authorized, selected Secure split pair.
+    std::fs::write(rig.dir.join("cameras.conf"), format!("rgb={O_RGB}\n")).unwrap();
+    rig.authorize(true);
+    let standing = Standing::new(&mut shared.engine);
+    assert!(!standing.engine.ir_available);
+    assert_eq!(standing.engine.tier(), crate::Tier::Convenience);
+
+    // Closed split trust admission: unprepared advisory stays false.
+    assert!(!standing.engine.may_select_account_camera());
+
+    {
+        let _admitted = rig.recorder.admit_split_trust(&[Authentication]);
+        // Admitted and uniquely connected: unprepared Engine defers standing
+        // convenience-tier refusal so login / UnsealPassword can route to the
+        // selected Secure split pair.
+        assert!(standing.engine.may_select_account_camera());
+
+        // An explicit ordinary environment override still wins over the split pin.
+        set_override(O_RGB, O_IR);
+        assert!(!standing.engine.may_select_account_camera());
+        clear_override();
+        assert!(standing.engine.may_select_account_camera());
+
+        let mut request = standing
+            .engine
+            .prepare_authentication_camera_request()
+            .unwrap();
+        let (split, _) = expect_split(route(&request, rig.primary(split_binding()), false).0);
+        request.select_account_split_camera(*split).unwrap();
+        assert_eq!(request.tier(), crate::Tier::Secure);
+        assert!(request.ir_available);
+    }
+
+    // When a side of the selected split pair is unplugged, unprepared advisory
+    // stays false even though an ordinary connected pair is still attached.
+    let unplugged = Guard::install(&Rig::cameras(Shape {
+        ir_unit: false,
+        ..WITH_ORDINARY
+    }))
+    .unwrap();
+    let _admitted = unplugged.admit_split_trust(&[Authentication]);
+    assert!(!standing.engine.may_select_account_camera());
+    assert!(unplugged.calls().is_empty());
     assert!(rig.recorder.calls().is_empty());
 }

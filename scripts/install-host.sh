@@ -1218,6 +1218,12 @@ verify_trusted_dir_chain /usr/local/share/applications
 verify_trusted_dir_chain /usr/local/share/icons/hicolor/scalable/apps
 verify_trusted_dir_chain /usr/libexec
 verify_trusted_dir_chain /var/lib/irlume
+verify_trusted_dir_chain /etc/udev/rules.d
+UDEV_RULE_SRC="$REPO/packaging/udev/72-irlume-ir-nodes.rules"
+if [[ -L "$UDEV_RULE_SRC" || ! -f "$UDEV_RULE_SRC" ]]; then
+    echo "refusing non-regular udev rule: $UDEV_RULE_SRC" >&2
+    exit 1
+fi
 
 PREFLIGHT_PAM_MODULE_DIR=""
 for dir in /usr/lib64/security /usr/lib/security /usr/lib/x86_64-linux-gnu/security /lib/x86_64-linux-gnu/security; do
@@ -1354,6 +1360,17 @@ for profile in "$REPO"/cameras.d/*.toml; do
         install -m0644 "$profile" /usr/share/irlume/cameras.d/
     fi
 done
+
+# Udev IR-node hardening rule (NO_RECORDS_YUYV_IR, ADR-0031 section 4):
+# removes seat-user uaccess on descriptor-attested YUYV IR nodes without
+# illumination records so non-root apps cannot interfere with the emitter
+# during a burst. Reload rules only; never run `udevadm trigger` (existing open
+# descriptors keep permissions, and application happens on next plug or boot).
+ensure_trusted_dir /etc/udev/rules.d 0755
+stage_regular_file "$UDEV_RULE_SRC" /etc/udev/rules.d/72-irlume-ir-nodes.rules 0644
+if command -v udevadm >/dev/null 2>&1; then
+    udevadm control --reload-rules || true
+fi
 
 # Load the /usr/local/bin/irlumed AppArmor profile before (re)starting the
 # daemon when AppArmor is active on this host.

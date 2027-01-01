@@ -2103,3 +2103,66 @@ fn doctor_store_errors_and_tpm_requires_admin_reason_in_json() {
         );
     }
 }
+
+#[test]
+fn camera_census_and_camera_mode_reject_extra_and_unknown_flags() {
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let sb = Sandbox::new("camera-census-mode-extra-flags");
+    let sock = sb.path("daemon.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let server = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if stop_srv.load(Ordering::Relaxed) {
+                break;
+            }
+            if stream.is_ok() {
+                hits_srv.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
+
+    for (args, expected_usage) in [
+        (vec!["camera-mode", "--json"], "usage: irlume camera-mode"),
+        (
+            vec!["camera-mode", "--user", "alice"],
+            "usage: irlume camera-mode",
+        ),
+        (vec!["camera-mode", "--bogus"], "usage: irlume camera-mode"),
+        (
+            vec!["camera", "census", "--bogus"],
+            "usage: irlume camera census [--json]",
+        ),
+        (
+            vec!["camera", "census", "--user", "alice"],
+            "usage: irlume camera census [--json]",
+        ),
+    ] {
+        let mut cmd = sb.cmd(&args);
+        cmd.env("IRLUME_SOCKET", &sock);
+        let (code, out, err) = run(&mut cmd, &args.join(" "));
+        assert_eq!(code, 2, "{args:?}: stdout={out:?} stderr={err:?}");
+        assert!(out.is_empty(), "{args:?}: unexpected stdout={out:?}");
+        assert!(
+            err.contains("unexpected argument") && err.contains(expected_usage),
+            "{args:?}: stderr={err:?}"
+        );
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = UnixStream::connect(&sock);
+    server.join().unwrap();
+    assert_eq!(
+        hits.load(Ordering::Relaxed),
+        0,
+        "rejected camera-mode / camera census flags must never contact the daemon"
+    );
+}

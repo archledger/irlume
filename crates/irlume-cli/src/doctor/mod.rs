@@ -2701,10 +2701,11 @@ pub(crate) fn format_smbios_shutter_line(
 pub(crate) fn passive_daemon_rgb_pair() -> Option<(String, String)> {
     match daemon_poll(&irlume_common::Request::Health) {
         Ok(irlume_common::Response::Health {
+            tier,
             rgb_dev: Some(rgb),
             ir_dev,
             ..
-        }) if !rgb.is_empty() => Some((rgb, ir_dev.unwrap_or_default())),
+        }) if tier != "starting" && !rgb.is_empty() => Some((rgb, ir_dev.unwrap_or_default())),
         _ => None,
     }
 }
@@ -2718,19 +2719,19 @@ fn explicit_camera_env_pair() -> Option<(String, String)> {
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty());
-    if rgb.is_some() || ir.is_some() {
-        Some((rgb.unwrap_or_default(), ir.unwrap_or_default()))
-    } else {
-        None
+    match (rgb, ir) {
+        (Some(rgb), Some(ir)) => Some((rgb, ir)),
+        _ => None,
     }
 }
 
 /// Active daemon camera selection from `Health`.
 ///
-/// Returns `None` when the daemon is unavailable or still starting so callers
-/// can fall back to local probing; returns `Some(pair)` when a ready daemon
-/// answered (including RGB-only, IR-only, split pairs, or no camera selected).
-fn daemon_health_camera_pair() -> Option<Option<(String, String)>> {
+/// Returns `Some((rgb, ir))` when a ready daemon reports an active camera
+/// selection (including RGB-only, IR-only, or split pairs); returns `None`
+/// when the daemon is unavailable, still starting, or has no cached selection
+/// so foreground `doctor` can fall back to local discovery.
+fn daemon_health_camera_pair() -> Option<(String, String)> {
     match daemon_poll(&irlume_common::Request::Health) {
         Ok(irlume_common::Response::Health {
             tier,
@@ -2750,9 +2751,9 @@ fn daemon_health_camera_pair() -> Option<Option<(String, String)>> {
                 .filter(|v| !v.is_empty())
                 .unwrap_or_default();
             if rgb.is_empty() && ir.is_empty() {
-                Some(None)
+                None
             } else {
-                Some(Some((rgb, ir)))
+                Some((rgb, ir))
             }
         }
         _ => None,
@@ -2761,7 +2762,7 @@ fn daemon_health_camera_pair() -> Option<Option<(String, String)>> {
 
 pub(crate) fn select_doctor_camera_pair_with(
     explicit_env: Option<(String, String)>,
-    daemon_health: impl FnOnce() -> Option<Option<(String, String)>>,
+    daemon_health: impl FnOnce() -> Option<(String, String)>,
     probe_pair: impl FnOnce() -> Option<(String, String)>,
     probe_rgb: impl FnOnce() -> Option<String>,
 ) -> Option<(String, String)> {
@@ -2769,7 +2770,7 @@ pub(crate) fn select_doctor_camera_pair_with(
         return Some(pair);
     }
     if let Some(daemon_selection) = daemon_health() {
-        return daemon_selection;
+        return Some(daemon_selection);
     }
     probe_pair().or_else(|| probe_rgb().map(|rgb| (rgb, String::new())))
 }
@@ -3189,6 +3190,7 @@ fn doctor_run_inner(
     );
 
     // --- cameras -----------------------------------------------------------
+    let mut passive_rgb = false;
     if passive_no_camera_open {
         // Passive TUI mode: never open `/dev/video*` nodes directly inside the
         // TUI process (honoring #187 and passive sheet invariants). Passing an
@@ -3200,6 +3202,9 @@ fn doctor_run_inner(
         let passive_census =
             irlume_camera::census::census_from(&irlume_camera::NodeScan::default());
         let passive_pair = passive_daemon_rgb_pair();
+        passive_rgb = passive_pair
+            .as_ref()
+            .is_some_and(|(rgb, ir)| !rgb.is_empty() && (ir.is_empty() || ir == rgb));
         report_passive_tui_camera_checks(report, &passive_census, passive_pair.as_ref());
     } else {
         dout!(
@@ -3699,7 +3704,12 @@ fn doctor_run_inner(
     let dm_fact = crate::pamwire::login_manager_fact();
     let pam_facts = crate::pamwire::surface_facts();
     let unwired = crate::pamwire::active_dm_face_blocked();
-    let rgb_only_tier = !ir_pair && !passive_no_camera_open && crate::caps().rgb;
+    let rgb_only_tier = !ir_pair
+        && if passive_no_camera_open {
+            passive_rgb
+        } else {
+            crate::caps().rgb
+        };
     let surface_decision = crate::pamwire::active_surface_decision(
         nixos,
         &dm_fact,
@@ -4685,22 +4695,22 @@ mod model_cache_report_tests {
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixListener;
 
-        // Pure precedence checks: explicit env wins, ready daemon Health wins
-        // without probing, unavailable/starting daemon falls back to select_pair
-        // then select_rgb.
+        // Pure precedence checks: explicit paired env wins, ready daemon Health
+        // with an active camera wins without probing, unavailable/starting/empty
+        // daemon Health falls back to select_pair then select_rgb.
         assert_eq!(
             select_doctor_camera_pair_with(
-                Some(("/dev/video9".into(), String::new())),
+                Some(("/dev/video9".into(), "/dev/video10".into())),
                 || panic!("explicit env must bypass daemon Health"),
                 || panic!("explicit env must bypass select_pair"),
                 || panic!("explicit env must bypass select_rgb"),
             ),
-            Some(("/dev/video9".into(), String::new()))
+            Some(("/dev/video9".into(), "/dev/video10".into()))
         );
         assert_eq!(
             select_doctor_camera_pair_with(
                 None,
-                || Some(Some(("/dev/video0".into(), String::new()))),
+                || Some(("/dev/video0".into(), String::new())),
                 || panic!("RGB-only daemon Health must not fall back to select_pair"),
                 || panic!("RGB-only daemon Health must not fall back to select_rgb"),
             ),
@@ -4709,20 +4719,11 @@ mod model_cache_report_tests {
         assert_eq!(
             select_doctor_camera_pair_with(
                 None,
-                || Some(Some(("/dev/video0".into(), "/dev/video4".into()))),
+                || Some(("/dev/video0".into(), "/dev/video4".into())),
                 || panic!("split-pair daemon Health must not fall back to select_pair"),
                 || panic!("split-pair daemon Health must not fall back to select_rgb"),
             ),
             Some(("/dev/video0".into(), "/dev/video4".into()))
-        );
-        assert_eq!(
-            select_doctor_camera_pair_with(
-                None,
-                || Some(None),
-                || panic!("ready daemon reporting no cameras must not probe locally"),
-                || panic!("ready daemon reporting no cameras must not probe RGB locally"),
-            ),
-            None
         );
         assert_eq!(
             select_doctor_camera_pair_with(
@@ -4836,6 +4837,240 @@ mod model_cache_report_tests {
             );
             server.join().unwrap();
             assert_eq!(selected, expected, "{tag}");
+        }
+
+        // Partial env overrides (only RGB or only IR) must be ignored so they
+        // never bypass daemon selection or select_pair with a blank peer node.
+        for (rgb_val, ir_val, expected_env) in [
+            (Some("/dev/video9"), None, None),
+            (Some("/dev/video9"), Some("   "), None),
+            (None, Some("/dev/video10"), None),
+            (
+                Some("/dev/video9"),
+                Some("/dev/video10"),
+                Some(("/dev/video9".to_owned(), "/dev/video10".to_owned())),
+            ),
+        ] {
+            match rgb_val {
+                Some(v) => std::env::set_var("IRLUME_RGB_DEVICE", v),
+                None => std::env::remove_var("IRLUME_RGB_DEVICE"),
+            }
+            match ir_val {
+                Some(v) => std::env::set_var("IRLUME_IR_DEVICE", v),
+                None => std::env::remove_var("IRLUME_IR_DEVICE"),
+            }
+            assert_eq!(
+                explicit_camera_env_pair(),
+                expected_env,
+                "rgb={rgb_val:?} ir={ir_val:?}"
+            );
+        }
+        std::env::set_var("IRLUME_RGB_DEVICE", "/dev/video9");
+        std::env::remove_var("IRLUME_IR_DEVICE");
+        assert_eq!(
+            select_doctor_camera_pair_with(
+                explicit_camera_env_pair(),
+                || Some(("/dev/video0".into(), "/dev/video2".into())),
+                || panic!("daemon Health must win over partial env override"),
+                || panic!("daemon Health must win over partial env override"),
+            ),
+            Some(("/dev/video0".into(), "/dev/video2".into()))
+        );
+        std::env::remove_var("IRLUME_RGB_DEVICE");
+        std::env::remove_var("IRLUME_IR_DEVICE");
+
+        // Ready daemon with empty cached Health selection (e.g. booted before
+        // a camera was plugged in) must let foreground doctor discover the
+        // newly connected camera via local probing.
+        let sock = std::env::temp_dir().join(format!(
+            "irlume-doctor-health-empty-hotplug-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock);
+        let _sock_cleanup = RemoveFile(sock.clone());
+        let listener = UnixListener::bind(&sock).unwrap();
+        let reply = irlume_common::Response::Health {
+            tier: "convenience".into(),
+            rgb_dev: None,
+            ir_dev: None,
+            mesh: true,
+            adapter: false,
+            rgb_pad: None,
+            ir_pad: None,
+            version: "test".into(),
+            apparmor: None,
+            split_trust: Some(false),
+            model_cache: None,
+            capture_blocked: Some(false),
+            debug_logging_active: Some(false),
+        };
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let req: irlume_common::Request = serde_json::from_str(&line).unwrap();
+            assert!(matches!(req, irlume_common::Request::Health));
+            let mut out = serde_json::to_vec(&reply).unwrap();
+            out.push(b'\n');
+            stream.write_all(&out).unwrap();
+        });
+        std::env::set_var("IRLUME_SOCKET", &sock);
+        let selected = select_doctor_camera_pair_with(
+            explicit_camera_env_pair(),
+            daemon_health_camera_pair,
+            || Some(("/dev/video6".into(), "/dev/video7".into())),
+            || panic!("hotplugged pair should satisfy select_pair"),
+        );
+        server.join().unwrap();
+        assert_eq!(
+            selected,
+            Some(("/dev/video6".to_owned(), "/dev/video7".to_owned())),
+            "empty ready daemon Health must fall back to local discovery for hotplugged cameras"
+        );
+    }
+
+    #[test]
+    fn passive_tui_doctor_emits_rgb_only_notice_only_on_webcam_only_hosts() {
+        use super::doctor_run_passive_tui;
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let _guard = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct EnvRestore {
+            sock: Option<std::ffi::OsString>,
+            cfg: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match self.sock.take() {
+                    Some(v) => std::env::set_var("IRLUME_SOCKET", v),
+                    None => std::env::remove_var("IRLUME_SOCKET"),
+                }
+                match self.cfg.take() {
+                    Some(v) => std::env::set_var("IRLUME_CONFIG_DIR", v),
+                    None => std::env::remove_var("IRLUME_CONFIG_DIR"),
+                }
+            }
+        }
+        struct CleanupDir(std::path::PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        struct CleanupSock(std::path::PathBuf);
+        impl Drop for CleanupSock {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _env_restore = EnvRestore {
+            sock: std::env::var_os("IRLUME_SOCKET"),
+            cfg: std::env::var_os("IRLUME_CONFIG_DIR"),
+        };
+
+        let cfg_dir =
+            std::env::temp_dir().join(format!("irlume-passive-doctor-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let _cfg_cleanup = CleanupDir(cfg_dir.clone());
+        std::env::set_var("IRLUME_CONFIG_DIR", &cfg_dir);
+
+        let notice =
+            "sensor tier note: RGB-only tier applies to eligible live-session lock screens only";
+        for (tag, tier, rgb_dev, ir_dev, ir_pair, expect_notice) in [
+            (
+                "webcam-only",
+                "convenience",
+                Some("/dev/video0"),
+                None,
+                false,
+                true,
+            ),
+            ("no-camera", "convenience", None, None, false, false),
+            (
+                "rgb-ir-pair",
+                "secure",
+                Some("/dev/video0"),
+                Some("/dev/video2"),
+                true,
+                false,
+            ),
+            (
+                "rgb-ir-pair-stale-false",
+                "secure",
+                Some("/dev/video0"),
+                Some("/dev/video2"),
+                false,
+                false,
+            ),
+        ] {
+            let sock = std::env::temp_dir().join(format!(
+                "irlume-passive-doctor-{tag}-{}.sock",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&sock);
+            let _sock_cleanup = CleanupSock(sock.clone());
+            let listener = UnixListener::bind(&sock).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_srv = Arc::clone(&stop);
+            let health_reply = irlume_common::Response::Health {
+                tier: tier.into(),
+                rgb_dev: rgb_dev.map(str::to_owned),
+                ir_dev: ir_dev.map(str::to_owned),
+                mesh: true,
+                adapter: false,
+                rgb_pad: None,
+                ir_pad: None,
+                version: "test".into(),
+                apparmor: None,
+                split_trust: Some(false),
+                model_cache: None,
+                capture_blocked: Some(false),
+                debug_logging_active: Some(false),
+            };
+            let server = std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop_srv.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else {
+                        break;
+                    };
+                    let mut line = String::new();
+                    if BufReader::new(&stream).read_line(&mut line).is_err() || line.is_empty() {
+                        continue;
+                    }
+                    let reply = match serde_json::from_str::<irlume_common::Request>(&line) {
+                        Ok(irlume_common::Request::Health) => health_reply.clone(),
+                        _ => irlume_common::Response::Error("not handled in test".into()),
+                    };
+                    let mut out = serde_json::to_vec(&reply).unwrap();
+                    out.push(b'\n');
+                    let _ = stream.write_all(&out);
+                }
+            });
+
+            std::env::set_var("IRLUME_SOCKET", &sock);
+            let mut report = crate::doctor_report::Report::new_collecting_notes();
+            let _ =
+                doctor_run_passive_tui(&mut report, &["--user".into(), "alice".into()], ir_pair);
+            stop.store(true, Ordering::Relaxed);
+            let _ = UnixStream::connect(&sock);
+            server.join().unwrap();
+
+            let (_checks, notes) = report.into_checks_and_notes();
+            let has_notice = notes.iter().any(|line| line.text.contains(notice));
+            assert_eq!(
+                has_notice, expect_notice,
+                "{tag}: expected RGB-only notice={expect_notice}, got notes={notes:#?}"
+            );
         }
     }
 }

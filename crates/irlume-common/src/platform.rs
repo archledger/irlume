@@ -85,10 +85,12 @@ pub enum SystemCommand {
     SystemdSysext,
     /// Vanilla OS A/B root transaction tool.
     Abroot,
+    /// udev control tool (`udevadm control --reload-rules`).
+    Udevadm,
 }
 
 impl SystemCommand {
-    const ALL: [Self; 35] = [
+    const ALL: [Self; 36] = [
         Self::Loginctl,
         Self::GnomeShell,
         Self::Semodule,
@@ -124,6 +126,7 @@ impl SystemCommand {
         Self::TransactionalUpdate,
         Self::SystemdSysext,
         Self::Abroot,
+        Self::Udevadm,
     ];
 
     /// The tool's file name, as a refusal names it.
@@ -165,6 +168,7 @@ impl SystemCommand {
             Self::TransactionalUpdate => "transactional-update",
             Self::SystemdSysext => "systemd-sysext",
             Self::Abroot => "abroot",
+            Self::Udevadm => "udevadm",
         }
     }
 
@@ -1471,7 +1475,7 @@ mod tests {
         }
         assert_eq!(
             SystemCommand::ALL.len(),
-            35,
+            36,
             "each fixed-location tool is listed once"
         );
     }
@@ -1500,6 +1504,7 @@ mod tests {
             (SystemCommand::Curl, "curl"),
             (SystemCommand::Gzip, "gzip"),
             (SystemCommand::Ls, "ls"),
+            (SystemCommand::Udevadm, "udevadm"),
         ];
         for (command, name) in expected {
             assert_eq!(command.basename(), name);

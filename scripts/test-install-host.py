@@ -130,7 +130,7 @@ if name == "systemctl":
         state["reloads"] += 1
     else:
         rc = 99
-elif name in ("systemd-tmpfiles", "apparmor_parser", "journalctl", "sleep"):
+elif name in ("systemd-tmpfiles", "apparmor_parser", "journalctl", "sleep", "udevadm"):
     pass
 else:
     rc = 99
@@ -221,6 +221,8 @@ def _build_bwrap_sandbox(
         "--bind", str(fs / "etc/tmpfiles.d"), "/etc/tmpfiles.d",
         "--bind", str(fs / "etc/pam.d"), "/etc/pam.d",
         "--bind", str(fs / "etc/apparmor.d"), "/etc/apparmor.d",
+        "--dir", "/etc/udev",
+        "--bind", str(fs / "etc/udev/rules.d"), "/etc/udev/rules.d",
         "--dir", "/var",
         "--bind", str(fs / "var/lib"), "/var/lib",
         "--dir", "/sys/module/apparmor/parameters",
@@ -445,6 +447,7 @@ class InstallHostTests(unittest.TestCase):
             "etc/tmpfiles.d",
             "etc/pam.d",
             "etc/apparmor.d",
+            "etc/udev/rules.d",
             "usr/local/bin",
             "usr/local/libexec",
             "usr/local/share",
@@ -471,6 +474,8 @@ class InstallHostTests(unittest.TestCase):
             fs / "usr/share/irlume",
             fs / "usr/lib64",
             fs / "usr/lib64/security",
+            fs / "etc/udev",
+            fs / "etc/udev/rules.d",
             fs / "var",
             fs / "var/lib",
         ):
@@ -597,7 +602,7 @@ class InstallHostTests(unittest.TestCase):
                 }
             )
         )
-        for cmd in ("systemctl", "systemd-tmpfiles", "apparmor_parser", "journalctl"):
+        for cmd in ("systemctl", "systemd-tmpfiles", "apparmor_parser", "journalctl", "udevadm"):
             shim = fs / "shims" / cmd
             shim.write_text(f"#!{sys.executable}\n{SHIM_BODY}")
             shim.chmod(0o755)
@@ -673,6 +678,16 @@ class InstallHostTests(unittest.TestCase):
         aa_dest = fs / "etc/apparmor.d/usr.local.bin.irlumed"
         self.assertEqual(aa_dest.read_bytes(), (ROOT / "packaging/apparmor/usr.local.bin.irlumed").read_bytes())
         self.assertIn(["apparmor_parser", "-r", "/etc/apparmor.d/usr.local.bin.irlumed"], calls)
+
+        # Udev IR-node hardening rule installed at 0644 and reloaded (never triggered)
+        udev_dest = fs / "etc/udev/rules.d/72-irlume-ir-nodes.rules"
+        self.assertEqual(
+            udev_dest.read_bytes(),
+            (ROOT / "packaging/udev/72-irlume-ir-nodes.rules").read_bytes(),
+        )
+        self.assertEqual(stat.S_IMODE(udev_dest.stat().st_mode), 0o644)
+        self.assertIn(["udevadm", "control", "--reload-rules"], calls)
+        self.assertFalse(any(c and c[0] == "udevadm" and "trigger" in c for c in calls))
 
         # Hardened unit derived from packaging/systemd/irlumed.service
         unit_path = fs / "etc/systemd/system/irlumed.service"

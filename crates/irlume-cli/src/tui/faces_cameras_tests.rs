@@ -2967,3 +2967,312 @@ fn split_pair_inventory_updates_ir_pair_and_hotplug_swap_cancels_confirmation() 
     drain_loads(&mut app);
     wait_live_done(&mut app);
 }
+
+#[test]
+fn capture_blocked_guards_camera_routes_confirm_time_and_f2_camera_actions() {
+    let _guard = dead_socket();
+    let mut app = live_test_app();
+    app.daemon_up = true;
+    app.advanced = true;
+    app.caps = irlume_camera::Caps {
+        rgb: true,
+        ir_pair: true,
+    };
+    app.pairs = vec![irlume_common::CameraPairInfo {
+        rgb: "/dev/video0".into(),
+        ir: "/dev/video2".into(),
+        name: Some("Integrated IR Camera".into()),
+        id: Some("04f2:b6bf".into()),
+        identity: Some("04f2:b6bf#ser1".into()),
+        handle: None,
+        port_chain: None,
+        descriptor_token: None,
+        serial_present: true,
+        fixed: true,
+        privacy: false,
+    }];
+    let now = app.now();
+    app.mark_fixture_observations_fresh(now);
+    app.recompute_visible();
+
+    // 1. F2 `Invocation::uses_camera()` covers `camera-mode` and `camera census`.
+    let all = actions::matching("");
+    let camera_mode_act = all
+        .iter()
+        .copied()
+        .find(|a| a.args == ["camera-mode"])
+        .expect("F2 camera-mode action");
+    let camera_census_act = all
+        .iter()
+        .copied()
+        .find(|a| a.args == ["camera", "census"])
+        .expect("F2 camera census action");
+    assert!(actions::Invocation {
+        action: camera_mode_act,
+        values: Vec::new(),
+    }
+    .uses_camera());
+    assert!(actions::Invocation {
+        action: camera_census_act,
+        values: Vec::new(),
+    }
+    .uses_camera());
+
+    // 2. Upfront `capture_blocked()` blocks SC_CAMERAS c/s/t, SC_REPAIR l, and F2 camera actions.
+    app.capture_blocked = true;
+    for (screen, key) in [
+        (SC_CAMERAS, KeyCode::Char('c')),
+        (SC_CAMERAS, KeyCode::Char('s')),
+        (SC_CAMERAS, KeyCode::Char('t')),
+        (SC_REPAIR, KeyCode::Char('l')),
+    ] {
+        app.screen = screen;
+        app.confirm = None;
+        app.error = None;
+        app.suspend = None;
+        app.on_key(key);
+        assert!(
+            app.confirm.is_none(),
+            "capture_blocked must refuse upfront on screen {screen} key {key:?}"
+        );
+        assert_eq!(app.error.as_deref(), Some(crate::CAPTURE_BLOCKED));
+    }
+    for action in [camera_mode_act, camera_census_act] {
+        app.confirm = None;
+        app.error = None;
+        app.suspend = None;
+        app.prepare_action(actions::Invocation {
+            action,
+            values: Vec::new(),
+        });
+        assert!(
+            app.confirm.is_none(),
+            "capture_blocked must refuse F2 {:?} upfront",
+            action.args
+        );
+        assert_eq!(app.error.as_deref(), Some(crate::CAPTURE_BLOCKED));
+    }
+
+    // 3. Mid-confirm `capture_blocked()` flip blocks `y` on c/s/t/l and F2 camera actions.
+    app.capture_blocked = false;
+    for (screen, key) in [
+        (SC_CAMERAS, KeyCode::Char('c')),
+        (SC_CAMERAS, KeyCode::Char('s')),
+        (SC_CAMERAS, KeyCode::Char('t')),
+        (SC_REPAIR, KeyCode::Char('l')),
+    ] {
+        app.screen = screen;
+        app.confirm = None;
+        app.error = None;
+        app.suspend = None;
+        app.capture_blocked = false;
+        app.on_key(key);
+        assert!(
+            app.confirm.is_some(),
+            "unblocked screen {screen} key {key:?} must open confirm modal"
+        );
+        app.capture_blocked = true;
+        app.on_key(KeyCode::Char('y'));
+        assert!(
+            app.suspend.is_none(),
+            "confirm-time capture_blocked must not suspend on screen {screen} key {key:?}"
+        );
+        assert!(
+            app.qualification_load.is_none(),
+            "confirm-time capture_blocked must not start qualification RPC"
+        );
+        assert_eq!(app.error.as_deref(), Some(crate::CAPTURE_BLOCKED));
+    }
+    for action in [camera_mode_act, camera_census_act] {
+        app.confirm = None;
+        app.error = None;
+        app.suspend = None;
+        app.capture_blocked = false;
+        app.prepare_action(actions::Invocation {
+            action,
+            values: Vec::new(),
+        });
+        assert!(
+            app.confirm.is_some(),
+            "unblocked F2 {:?} must open confirm modal",
+            action.args
+        );
+        app.capture_blocked = true;
+        app.on_key(KeyCode::Char('y'));
+        assert!(
+            app.suspend.is_none(),
+            "confirm-time capture_blocked must not suspend F2 {:?}",
+            action.args
+        );
+        assert_eq!(app.error.as_deref(), Some(crate::CAPTURE_BLOCKED));
+    }
+
+    drain_loads(&mut app);
+    wait_live_done(&mut app);
+}
+
+#[test]
+fn camera_detail_rows_parity_between_narrow_and_wide_inspector_and_wrap_prefixed() {
+    let _guard = dead_socket();
+    let mut app = live_test_app();
+    let now = app.now();
+    app.mark_fixture_observations_fresh(now);
+    app.profiles_loaded = true;
+    app.profiles = vec![
+        irlume_common::ProfileSummary {
+            name: "primary".into(),
+            scans: vec!["s1".into(), "s2".into()],
+            scans_by_recognizer: std::collections::BTreeMap::new(),
+            live_recognizer: None,
+            ir: None,
+            scan_captured_at: Vec::new(),
+            coverage: None,
+        },
+        irlume_common::ProfileSummary {
+            name: "glasses".into(),
+            scans: vec!["s1".into()],
+            scans_by_recognizer: std::collections::BTreeMap::new(),
+            live_recognizer: None,
+            ir: None,
+            scan_captured_at: Vec::new(),
+            coverage: None,
+        },
+    ];
+    app.primary_camera = Some(irlume_common::PrimaryCameraBinding {
+        rgb: Some("04f2:b6bf#prim".into()),
+        ir: Some("04f2:b6bf#prim".into()),
+        connected_handle: None,
+    });
+    app.camera_groups = vec![irlume_common::CameraGroupSummary {
+        id: "usb-dock".into(),
+        rgb: Some("046d:085e#sec1".into()),
+        ir: Some("046d:085e#sec1".into()),
+        connected: true,
+        selected: false,
+        stale: true,
+        generation: 3,
+        connected_handle: None,
+        profiles: vec![irlume_common::CameraGroupProfileSummary {
+            profile: "primary".into(),
+            scans: 3,
+            capture_target_met: true,
+            calibration_fittable: true,
+            compatible_rgb_candidates: 3,
+            compatible_ir_pairs: 3,
+            calibrated: true,
+            first_captured_at: None,
+            last_captured_at: None,
+        }],
+    }];
+    let capture_span = Span::raw("concurrent (qualified)");
+    let pairs = [
+        (
+            irlume_common::CameraPairInfo {
+                rgb: "/dev/video0".into(),
+                ir: "/dev/video2".into(),
+                name: Some("Built-in IR".into()),
+                id: Some("04f2:b6bf".into()),
+                identity: Some("04f2:b6bf#prim".into()),
+                handle: None,
+                port_chain: None,
+                descriptor_token: None,
+                serial_present: true,
+                fixed: true,
+                privacy: false,
+            },
+            true,
+        ),
+        (
+            irlume_common::CameraPairInfo {
+                rgb: "/dev/video4".into(),
+                ir: "/dev/video6".into(),
+                name: Some("External Hello".into()),
+                id: Some("046d:085e".into()),
+                identity: Some("046d:085e#sec1".into()),
+                handle: None,
+                port_chain: None,
+                descriptor_token: None,
+                serial_present: false,
+                fixed: false,
+                privacy: true,
+            },
+            false,
+        ),
+        (
+            irlume_common::CameraPairInfo {
+                rgb: "/dev/video8".into(),
+                ir: "/dev/video10".into(),
+                name: Some("Unenrolled USB".into()),
+                id: Some("1234:5678".into()),
+                identity: Some("1234:5678#u1".into()),
+                handle: None,
+                port_chain: None,
+                descriptor_token: None,
+                serial_present: true,
+                fixed: false,
+                privacy: false,
+            },
+            false,
+        ),
+    ];
+
+    for (pair, configured) in &pairs {
+        let narrow = app.camera_details_lines(pair, *configured);
+        let argb = if *configured { pair.rgb.as_str() } else { "" };
+        let air = if *configured { pair.ir.as_str() } else { "" };
+        let wide = app.camera_inspector_spec(Some(pair), argb, air, &capture_span, false);
+        assert_eq!(narrow.len(), 6);
+        let narrow_title: String = narrow[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        match &wide.items[0] {
+            widgets::InspectorItem::Section(title) => {
+                assert!(
+                    narrow_title.contains(title.as_str()),
+                    "narrow title {narrow_title:?} must contain wide section {title:?}"
+                );
+            }
+            _ => panic!("expected InspectorItem::Section at index 0"),
+        }
+        for (idx, expected_label) in ["identity", "nodes", "connection", "enrolled", "privacy"]
+            .iter()
+            .enumerate()
+        {
+            let narrow_row: String = narrow[idx + 1]
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect();
+            match &wide.items[idx + 1] {
+                widgets::InspectorItem::Kv { label, value, .. } => {
+                    assert_eq!(label, *expected_label);
+                    assert!(
+                        narrow_row.contains(label.as_str()) && narrow_row.contains(value.as_str()),
+                        "row {expected_label} mismatch: narrow={narrow_row:?}, wide={value:?}"
+                    );
+                }
+                _ => panic!("expected InspectorItem::Kv for {expected_label}"),
+            }
+        }
+    }
+
+    // Verify `wrap_prefixed` for both advisory-prefixed and plain wrapping.
+    let adv = views::devices::wrap_prefixed("alpha beta gamma delta", 16, " ⚠ ", "   ");
+    assert!(adv.len() >= 2, "{adv:?}");
+    assert!(adv[0].starts_with(" ⚠ "), "{adv:?}");
+    assert!(adv[1].starts_with("   "), "{adv:?}");
+
+    let plain = views::devices::wrap_prefixed("alpha beta gamma delta", 12, "", "");
+    assert!(plain.len() >= 2, "{plain:?}");
+    assert!(!plain[0].starts_with(' '), "{plain:?}");
+
+    assert_eq!(
+        views::devices::wrap_prefixed("", 20, " ⚠ ", "   "),
+        vec![" ⚠ ".to_string()]
+    );
+    assert_eq!(
+        views::devices::wrap_prefixed("", 20, "", ""),
+        vec![String::new()]
+    );
+
+    drain_loads(&mut app);
+    wait_live_done(&mut app);
+}

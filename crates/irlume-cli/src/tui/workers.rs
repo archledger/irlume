@@ -304,7 +304,11 @@ impl App {
                 }
             }
         }
-        if let Some(result) = receive_finished(&self.v4l2_inspect_load) {
+        if let Some(result) = self
+            .v4l2_inspect_load
+            .as_ref()
+            .and_then(V4l2InspectLoad::try_recv)
+        {
             self.v4l2_inspect_load = None;
             match result {
                 Ok((gen, _)) if gen != self.v4l2_inspect_gen => {
@@ -332,8 +336,9 @@ impl App {
                     );
                 }
                 Ok((_, Err(msg))) => {
-                    self.v4l2_inspect = V4l2InspectState::Error(msg.clone());
-                    self.log('!', format!("RGB V4L2 inspection: {msg}"));
+                    let scrubbed = printable(&msg);
+                    self.v4l2_inspect = V4l2InspectState::Error(scrubbed.clone());
+                    self.log('!', format!("RGB V4L2 inspection: {scrubbed}"));
                 }
                 Err(()) => {
                     let msg = "V4L2 inspection worker ended without a result.".to_string();
@@ -1357,6 +1362,7 @@ impl App {
                         if let Some(enrollment) = &self.enroll {
                             enrollment.stop.store(true, Ordering::Relaxed);
                         }
+                        self.invalidate_v4l2_inspect();
                         self.close_active_sheets();
                         self.quit = true;
                     } else if !key.modifiers.contains(KeyModifiers::CONTROL)

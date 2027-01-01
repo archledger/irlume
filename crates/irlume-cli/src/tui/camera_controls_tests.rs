@@ -126,7 +126,10 @@ fn camera_controls_renders_all_registry_keys_future_keys_and_navigation() {
 
     // Cameras quick-jump `[o]` opens Camera Controls while `[c]` still inspects qualification.
     app.on_key(KeyCode::Char('c'));
-    assert!(matches!(app.confirm, Some((_, _, ConfirmAct::CameraQualification))));
+    assert!(matches!(
+        app.confirm,
+        Some((_, _, ConfirmAct::CameraQualification))
+    ));
     app.confirm = None;
     app.on_key(KeyCode::Char('o'));
     assert_eq!(app.screen, SC_CAMERA_CONTROLS);
@@ -164,8 +167,10 @@ fn camera_controls_subtabs_filter_by_keyboard_and_mouse() {
     let area = Rect::new(0, 0, 140, 38);
     let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
     term.draw(|f| app.draw(f)).unwrap();
-    let ir_tab = target_rect(&app, |c| matches!(c, Click::CameraTab(CameraControlsTab::IrWashout)))
-        .expect("IR & Washout sub-tab hitbox");
+    let ir_tab = target_rect(&app, |c| {
+        matches!(c, Click::CameraTab(CameraControlsTab::IrWashout))
+    })
+    .expect("IR & Washout sub-tab hitbox");
     app.on_click(ir_tab.x, ir_tab.y, area);
     assert_eq!(app.cam_ctrl_tab, CameraControlsTab::IrWashout);
 }
@@ -197,9 +202,10 @@ fn camera_controls_toggle_and_segmented_interactions_respect_enter_non_mutation(
     let area = Rect::new(0, 0, 140, 38);
     let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
     term.draw(|f| app.draw(f)).unwrap();
-    let toggle_rect =
-        target_rect(&app, |c| matches!(c, Click::SettingToggle(SettingKey::RgbBlc)))
-            .expect("rgb_blc toggle hitbox");
+    let toggle_rect = target_rect(&app, |c| {
+        matches!(c, Click::SettingToggle(SettingKey::RgbBlc))
+    })
+    .expect("rgb_blc toggle hitbox");
     app.on_click(toggle_rect.x, toggle_rect.y, area);
     assert!(matches!(
         &app.confirm,
@@ -235,11 +241,7 @@ fn camera_controls_toggle_and_segmented_interactions_respect_enter_non_mutation(
         ("zero", "auto"),
     ] {
         if let Some(snap) = app.settings_snapshot.as_mut() {
-            if let Some(obs) = snap
-                .settings
-                .iter_mut()
-                .find(|o| o.key == "rgb_blc_policy")
-            {
+            if let Some(obs) = snap.settings.iter_mut().find(|o| o.key == "rgb_blc_policy") {
                 obs.effective_value = Some(current.to_owned());
             }
         }
@@ -261,11 +263,7 @@ fn camera_controls_toggle_and_segmented_interactions_respect_enter_non_mutation(
     }
     app.confirm = None;
     if let Some(snap) = app.settings_snapshot.as_mut() {
-        if let Some(obs) = snap
-            .settings
-            .iter_mut()
-            .find(|o| o.key == "rgb_blc_policy")
-        {
+        if let Some(obs) = snap.settings.iter_mut().find(|o| o.key == "rgb_blc_policy") {
             obs.effective_value = Some("auto".to_owned());
         }
     }
@@ -432,7 +430,14 @@ fn security_and_reset_modals_show_exact_yes_commands_and_delegate_to_config_cli(
     app.on_key(KeyCode::Char('R'));
     assert!(matches!(
         app.confirm,
-        Some((_, _, ConfirmAct::Sus(Suspend::ConfigReset { target: ConfigResetTarget::Section(SettingSection::Settings), needs_yes: true })))
+        Some((
+            _,
+            _,
+            ConfirmAct::Sus(Suspend::ConfigReset {
+                target: ConfigResetTarget::Section(SettingSection::Settings),
+                needs_yes: true
+            })
+        ))
     ));
 }
 
@@ -441,8 +446,7 @@ fn nixos_readonly_symlink_banner_blocks_mutations_with_warning_toast() {
     let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut app = camera_controls_app();
     app.settings_read_only = Some(
-        "refusing: /etc/irlume/settings.conf is a declaratively managed symlink (NixOS)"
-            .to_owned(),
+        "refusing: /etc/irlume/settings.conf is a declaratively managed symlink (NixOS)".to_owned(),
     );
 
     // Banner visible on Camera Controls and Settings, citing the real NixOS option.
@@ -451,20 +455,14 @@ fn nixos_readonly_symlink_banner_blocks_mutations_with_warning_toast() {
         cam_text.contains("environment.etc.\"irlume/settings.conf\""),
         "{cam_text}"
     );
-    assert!(
-        !cam_text.contains("services.irlume.settings"),
-        "{cam_text}"
-    );
+    assert!(!cam_text.contains("services.irlume.settings"), "{cam_text}");
     app.screen = SC_SETTINGS;
     let set_text = draw_text_at(&app, 140, 38);
     assert!(
         set_text.contains("environment.etc.\"irlume/settings.conf\""),
         "{set_text}"
     );
-    assert!(
-        !set_text.contains("services.irlume.settings"),
-        "{set_text}"
-    );
+    assert!(!set_text.contains("services.irlume.settings"), "{set_text}");
     app.screen = SC_CAMERA_CONTROLS;
 
     // Attempting Space toggle or R reset is blocked with a warning toast and no confirm modal.
@@ -503,7 +501,11 @@ fn env_override_locks_local_mutations_and_guides_daemon_dropin_overrides() {
     assert!(app.confirm.is_none() && app.suspend.is_none());
     let toast = app.toasts.back().expect("env lock toast");
     assert_eq!(toast.kind, ToastKind::Warn);
-    assert!(toast.message.contains("IRLUME_RGB_BLC"), "{}", toast.message);
+    assert!(
+        toast.message.contains("IRLUME_RGB_BLC"),
+        "{}",
+        toast.message
+    );
 
     drop(blc_guard);
     let _blc_cleared = EnvRestoreGuard::capture(&["IRLUME_RGB_BLC"]);
@@ -616,12 +618,18 @@ fn settings_screen_integrates_all_registry_keys_subtabs_and_inspector() {
     let top_text = draw_text_at(&app, 140, 38);
     assert!(top_text.contains("General & Security"), "{top_text}");
     assert!(top_text.contains("Performance & Cache"), "{top_text}");
-    assert!(top_text.contains("pam_irlume and irlumed must agree"), "{top_text}");
+    assert!(
+        top_text.contains("pam_irlume and irlumed must agree"),
+        "{top_text}"
+    );
 
     // Navigating down with keyboard reveals the lower additional settings rows cleanly.
     app.on_key(KeyCode::Char('G'));
     let bottom_text = draw_text_at(&app, 140, 38);
-    assert!(bottom_text.contains("Grouped PAD Evidence"), "{bottom_text}");
+    assert!(
+        bottom_text.contains("Grouped PAD Evidence"),
+        "{bottom_text}"
+    );
     assert!(
         bottom_text.contains("Allow External Split Cameras"),
         "{bottom_text}"
@@ -643,7 +651,10 @@ fn settings_screen_integrates_all_registry_keys_subtabs_and_inspector() {
     .expect("Performance & Cache sub-tab");
     app.on_click(perf_tab.x, perf_tab.y, area);
     assert_eq!(app.settings_tab, SettingsControlsTab::PerformanceCache);
-    assert_eq!(app.settings_section_keys(), vec![SettingKey::GraceMs, SettingKey::ModelCache]);
+    assert_eq!(
+        app.settings_section_keys(),
+        vec![SettingKey::GraceMs, SettingKey::ModelCache]
+    );
 
     // Clicking `10s` segment on `grace_ms` opens ConfigSet("10000"), `Def` opens ConfigReset.
     term.draw(|f| app.draw(f)).unwrap();
@@ -666,11 +677,10 @@ fn settings_screen_integrates_all_registry_keys_subtabs_and_inspector() {
     .expect("grace_ms Def segment");
     app.on_click(def_s.x, def_s.y, area);
     assert!(app.confirm.is_none());
-    assert!(
-        app.toasts
-            .back()
-            .is_some_and(|t| t.message.contains("already using per-service defaults"))
-    );
+    assert!(app
+        .toasts
+        .back()
+        .is_some_and(|t| t.message.contains("already using per-service defaults")));
 
     // Once grace_ms has a saved override, clicking `Def` opens ConfigReset.
     if let Some(snap) = app.settings_snapshot.as_mut() {
@@ -692,7 +702,14 @@ fn settings_screen_integrates_all_registry_keys_subtabs_and_inspector() {
     app.on_click(def_s.x, def_s.y, area);
     assert!(matches!(
         app.confirm,
-        Some((_, _, ConfirmAct::Sus(Suspend::ConfigReset { target: ConfigResetTarget::Key(SettingKey::GraceMs), .. })))
+        Some((
+            _,
+            _,
+            ConfirmAct::Sus(Suspend::ConfigReset {
+                target: ConfigResetTarget::Key(SettingKey::GraceMs),
+                ..
+            })
+        ))
     ));
 }
 
@@ -734,7 +751,10 @@ fn command_palette_ctrl_k_filters_jumps_and_dismisses_cleanly() {
     app.on_key(KeyCode::Enter);
     assert!(app.palette.is_none());
     assert_eq!(app.screen, SC_CAMERA_CONTROLS);
-    assert_eq!(app.selected_setting_key(), Some(SettingKey::IrAmbientSubtract));
+    assert_eq!(
+        app.selected_setting_key(),
+        Some(SettingKey::IrAmbientSubtract)
+    );
 
     // Re-open palette and verify outside-backdrop click dismisses it cleanly.
     app.toggle_command_palette();
@@ -820,10 +840,7 @@ fn right_click_context_menu_toggles_resets_and_copies_cli_via_osc52() {
         "\x1b]52;c;{}\x07",
         views::settings_controls::encode_base64(expected_cmd.as_bytes())
     );
-    assert_eq!(
-        String::from_utf8_lossy(&app.clipboard_output),
-        expected_osc
-    );
+    assert_eq!(String::from_utf8_lossy(&app.clipboard_output), expected_osc);
     let toast = app.toasts.back().expect("copy toast");
     assert!(toast.message.contains(expected_cmd), "{}", toast.message);
 
@@ -839,11 +856,17 @@ fn right_click_context_menu_toggles_resets_and_copies_cli_via_osc52() {
         assert!(app.clipboard_output.is_empty());
         let fallback = app.toasts.back().expect("fallback toast");
         assert!(
-            fallback.message.contains("CLI command (clipboard unavailable):"),
+            fallback
+                .message
+                .contains("CLI command (clipboard unavailable):"),
             "TERM={unsupported} toast: {}",
             fallback.message
         );
-        assert!(fallback.message.contains(expected_cmd), "{}", fallback.message);
+        assert!(
+            fallback.message.contains(expected_cmd),
+            "{}",
+            fallback.message
+        );
     }
     app.clipboard_output.clear();
     std::env::set_var("TERM", "xterm-256color");
@@ -856,12 +879,19 @@ fn right_click_context_menu_toggles_resets_and_copies_cli_via_osc52() {
     term.draw(|f| app.draw_window(f)).unwrap();
     app.on_right_click(row_rect.x + 2, row_rect.y, area);
     term.draw(|f| app.draw_window(f)).unwrap();
-    let reset_rect = target_rect(&app, |c| matches!(c, Click::ContextMenuItem(1)))
-        .expect("Reset key hitbox");
+    let reset_rect =
+        target_rect(&app, |c| matches!(c, Click::ContextMenuItem(1))).expect("Reset key hitbox");
     app.on_click(reset_rect.x, reset_rect.y, area);
     assert!(matches!(
         app.confirm,
-        Some((_, _, ConfirmAct::Sus(Suspend::ConfigReset { target: ConfigResetTarget::Key(SettingKey::RgbBlc), .. })))
+        Some((
+            _,
+            _,
+            ConfirmAct::Sus(Suspend::ConfigReset {
+                target: ConfigResetTarget::Key(SettingKey::RgbBlc),
+                ..
+            })
+        ))
     ));
 }
 
@@ -886,7 +916,11 @@ fn v4l2_inspect_is_on_demand_only_and_renders_spinner_loaded_empty_and_error() {
     // open + restoration on close, without spawning a probe yet.
     app.on_key(KeyCode::Char('p'));
     assert!(matches!(app.confirm, Some((_, _, ConfirmAct::InspectV4l2))));
-    let confirm_body = app.confirm.as_ref().map(|(b, _, _)| b.as_str()).unwrap_or("");
+    let confirm_body = app
+        .confirm
+        .as_ref()
+        .map(|(b, _, _)| b.as_str())
+        .unwrap_or("");
     assert!(
         confirm_body.contains("briefly opens the camera")
             && confirm_body.contains("restores temporary session controls on close (best-effort; does not write persistent config)"),
@@ -905,8 +939,8 @@ fn v4l2_inspect_is_on_demand_only_and_renders_spinner_loaded_empty_and_error() {
     let area = Rect::new(0, 0, 140, 38);
     let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
     term.draw(|f| app.draw(f)).unwrap();
-    let btn = target_rect(&app, |c| matches!(c, Click::InspectV4l2))
-        .expect("Inspect V4L2 button hitbox");
+    let btn =
+        target_rect(&app, |c| matches!(c, Click::InspectV4l2)).expect("Inspect V4L2 button hitbox");
     app.on_click(btn.x, btn.y, area);
     assert!(matches!(app.confirm, Some((_, _, ConfirmAct::InspectV4l2))));
     app.on_key(KeyCode::Esc);
@@ -934,7 +968,7 @@ fn v4l2_inspect_is_on_demand_only_and_renders_spinner_loaded_empty_and_error() {
     // Injecting an in-flight channel simulates confirmed Probing state.
     let (tx, rx) = mpsc::channel();
     app.v4l2_inspect = V4l2InspectState::Probing;
-    app.v4l2_inspect_load = Some(rx);
+    app.v4l2_inspect_load = Some(V4l2InspectLoad::from_rx(rx));
     let probing_text = draw_text_at(&app, 140, 38);
     assert!(
         probing_text.contains("Inspecting RGB V4L2 controls"),
@@ -977,13 +1011,15 @@ fn v4l2_inspect_is_on_demand_only_and_renders_spinner_loaded_empty_and_error() {
 
     // Empty and Error states render cleanly.
     let (tx_empty, rx_empty) = mpsc::channel();
-    app.v4l2_inspect_load = Some(rx_empty);
-    tx_empty.send((app.v4l2_inspect_gen, Ok(Vec::new()))).unwrap();
+    app.v4l2_inspect_load = Some(V4l2InspectLoad::from_rx(rx_empty));
+    tx_empty
+        .send((app.v4l2_inspect_gen, Ok(Vec::new())))
+        .unwrap();
     app.poll();
     assert!(matches!(app.v4l2_inspect, V4l2InspectState::Empty(_)));
 
     let (tx_err, rx_err) = mpsc::channel();
-    app.v4l2_inspect_load = Some(rx_err);
+    app.v4l2_inspect_load = Some(V4l2InspectLoad::from_rx(rx_err));
     tx_err
         .send((app.v4l2_inspect_gen, Err("camera busy".into())))
         .unwrap();
@@ -1009,9 +1045,15 @@ fn responsive_layouts_140x38_90x24_80x24_keep_controls_scrollbar_and_bounds_clea
     for screen in [SC_CAMERA_CONTROLS, SC_SETTINGS] {
         app.screen = screen;
         let text = draw_text_at(&app, 140, 38);
-        assert!(text.contains("/etc/irlume/settings.conf"), "screen {screen}:\n{text}");
+        assert!(
+            text.contains("/etc/irlume/settings.conf"),
+            "screen {screen}:\n{text}"
+        );
         assert!(text.contains("Restart irlumed"), "screen {screen}:\n{text}");
-        assert!(!text.contains('\u{2014}'), "no Unicode em dash allowed:\n{text}");
+        assert!(
+            !text.contains('\u{2014}'),
+            "no Unicode em dash allowed:\n{text}"
+        );
     }
 
     // 90x24 and 80x24: compact strip visible, scrollbar thumb present on Camera Controls,
@@ -1022,7 +1064,10 @@ fn responsive_layouts_140x38_90x24_80x24_keep_controls_scrollbar_and_bounds_clea
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
             term.draw(|f| app.draw(f)).unwrap();
             let text = rendered(&term);
-            assert!(!text.contains('\u{2014}'), "{w}x{h} screen {screen}:\n{text}");
+            assert!(
+                !text.contains('\u{2014}'),
+                "{w}x{h} screen {screen}:\n{text}"
+            );
             if screen == SC_CAMERA_CONTROLS {
                 assert!(
                     text.contains('█'),
@@ -1087,22 +1132,38 @@ fn camera_controls_and_settings_meet_wcag_aa_and_no_color_zero_color_leak() {
     let themes = [
         (
             "Breeze Dark",
-            theme::Theme::resolve(theme::ThemePolarity::Dark, theme::ColorDepth::TrueColor, false),
+            theme::Theme::resolve(
+                theme::ThemePolarity::Dark,
+                theme::ColorDepth::TrueColor,
+                false,
+            ),
             (0x23, 0x26, 0x29),
         ),
         (
             "Breeze Light",
-            theme::Theme::resolve(theme::ThemePolarity::Light, theme::ColorDepth::TrueColor, false),
+            theme::Theme::resolve(
+                theme::ThemePolarity::Light,
+                theme::ColorDepth::TrueColor,
+                false,
+            ),
             (0xEF, 0xF0, 0xF1),
         ),
         (
             "Ansi256 Dark",
-            theme::Theme::resolve(theme::ThemePolarity::Dark, theme::ColorDepth::Ansi256, false),
+            theme::Theme::resolve(
+                theme::ThemePolarity::Dark,
+                theme::ColorDepth::Ansi256,
+                false,
+            ),
             (0x23, 0x26, 0x29),
         ),
         (
             "Ansi256 Light",
-            theme::Theme::resolve(theme::ThemePolarity::Light, theme::ColorDepth::Ansi256, false),
+            theme::Theme::resolve(
+                theme::ThemePolarity::Light,
+                theme::ColorDepth::Ansi256,
+                false,
+            ),
             (0xEF, 0xF0, 0xF1),
         ),
     ];
@@ -1136,11 +1197,19 @@ fn camera_controls_and_settings_meet_wcag_aa_and_no_color_zero_color_leak() {
     for (label, mono) in [
         (
             "NO_COLOR=1",
-            theme::Theme::resolve(theme::ThemePolarity::Dark, theme::ColorDepth::Monochrome, false),
+            theme::Theme::resolve(
+                theme::ThemePolarity::Dark,
+                theme::ColorDepth::Monochrome,
+                false,
+            ),
         ),
         (
             "high-contrast",
-            theme::Theme::resolve(theme::ThemePolarity::Dark, theme::ColorDepth::TrueColor, true),
+            theme::Theme::resolve(
+                theme::ThemePolarity::Dark,
+                theme::ColorDepth::TrueColor,
+                true,
+            ),
         ),
     ] {
         theme::with_test_theme(mono, || {
@@ -1155,14 +1224,18 @@ fn camera_controls_and_settings_meet_wcag_aa_and_no_color_zero_color_leak() {
                 term.draw(|f| app.draw(f)).unwrap();
                 for cell in &term.backend().buffer().content {
                     assert_eq!(
-                        cell.fg, Color::Reset,
+                        cell.fg,
+                        Color::Reset,
                         "{label} screen {screen} leaked fg color {:?} on '{}'",
-                        cell.fg, cell.symbol()
+                        cell.fg,
+                        cell.symbol()
                     );
                     assert_eq!(
-                        cell.bg, Color::Reset,
+                        cell.bg,
+                        Color::Reset,
                         "{label} screen {screen} leaked bg color {:?} on '{}'",
-                        cell.bg, cell.symbol()
+                        cell.bg,
+                        cell.symbol()
                     );
                 }
             }
@@ -1255,7 +1328,10 @@ fn settings_origin_observation_handles_daemon_older_daemon_and_unreachable() {
         Some(SettingsOrigin::LocalDaemonUnavailable)
     );
     let unavail_text = draw_text_at(&app, 140, 38);
-    assert!(unavail_text.contains("Daemon unreachable"), "{unavail_text}");
+    assert!(
+        unavail_text.contains("Daemon unreachable"),
+        "{unavail_text}"
+    );
 }
 
 #[test]
@@ -1342,7 +1418,11 @@ fn unknown_and_unreadable_observations_never_guess_toggle_direction() {
             SettingKey::FaceSensorPolicy,
             SettingKey::AllowExternalSplitCameras,
         ] {
-            if let Some(obs) = snap.settings.iter_mut().find(|o| o.setting_key() == Some(key)) {
+            if let Some(obs) = snap
+                .settings
+                .iter_mut()
+                .find(|o| o.setting_key() == Some(key))
+            {
                 obs.source = SettingSource::Unreadable;
                 obs.effective_value = None;
                 obs.file_value = None;
@@ -1361,7 +1441,14 @@ fn unknown_and_unreadable_observations_never_guess_toggle_direction() {
     assert!(
         matches!(
             app2.confirm,
-            Some((_, _, ConfirmAct::Sus(Suspend::ConfigSet { key: SettingKey::GraceMs, .. })))
+            Some((
+                _,
+                _,
+                ConfirmAct::Sus(Suspend::ConfigSet {
+                    key: SettingKey::GraceMs,
+                    ..
+                })
+            ))
         ),
         "GraceMs built-in default (effective_value=None, source=Default) must still cycle"
     );
@@ -1381,7 +1468,11 @@ fn daemon_env_override_blocks_consent_and_biopolicy_via_space_and_reset() {
             ),
             (SettingKey::EnforceBiopolicy, "IRLUME_ENFORCE_BIOPOLICY"),
         ] {
-            if let Some(obs) = snap.settings.iter_mut().find(|o| o.setting_key() == Some(key)) {
+            if let Some(obs) = snap
+                .settings
+                .iter_mut()
+                .find(|o| o.setting_key() == Some(key))
+            {
                 obs.source = SettingSource::EnvOverride;
                 obs.env_overridden = true;
                 obs.active_env_var = Some(env_var.into());
@@ -1467,7 +1558,10 @@ fn settings_right_click_hits_track_wrapped_visual_rows_when_scrolled() {
     term.draw(|f| app.draw_window(f)).unwrap();
 
     let (_, _, scroll, _) = app.page_view.get();
-    assert!(scroll > 0, "SC_SETTINGS at 80x24 should scroll to model_cache");
+    assert!(
+        scroll > 0,
+        "SC_SETTINGS at 80x24 should scroll to model_cache"
+    );
 
     // Find the recorded screen-space hitbox for `model_cache` and verify the
     // rendered terminal buffer at that exact row actually contains "Model Cache".
@@ -1499,9 +1593,9 @@ fn settings_right_click_hits_track_wrapped_visual_rows_when_scrolled() {
 #[test]
 fn post_mutation_settings_load_abort_and_invalidation_do_not_stall_or_apply_stale() {
     let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    use std::os::unix::process::ExitStatusExt;
     use irlume_common::client::SettingsOrigin;
     use irlume_common::settings::{SettingKey, SettingSource};
+    use std::os::unix::process::ExitStatusExt;
 
     let mut app = camera_controls_app();
     // 1. Start an in-flight settings cycle, then drop it inside `sudo_step_as_ok`.
@@ -1510,7 +1604,10 @@ fn post_mutation_settings_load_abort_and_invalidation_do_not_stall_or_apply_stal
     let (_tx_old, rx_old) = mpsc::channel();
     app.settings_load = Some(rx_old);
     app.mock_sudo_status = Some(Box::new(|_| Ok(std::process::ExitStatus::from_raw(0))));
-    assert!(app.sudo_step_ok("save rgb_blc=0", &["irlume", "config", "set", "rgb_blc", "0"]));
+    assert!(app.sudo_step_ok(
+        "save rgb_blc=0",
+        &["irlume", "config", "set", "rgb_blc", "0"]
+    ));
     assert!(app.settings_load.is_none());
     assert!(
         app.freshness
@@ -1685,7 +1782,7 @@ fn v4l2_inspect_generation_drops_stale_results_on_invalidation_hotplug_and_captu
     let stale_gen = app.v4l2_inspect_gen;
     let (tx, rx) = mpsc::channel();
     app.v4l2_inspect = V4l2InspectState::Probing;
-    app.v4l2_inspect_load = Some(rx);
+    app.v4l2_inspect_load = Some(V4l2InspectLoad::from_rx(rx));
 
     // Invalidate daemon observations -> resets to Idle and advances generation.
     app.invalidate_daemon_observations();
@@ -1694,7 +1791,7 @@ fn v4l2_inspect_generation_drops_stale_results_on_invalidation_hotplug_and_captu
 
     // Injecting the stale generation result back on a receiver is dropped.
     let (tx2, rx2) = mpsc::channel();
-    app.v4l2_inspect_load = Some(rx2);
+    app.v4l2_inspect_load = Some(V4l2InspectLoad::from_rx(rx2));
     tx2.send((
         stale_gen,
         Ok(vec![irlume_common::RgbControlDiagnostic {
@@ -1828,7 +1925,10 @@ fn overlay_focus_narrow_details_noop_segment_copy_and_ansi16_checks() {
     app.confirm = None;
     app.toasts.clear();
     app.request_setting_set(SettingKey::ProfileRgbFormat, "auto");
-    assert!(app.confirm.is_none(), "already-active segment must not open modal");
+    assert!(
+        app.confirm.is_none(),
+        "already-active segment must not open modal"
+    );
     assert!(
         app.toasts
             .back()
@@ -1837,20 +1937,27 @@ fn overlay_focus_narrow_details_noop_segment_copy_and_ansi16_checks() {
     );
 
     // 6. GraceMs & RgbBlc copy accuracy & RestartDaemonOnly command alignment.
-    assert!(views::settings_controls::setting_short_desc(SettingKey::GraceMs)
-        .contains("15s login / 10s sudo"));
-    assert!(views::settings_controls::setting_safety_note(SettingKey::GraceMs)
-        .contains("15000 ms login/lock, 10000 ms sudo/polkit"));
-    assert!(views::settings_controls::setting_short_desc(SettingKey::RgbBlc)
-        .contains("kill switch"));
-    assert!(views::settings_controls::setting_short_desc(SettingKey::RgbBlc)
-        .contains("backlight compensation"));
-    assert!(!views::settings_controls::setting_short_desc(SettingKey::RgbBlc)
-        .contains("neutral"));
-    assert!(views::settings_controls::setting_safety_note(SettingKey::RgbBlc)
-        .contains("min(2, maximum)"));
-    let blc_policy_note =
-        views::settings_controls::setting_safety_note(SettingKey::RgbBlcPolicy);
+    assert!(
+        views::settings_controls::setting_short_desc(SettingKey::GraceMs)
+            .contains("15s login / 10s sudo")
+    );
+    assert!(
+        views::settings_controls::setting_safety_note(SettingKey::GraceMs)
+            .contains("15000 ms login/lock, 10000 ms sudo/polkit")
+    );
+    assert!(
+        views::settings_controls::setting_short_desc(SettingKey::RgbBlc).contains("kill switch")
+    );
+    assert!(
+        views::settings_controls::setting_short_desc(SettingKey::RgbBlc)
+            .contains("backlight compensation")
+    );
+    assert!(!views::settings_controls::setting_short_desc(SettingKey::RgbBlc).contains("neutral"));
+    assert!(
+        views::settings_controls::setting_safety_note(SettingKey::RgbBlc)
+            .contains("min(2, maximum)")
+    );
+    let blc_policy_note = views::settings_controls::setting_safety_note(SettingKey::RgbBlcPolicy);
     assert!(
         blc_policy_note.contains("RAII restore")
             && blc_policy_note.contains("two-sided PAD")
@@ -1858,8 +1965,7 @@ fn overlay_focus_narrow_details_noop_segment_copy_and_ansi16_checks() {
             && !blc_policy_note.contains('\u{2014}'),
         "{blc_policy_note}"
     );
-    let profile_blc_note =
-        views::settings_controls::setting_safety_note(SettingKey::ProfileRgbBlc);
+    let profile_blc_note = views::settings_controls::setting_safety_note(SettingKey::ProfileRgbBlc);
     assert!(
         profile_blc_note.contains("preferred_rgb_blc")
             && profile_blc_note.contains("IRLUME_PROFILE_RGB_BLC=0")
@@ -1879,14 +1985,20 @@ fn overlay_focus_narrow_details_noop_segment_copy_and_ansi16_checks() {
             && !proactive_note.contains('\u{2014}'),
         "{proactive_note}"
     );
-    assert!(!views::settings_controls::setting_safety_note(SettingKey::FaceSensorPolicy)
-        .contains("[c]"));
+    assert!(
+        !views::settings_controls::setting_safety_note(SettingKey::FaceSensorPolicy)
+            .contains("[c]")
+    );
     app.open_restart_daemon_confirm();
     assert!(matches!(
         app.confirm,
         Some((_, _, ConfirmAct::Sus(Suspend::RestartDaemonOnly)))
     ));
-    let restart_body = app.confirm.as_ref().map(|(b, _, _)| b.as_str()).unwrap_or("");
+    let restart_body = app
+        .confirm
+        .as_ref()
+        .map(|(b, _, _)| b.as_str())
+        .unwrap_or("");
     assert!(
         restart_body.contains("sudo systemctl restart irlumed")
             && !restart_body.contains("systemctl enable"),
@@ -1982,7 +2094,10 @@ fn unobserved_settings_stay_unknown_and_refuse_toggle_until_snapshot_arrives() {
     assert!(text.contains("[ ◐ ? ]"), "{text}");
     assert!(text.contains("[ ◐ pending ]"), "{text}");
     assert!(!text.contains("[ ● ON ]"), "must not fabricate ON:\n{text}");
-    assert!(!text.contains("[ ○ OFF ]"), "must not fabricate OFF:\n{text}");
+    assert!(
+        !text.contains("[ ○ OFF ]"),
+        "must not fabricate OFF:\n{text}"
+    );
 }
 
 #[test]
@@ -2137,15 +2252,24 @@ fn settings_category_switch_resets_scroll_to_top() {
     app.on_key(KeyCode::Char('G'));
     term.draw(|f| app.draw(f)).unwrap();
     let (_, _, scrolled, _) = app.page_view.get();
-    assert!(scrolled > 0, "expected scrolled SC_SETTINGS before tab switch");
+    assert!(
+        scrolled > 0,
+        "expected scrolled SC_SETTINGS before tab switch"
+    );
 
     // Pressing `f` switches category and resets scroll back to top (0).
     app.on_key(KeyCode::Char('f'));
     term.draw(|f| app.draw(f)).unwrap();
     let (_, _, after_f, _) = app.page_view.get();
-    assert_eq!(after_f, 0, "`f` category switch must scroll SC_SETTINGS to top");
+    assert_eq!(
+        after_f, 0,
+        "`f` category switch must scroll SC_SETTINGS to top"
+    );
     let text = rendered(&term);
-    assert!(text.contains("[ General & Security ]") || text.contains("[ Security ]"), "{text}");
+    assert!(
+        text.contains("[ General & Security ]") || text.contains("[ Security ]"),
+        "{text}"
+    );
 
     // Scroll down again, then click `Performance & Cache` sub-tab -> scroll resets to 0.
     app.on_key(KeyCode::Char('G'));
@@ -2279,7 +2403,10 @@ fn wide_inspector_enter_toggles_expanded_details_without_clipping() {
     // On a 120x26 wide viewport, the default split gives top_area limited rows;
     // pressing Enter expands top_area by tucking V4L2 into its 1-line header.
     let collapsed = draw_text_at(&app, 120, 26);
-    assert!(collapsed.contains("On-demand camera diagnostics"), "{collapsed}");
+    assert!(
+        collapsed.contains("On-demand camera diagnostics"),
+        "{collapsed}"
+    );
 
     app.on_key(KeyCode::Enter);
     assert!(app.cam_ctrl_details_expanded);
@@ -2289,7 +2416,9 @@ fn wide_inspector_enter_toggles_expanded_details_without_clipping() {
         "wide Enter must tuck V4L2 panel into 1-line summary header:\n{expanded}"
     );
     assert!(
-        expanded.contains("min(2,") && expanded.contains("maximum)") && expanded.contains("untouched"),
+        expanded.contains("min(2,")
+            && expanded.contains("maximum)")
+            && expanded.contains("untouched"),
         "wide Enter must reveal full rgb_blc safety note without clipping:\n{expanded}"
     );
     assert!(
@@ -2311,7 +2440,10 @@ fn wide_inspector_enter_toggles_expanded_details_without_clipping() {
     app.on_key(KeyCode::Enter);
     assert!(!app.cam_ctrl_details_expanded);
     let restored = draw_text_at(&app, 120, 26);
-    assert!(restored.contains("On-demand camera diagnostics"), "{restored}");
+    assert!(
+        restored.contains("On-demand camera diagnostics"),
+        "{restored}"
+    );
 }
 
 #[test]
@@ -2322,8 +2454,8 @@ fn selection_clamps_to_last_compiled_key_when_extra_daemon_rows_disappear() {
         SettingSource, SettingValueKindWire,
     };
 
-    let make_extra = |key: &str, section: SettingSection, category: SettingCategory| {
-        SettingObservation {
+    let make_extra =
+        |key: &str, section: SettingSection, category: SettingCategory| SettingObservation {
             key: key.into(),
             section,
             category,
@@ -2339,8 +2471,7 @@ fn selection_clamps_to_last_compiled_key_when_extra_daemon_rows_disappear() {
             active_env_var: None,
             env_overridden: false,
             fail_closed: false,
-        }
-    };
+        };
 
     let mut app = camera_controls_app();
     if let Some(snap) = app.settings_snapshot.as_mut() {
@@ -2606,7 +2737,7 @@ fn v4l2_inspect_in_flight_gates_actions_surfaces_task_footer_and_allows_quit() {
     let mut app = camera_controls_app();
     let (_tx, rx) = mpsc::channel();
     app.v4l2_inspect = V4l2InspectState::Probing;
-    app.v4l2_inspect_load = Some(rx);
+    app.v4l2_inspect_load = Some(V4l2InspectLoad::from_rx(rx));
     assert!(app.daemon_task_running());
 
     // Footer switches to in-flight task warning while V4L2 inspect holds the camera.
@@ -3016,10 +3147,8 @@ fn overridden_biopolicy_and_consent_preserve_file_value_after_newer_light_poll()
     use irlume_common::settings::{SettingKey, SettingSource};
 
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _env = EnvRestoreGuard::capture(&[
-        "IRLUME_ENFORCE_BIOPOLICY",
-        "IRLUME_PRIVILEGED_FACE_CONSENT",
-    ]);
+    let _env =
+        EnvRestoreGuard::capture(&["IRLUME_ENFORCE_BIOPOLICY", "IRLUME_PRIVILEGED_FACE_CONSENT"]);
     std::env::remove_var("IRLUME_ENFORCE_BIOPOLICY");
     std::env::remove_var("IRLUME_PRIVILEGED_FACE_CONSENT");
 
@@ -3497,8 +3626,12 @@ fn pr4_preferences_sensor_policy_and_readiness_labels_match_everywhere() {
     );
 
     let actions = app.screen_actions();
-    assert!(actions.iter().any(|(k, l)| *k == "o" && l.contains("Sensor Policy")));
-    assert!(actions.iter().any(|(k, l)| *k == "c" && l.contains("Readiness")));
+    assert!(actions
+        .iter()
+        .any(|(k, l)| *k == "o" && l.contains("Sensor Policy")));
+    assert!(actions
+        .iter()
+        .any(|(k, l)| *k == "c" && l.contains("Readiness")));
 
     let help = app.help_body();
     assert!(
@@ -3618,7 +3751,10 @@ fn pr4_review_filter_anchor_preserves_surviving_selection_and_primary_row_space_
         .find(|(_, k, _)| *k == SettingKey::ModelCache)
         .expect("ModelCache hitbox while filtering 'm'");
     app.on_right_click(mc_rect.x + 2, mc_rect.y, area);
-    assert_eq!(app.context_menu.map(|m| m.key), Some(SettingKey::ModelCache));
+    assert_eq!(
+        app.context_menu.map(|m| m.key),
+        Some(SettingKey::ModelCache)
+    );
     assert!(app.settings_filter_anchor.is_none());
     app.on_key(KeyCode::Esc); // close context menu
     assert!(app.context_menu.is_none());
@@ -3646,20 +3782,15 @@ fn pr4_review_filter_anchor_preserves_surviving_selection_and_primary_row_space_
     ));
     let cam_area = Rect::new(0, 0, 80, 24);
     let _ = draw_text_at(&app, cam_area.width, cam_area.height);
-    let drag_track = app
-        .drag_regions
-        .borrow()
-        .iter()
-        .copied()
-        .find(|(_, t)| {
-            matches!(
-                t,
-                DragTarget::PageScrollbar {
-                    kind: ScrollbarKind::CameraControls,
-                    ..
-                }
-            )
-        });
+    let drag_track = app.drag_regions.borrow().iter().copied().find(|(_, t)| {
+        matches!(
+            t,
+            DragTarget::PageScrollbar {
+                kind: ScrollbarKind::CameraControls,
+                ..
+            }
+        )
+    });
     let (track, _) = drag_track.expect("CameraControls scrollbar track at 80x24");
     app.on_mouse_down(track.x, track.bottom().saturating_sub(1), cam_area);
     app.on_mouse_up(track.x, track.bottom().saturating_sub(1), cam_area);
@@ -3710,4 +3841,168 @@ fn pr4_review_filter_anchor_preserves_surviving_selection_and_primary_row_space_
     );
     drain_loads(&mut app);
     wait_live_done(&mut app);
+}
+
+#[test]
+fn v4l2_inspect_uses_120s_budget_cancels_on_invalidation_quit_and_drop_and_scrubs_errors() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::Ordering;
+
+    assert_eq!(
+        sheets::camera_diag_sheet::CAMERA_DIAG_TIMEOUT,
+        Duration::from_secs(120)
+    );
+
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = EnvRestoreGuard::capture(&["IRLUME_SOCKET"]);
+    let sock = std::env::temp_dir().join(format!(
+        "irlume-v4l2-cancel-scrub-{}.sock",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&sock);
+    struct RemoveSock(std::path::PathBuf);
+    impl Drop for RemoveSock {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _rm = RemoveSock(sock.clone());
+    std::env::set_var("IRLUME_SOCKET", &sock);
+
+    // 1. Invalidation, confirmed quit, and App drop each cancel an in-flight blocking
+    //    CameraDiagnostics RPC promptly instead of hanging for the 120s diagnostics budget.
+    for mode in ["invalidate", "quit", "drop"] {
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let (eof_tx, eof_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: irlume_common::Request = serde_json::from_str(&line).unwrap();
+            assert!(matches!(req, irlume_common::Request::CameraDiagnostics));
+            accepted_tx.send(()).unwrap();
+            let mut buf = [0u8; 16];
+            let _ = reader.read(&mut buf);
+            let _ = eof_tx.send(());
+        });
+
+        let mut app = camera_controls_app();
+        inert_workers(&mut app);
+        app.screen = SC_CAMERA_CONTROLS;
+        app.start_v4l2_inspect();
+        let cancel_flag = std::sync::Arc::clone(
+            &app.v4l2_inspect_load
+                .as_ref()
+                .expect("in-flight V4L2 inspect handle")
+                .cancel,
+        );
+        assert!(!cancel_flag.load(Ordering::Relaxed));
+        accepted_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("worker must connect and send CameraDiagnostics");
+
+        match mode {
+            "invalidate" => {
+                app.invalidate_v4l2_inspect();
+                assert_eq!(app.v4l2_inspect, V4l2InspectState::Idle);
+                assert!(app.v4l2_inspect_load.is_none());
+            }
+            "quit" => {
+                app.on_key(KeyCode::Char('q'));
+                assert!(matches!(app.confirm, Some((_, _, ConfirmAct::Quit))));
+                app.on_key(KeyCode::Char('y'));
+                assert!(app.quit);
+                assert!(app.v4l2_inspect_load.is_none());
+            }
+            "drop" => {
+                drop(app);
+            }
+            _ => unreachable!(),
+        }
+
+        assert!(
+            cancel_flag.load(Ordering::Relaxed),
+            "{mode}: cancel flag must be set"
+        );
+        eof_rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap_or_else(|e| panic!("{mode}: worker failed to close socket on cancel: {e}"));
+        server.join().unwrap();
+    }
+
+    // 2. Raw daemon error text with ANSI escapes and control bytes is scrubbed on receipt AND render.
+    let _ = std::fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        let reply = irlume_common::Response::Error("camera\x1b[31m\x07 fault\nnext".into());
+        let mut out = serde_json::to_vec(&reply).unwrap();
+        out.push(b'\n');
+        stream.write_all(&out).unwrap();
+    });
+
+    let mut app = camera_controls_app();
+    inert_workers(&mut app);
+    app.screen = SC_CAMERA_CONTROLS;
+    app.start_v4l2_inspect();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.v4l2_inspect_load.is_some() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+        app.poll();
+    }
+    server.join().unwrap();
+    match &app.v4l2_inspect {
+        V4l2InspectState::Error(msg) => {
+            assert!(
+                !msg.contains('\x1b') && !msg.contains('\x07') && !msg.contains('\n'),
+                "{msg:?}"
+            );
+            assert!(msg.contains("camera") && msg.contains("fault"), "{msg:?}");
+        }
+        other => panic!("expected scrubbed Error state, got {other:?}"),
+    }
+
+    // Defense-in-depth render scrubbing even when raw control chars sit in V4l2InspectState::Error.
+    app.v4l2_inspect = V4l2InspectState::Error("raw\x1b[31m\x07err\nline".into());
+    for (w, h) in [(140u16, 38u16), (80u16, 24u16)] {
+        let rendered = draw_text_at(&app, w, h);
+        assert!(
+            !rendered.contains('\x1b') && !rendered.contains('\x07'),
+            "{w}x{h} rendered control bytes:\n{rendered}"
+        );
+    }
+
+    // 3. Older-daemon `Response::Error("bad request")` maps to the upgrade hint.
+    let _ = std::fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        let reply = irlume_common::Response::Error("bad request".into());
+        let mut out = serde_json::to_vec(&reply).unwrap();
+        out.push(b'\n');
+        stream.write_all(&out).unwrap();
+    });
+    app.start_v4l2_inspect();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.v4l2_inspect_load.is_some() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+        app.poll();
+    }
+    server.join().unwrap();
+    assert!(
+        matches!(
+            &app.v4l2_inspect,
+            V4l2InspectState::Error(msg) if msg.contains("requires a newer irlumed")
+        ),
+        "expected upgrade hint for bad request, got {:?}",
+        app.v4l2_inspect
+    );
 }

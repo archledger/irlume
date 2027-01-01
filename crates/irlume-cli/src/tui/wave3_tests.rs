@@ -4997,7 +4997,7 @@ fn c5_07_handoff_defers_while_camera_sheet_or_dialog_owns_ui_and_pam_copy_is_acc
 
     // 2c. In-flight V4L2 inspect task defers handoff navigation.
     let (_v4l2_tx, v4l2_rx) = mpsc::channel();
-    app.v4l2_inspect_load = Some(v4l2_rx);
+    app.v4l2_inspect_load = Some(V4l2InspectLoad::from_rx(v4l2_rx));
     assert!(app.handoff_navigation_deferred());
     app.v4l2_inspect_load = None;
 

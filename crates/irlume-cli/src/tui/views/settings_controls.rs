@@ -3277,7 +3277,7 @@ impl App {
                 muted,
             ))],
             V4l2InspectState::Error(msg) => vec![Line::from(Span::styled(
-                format!("⚠ {msg}"),
+                format!("⚠ {}", printable(msg)),
                 Style::new().fg(theme.warn),
             ))],
         };
@@ -3432,7 +3432,7 @@ impl App {
                     format!("{} controls: {}", controls.len(), preview.join(", "))
                 }
                 V4l2InspectState::Empty(m) => m.clone(),
-                V4l2InspectState::Error(m) => format!("⚠ {m}"),
+                V4l2InspectState::Error(m) => format!("⚠ {}", printable(m)),
             };
             let btn = "[p] Inspect V4L2";
             let btn_w = Line::raw(btn).width() as u16;

@@ -1981,26 +1981,50 @@ pub(crate) fn camera_tune(args: &[String]) -> std::process::ExitCode {
         );
     let mut result = report_ok_response("camera-tune", response);
     if evidence_published {
-        if let (CameraTuneRecordMode::Emit(raw), Some(dest), Some(output)) = (
-            &parsed.record_mode,
-            emit_record_path.as_deref(),
-            fresh.as_mut(),
-        ) {
-            match output.publish_to(std::path::Path::new(dest)) {
-                Ok(warning) => {
-                    if let Some(warning) = warning {
-                        eprintln!("[camera-tune] {warning}");
+        if let (CameraTuneRecordMode::Emit(raw), Some(dest)) =
+            (&parsed.record_mode, emit_record_path.as_deref())
+        {
+            if let Some(output) = fresh.as_mut() {
+                match output.publish_to(std::path::Path::new(dest)) {
+                    Ok(warning) => {
+                        if let Some(warning) = warning {
+                            eprintln!("[camera-tune] {warning}");
+                        }
+                        eprintln!(
+                            "[camera-tune] {raw} is MEASUREMENT EVIDENCE, not a camera profile; \
+                             attach it to the PR that contributes this camera's tuning"
+                        );
                     }
-                    eprintln!(
-                        "[camera-tune] {raw} is MEASUREMENT EVIDENCE, not a camera profile; \
-                         attach it to the PR that contributes this camera's tuning"
-                    );
-                }
-                Err(error) => {
-                    eprintln!(
-                        "[camera-tune] cannot publish measurement evidence to {raw}: {error}"
-                    );
-                    result = std::process::ExitCode::FAILURE;
+                    Err(measurement_records::PublishError::DestinationFailed(error)) => {
+                        eprintln!(
+                            "[camera-tune] cannot publish measurement evidence to {raw}: {error}"
+                        );
+                        if let Some(staged) = fresh.take() {
+                            let retained = staged.retain();
+                            if success {
+                                eprintln!(
+                                    "[camera-tune] tuning succeeded; retained validated \
+                                     measurement evidence at {} (copy it to a new destination \
+                                     without re-running camera-tune)",
+                                    retained.display()
+                                );
+                            } else {
+                                eprintln!(
+                                    "[camera-tune] capture qualification was not saved; retained \
+                                     validated measurement evidence at {} (copy it to a new \
+                                     destination without re-running camera-tune)",
+                                    retained.display()
+                                );
+                            }
+                        }
+                        result = std::process::ExitCode::FAILURE;
+                    }
+                    Err(measurement_records::PublishError::StagedInvalid(error)) => {
+                        eprintln!(
+                            "[camera-tune] cannot publish measurement evidence to {raw}: {error}"
+                        );
+                        result = std::process::ExitCode::FAILURE;
+                    }
                 }
             }
         }
@@ -2038,7 +2062,13 @@ pub(crate) fn camera_tune(args: &[String]) -> std::process::ExitCode {
 /// classified once, each line printing the evidence its classification
 /// keyed on (#575). The one-shot answer to "broken, an unusable class, or
 /// configuration"; `--json` is the machine-readable twin.
-pub(crate) fn camera_census(_args: &[String]) -> std::process::ExitCode {
+pub(crate) fn camera_census(args: &[String]) -> std::process::ExitCode {
+    if let Some(extra) = args.get(2) {
+        eprintln!(
+            "[camera-census] unexpected argument '{extra}' (usage: irlume camera census [--json])"
+        );
+        return std::process::ExitCode::from(2);
+    }
     let scan = irlume_camera::scan_nodes();
     if let Some(why) = &scan.listing_error {
         eprintln!("[camera-census] ⚠ {why}; whether this machine has camera nodes is unknown");
@@ -2058,7 +2088,11 @@ pub(crate) fn camera_census(_args: &[String]) -> std::process::ExitCode {
 /// select uses, and where that verdict came from (a measurement, an auto-switch,
 /// or the unmeasured default). Unlike `doctor`, this opens the camera to
 /// auto-select the pair, so it answers on an install that never ran `set-cameras`.
-pub(crate) fn camera_mode(_args: &[String]) -> std::process::ExitCode {
+pub(crate) fn camera_mode(args: &[String]) -> std::process::ExitCode {
+    if let Some(extra) = args.get(1) {
+        eprintln!("[camera-mode] unexpected argument '{extra}' (usage: irlume camera-mode)");
+        return std::process::ExitCode::from(2);
+    }
     use irlume_common::{Request, Response};
     match daemon_request(&Request::CaptureModeStatus) {
         Ok(Response::CaptureModeStatus {

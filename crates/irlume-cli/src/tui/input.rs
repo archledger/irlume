@@ -232,6 +232,7 @@ impl App {
                                 e.stop.store(true, Ordering::Relaxed);
                             }
                             self.close_active_sheets();
+                            self.invalidate_v4l2_inspect();
                             self.quit = true;
                         }
                         KeyCode::Char('n' | 'N') | KeyCode::Esc if !ctrl && !alt => {
@@ -287,14 +288,23 @@ impl App {
                             }
                         }
                         self.camera_confirmation = None;
-                        if self.capture_blocked()
-                            && matches!(
-                                &act,
-                                ConfirmAct::Sus(Suspend::EnrollAddCamera { .. })
-                                    | ConfirmAct::ImproveProfile { .. }
-                                    | ConfirmAct::TestRecognition
+                        let blocks_capture = match &act {
+                            ConfirmAct::CameraQualification
+                            | ConfirmAct::CameraDiagnostics
+                            | ConfirmAct::AuthTest
+                            | ConfirmAct::InspectV4l2
+                            | ConfirmAct::Sus(
+                                Suspend::EnrollAddCamera { .. }
+                                | Suspend::CameraTune
+                                | Suspend::IrSetup
+                                | Suspend::SelfTestLiveness,
                             )
-                        {
+                            | ConfirmAct::ImproveProfile { .. }
+                            | ConfirmAct::TestRecognition => true,
+                            ConfirmAct::Sus(Suspend::MoreAction(inv)) => inv.uses_camera(),
+                            _ => false,
+                        };
+                        if self.capture_blocked() && blocks_capture {
                             self.set_error(crate::CAPTURE_BLOCKED);
                             return;
                         }
@@ -1897,7 +1907,7 @@ impl App {
             && matches!(
                 (self.screen, code),
                 (_, KeyCode::Char('i'))
-                    | (SC_CAMERAS, KeyCode::Char('t' | 's' | 'a' | 'd'))
+                    | (SC_CAMERAS, KeyCode::Char('c' | 't' | 's' | 'a' | 'd'))
                     | (SC_REPAIR, KeyCode::Char('l'))
                     | (SC_WELCOME | SC_PROFILES, KeyCode::Char('e'))
                     | (SC_PROFILES, KeyCode::Char('a' | 'R' | 't'))

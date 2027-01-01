@@ -24,7 +24,7 @@ use std::sync::{mpsc, Arc};
 
 /// Matches `daemon_client::CAMERA_DIAGNOSTICS_TIMEOUT` (120 s) so slow USB
 /// cameras and AE warmup windows are never cut off prematurely.
-const CAMERA_DIAG_TIMEOUT: Duration = Duration::from_secs(120);
+pub(in crate::tui) const CAMERA_DIAG_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub(in crate::tui) enum CameraDiagState {
     Running { started: Instant },

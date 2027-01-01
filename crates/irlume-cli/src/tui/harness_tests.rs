@@ -395,6 +395,9 @@ fn drain_loads(app: &mut App) {
     if let Some(sheet) = app.auth_test_sheet.as_ref() {
         sheet.cancel.store(true, Ordering::Relaxed);
     }
+    if let Some(load) = app.v4l2_inspect_load.as_ref() {
+        load.cancel.store(true, Ordering::Relaxed);
+    }
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while (app.live_load.is_some()
         || app.qualification_load.is_some()

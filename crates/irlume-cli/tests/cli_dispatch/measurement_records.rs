@@ -504,17 +504,38 @@ fn emit_record_stages_through_state_dir_and_publishes_to_arbitrary_user_path() {
         0o600
     );
 
+    // Unwritable read-only destination parent must be refused before any tuning RPC.
+    let sb_ro = Sandbox::new("emit-record-readonly-dest");
+    let ro_result = invoke(
+        &sb_ro,
+        &["camera-tune", "--emit-record", "/usr/readonly-record.json"],
+        Some(valid_text()),
+        true,
+    );
+    assert_eq!(ro_result.code, 2, "{}", ro_result.error);
+    assert_eq!(ro_result.requests, 0, "read-only destination must not tune");
+    assert!(
+        ro_result.error.contains("not writable"),
+        "expected writability pre-check error: {}",
+        ro_result.error
+    );
+
     // If a file appears at the user's destination during tuning (TOCTOU race),
-    // publication refuses overwrite, omits the attachment instruction, and cleans up staging.
+    // publication refuses overwrite without touching the existing file, reports
+    // the daemon's tuning outcome, and explicitly retains the validated staged
+    // record in its private staging directory so evidence is recoverable.
     let sb_race = Sandbox::new("emit-record-staged-toctou");
     let race_dest = sb_race.path("work/raced.json");
     let plant_dest = race_dest.clone();
     let state = sb_race.path("state");
+    let staged_seen = Arc::new(Mutex::new(None::<PathBuf>));
+    let staged_capture = staged_seen.clone();
     serve(&sb_race.sock(), move |request| match request {
         Request::TuneCaptureMode {
             emit_record_path: Some(output),
             ..
         } => {
+            *staged_capture.lock().unwrap() = Some(PathBuf::from(output));
             let local = disk_path(&state, Path::new(output));
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
@@ -541,7 +562,36 @@ fn emit_record_stages_through_state_dir_and_publishes_to_arbitrary_user_path() {
         std::fs::read_to_string(&race_dest).unwrap(),
         "preexisting content"
     );
-    assert_eq!(std::fs::read_dir(sb_race.path("state")).unwrap().count(), 0);
+    let staged_remote = staged_seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("daemon must receive staged path");
+    let staged_local = disk_path(&sb_race.path("state"), &staged_remote);
+    assert!(
+        staged_local.exists(),
+        "validated staged evidence must remain recoverable at {}",
+        staged_local.display()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&staged_local).unwrap(),
+        valid_text(),
+        "retained staged evidence must contain the validated measurement JSON"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&staged_local)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert!(
+        err.contains("tuning succeeded")
+            && err.contains("retained validated measurement evidence at")
+            && err.contains(staged_remote.to_str().unwrap()),
+        "stderr must report tuning outcome and retained staging path: {err}"
+    );
 }
 
 #[test]

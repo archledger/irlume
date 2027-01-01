@@ -4,9 +4,11 @@
 //! File boundary for camera-tune evidence. These records never authorize capture.
 
 use irlume_camera::measurement::MeasurementRecord;
+use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -67,6 +69,34 @@ fn shared_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn check_writable_directory(parent: &Path) -> Result<(), String> {
+    let parent_meta =
+        fs::metadata(parent).map_err(|e| format!("cannot inspect output parent: {e}"))?;
+    if !parent_meta.is_dir() {
+        return Err("output parent is not a directory".into());
+    }
+    let c_parent = CString::new(parent.as_os_str().as_bytes())
+        .map_err(|_| "output parent path contains NUL".to_owned())?;
+    // SAFETY: `c_parent` is a valid NUL-terminated path string and `AT_FDCWD` /
+    // `AT_EACCESS` take no borrowed pointers beyond `c_parent`.
+    let rc = unsafe {
+        libc::faccessat(
+            libc::AT_FDCWD,
+            c_parent.as_ptr(),
+            libc::W_OK | libc::X_OK,
+            libc::AT_EACCESS,
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!(
+            "output directory {} is not writable: {err}",
+            parent.display()
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn output_path(raw: &str) -> Result<String, String> {
     let leaf = raw.rsplit('/').next().unwrap_or_default();
     if matches!(leaf, "" | "." | "..") {
@@ -78,6 +108,7 @@ pub(crate) fn output_path(raw: &str) -> Result<String, String> {
         .ok_or("output has no parent")?
         .canonicalize()
         .map_err(|e| format!("cannot resolve output parent: {e}"))?;
+    check_writable_directory(&parent)?;
     let path = parent.join(absolute.file_name().ok_or("output has no filename")?);
     match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -168,6 +199,14 @@ fn open_created_directory(
             })
         }
     }
+}
+
+#[derive(Debug)]
+pub(crate) enum PublishError {
+    /// The staged daemon artifact itself was missing, untrusted, or invalid.
+    StagedInvalid(String),
+    /// The staged artifact was validated, but publishing to `dest` failed.
+    DestinationFailed(String),
 }
 
 /// One invocation's absent output leaf in an exclusively created directory.
@@ -279,31 +318,47 @@ impl FreshArtifact {
 
     /// Validate the staged daemon artifact and publish it to `dest` without
     /// replacing any existing file or symlink, preserving mode `0600`.
-    pub(crate) fn publish_to(&mut self, dest: &Path) -> Result<Option<String>, String> {
-        let file = self.open_fresh()?;
-        let text = read_text(file)?;
-        parse_records(&text)?;
+    pub(crate) fn publish_to(&mut self, dest: &Path) -> Result<Option<String>, PublishError> {
+        let file = self.open_fresh().map_err(PublishError::StagedInvalid)?;
+        let text = read_text(file).map_err(PublishError::StagedInvalid)?;
+        parse_records(&text).map_err(PublishError::StagedInvalid)?;
         match fs::symlink_metadata(dest) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Ok(_) => return Err("output already exists".into()),
-            Err(e) => return Err(e.to_string()),
+            Ok(_) => {
+                return Err(PublishError::DestinationFailed(
+                    "output already exists".into(),
+                ))
+            }
+            Err(e) => return Err(PublishError::DestinationFailed(e.to_string())),
         }
         let mut artifact = irlume_common::artifact::SecureArtifact::create(dest, text.len() as u64)
-            .map_err(|e| format!("cannot create {} (0600): {e}", dest.display()))?;
+            .map_err(|e| {
+                PublishError::DestinationFailed(format!(
+                    "cannot create {} (0600): {e}",
+                    dest.display()
+                ))
+            })?;
         artifact.write_chunk(text.as_bytes()).map_err(|e| {
             let _ = fs::remove_file(artifact.partial_path());
-            format!(
+            PublishError::DestinationFailed(format!(
                 "cannot write measurement evidence at {}: {e}",
                 dest.display()
-            )
+            ))
         })?;
         let published = artifact.commit().map_err(|e| {
-            format!(
+            PublishError::DestinationFailed(format!(
                 "cannot publish measurement evidence at {}: {e}",
                 dest.display()
-            )
+            ))
         })?;
         Ok(published.durability_warning)
+    }
+
+    /// Explicitly preserve the validated staged artifact on disk, suppressing
+    /// cleanup in both `finish()` and `Drop`, and return its private path.
+    pub(crate) fn retain(mut self) -> PathBuf {
+        self.finished = true;
+        self.path.clone()
     }
 
     fn cleanup(&self) -> Result<(), String> {

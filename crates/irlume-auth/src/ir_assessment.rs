@@ -2788,6 +2788,12 @@ impl Engine {
         let failed_for_worker = std::sync::Arc::clone(&failed);
         let stop_draining = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_done = std::sync::Arc::clone(&stop_draining);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_for_worker = std::sync::Arc::clone(&cancel);
+        let request_cancelled = self.request_cancelled.clone();
+        let lock_timeout = window
+            .remaining()
+            .unwrap_or(std::time::Duration::from_millis(GRACE_WINDOW_MS));
         let store = self.enrollment_store;
         let user = user.to_string();
         #[cfg(feature = "ir-only-evaluation")]
@@ -2807,11 +2813,15 @@ impl Engine {
                     if let Some(context) = evaluation {
                         return crate::ir_request_evaluation::load(&context, &user);
                     }
+                    let is_cancelled = || {
+                        cancel_for_worker.load(std::sync::atomic::Ordering::Acquire)
+                            || request_cancelled.as_ref().is_some_and(|signal| signal())
+                    };
                     // Keep the key and exact snapshot bytes together for request adoption.
                     if read_only {
-                        store.load_snapshot_read_only(&user)
+                        store.load_snapshot_read_only_bounded(&user, lock_timeout, is_cancelled)
                     } else {
-                        store.load_snapshot(&user)
+                        store.load_snapshot_bounded(&user, lock_timeout, is_cancelled)
                     }
                 }));
                 let elapsed = started.elapsed();
@@ -2834,6 +2844,7 @@ impl Engine {
             receiver: Some(receiver),
             failed,
             stop_draining,
+            cancel,
             diagnostics,
         })
     }

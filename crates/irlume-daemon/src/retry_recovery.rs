@@ -4,10 +4,9 @@
 //! Connection-bound password verification. Never occupies the camera worker.
 
 use std::io::{Read, Write};
-use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use super::{operation_authorization::Subject, pregate, retry_throttle::recovery::Recovery, Peer};
@@ -18,29 +17,12 @@ const SERVICE: &str = "/etc/pam.d/irlume-retry-reset";
 const UNAVAILABLE: &str = "password-only retry recovery is unavailable; use your password for normal login or ask an administrator";
 const REFUSED: &str = "password verification failed or was cancelled; retry state unchanged";
 const BUDGET: Duration = Duration::from_secs(12);
-
-fn trusted(path: &Path, executable: bool) -> bool {
-    // Both the configured path and resolved target must stay inside root-owned,
-    // non-writable ancestry (Nix and distribution libexec symlinks are allowed).
-    let Ok(resolved) = path.canonicalize() else {
-        return false;
-    };
-    for item in path.ancestors().chain(resolved.ancestors()) {
-        let Ok(m) = item.metadata() else {
-            return false;
-        };
-        if m.uid() != 0 || m.mode() & 0o022 != 0 {
-            return false;
-        }
-    }
-    let Ok(m) = resolved.metadata() else {
-        return false;
-    };
-    m.is_file() && m.mode() & 0o6000 == 0 && (!executable || m.mode() & 0o111 != 0)
-}
+const REAP_BOUND: Duration = Duration::from_millis(200);
 
 fn available_at(helper: &Path, service: &Path) -> bool {
-    if !trusted(helper, true) || !trusted(service, false) {
+    if crate::trusted_root_file(helper, true).is_err()
+        || crate::trusted_root_file(service, false).is_err()
+    {
         return false;
     }
     let Ok(file) = std::fs::File::open(service) else {
@@ -82,11 +64,16 @@ fn available() -> bool {
     available_at(Path::new(HELPER), Path::new(SERVICE))
 }
 
-fn verify(user: &str, password: &[u8], active: impl Fn() -> bool) -> Result<(), &'static str> {
+fn verify(
+    user: &str,
+    password: &[u8],
+    active: impl Fn() -> bool,
+    slot: &mut Option<Slot>,
+) -> Result<(), &'static str> {
     if !available() {
         return Err(UNAVAILABLE);
     }
-    run_helper(Path::new(HELPER), user, password, BUDGET, active)
+    run_helper(Path::new(HELPER), user, password, BUDGET, active, slot)
 }
 
 fn run_helper(
@@ -95,6 +82,7 @@ fn run_helper(
     password: &[u8],
     budget: Duration,
     active: impl Fn() -> bool,
+    slot: &mut Option<Slot>,
 ) -> Result<(), &'static str> {
     if password.is_empty() || password.len() > 4096 || password.contains(&0) || !active() {
         return Err(REFUSED);
@@ -117,14 +105,12 @@ fn run_helper(
         .ok_or(REFUSED)
         .and_then(|mut pipe| pipe.write_all(password).map_err(|_| REFUSED));
     if written.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
+        kill_and_reap_bounded(child, slot);
         return Err(REFUSED);
     }
     loop {
         if !active() || Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_and_reap_bounded(child, slot);
             return Err(REFUSED);
         }
         match child.try_wait() {
@@ -137,18 +123,58 @@ fn run_helper(
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_and_reap_bounded(child, slot);
                 return Err(REFUSED);
             }
         }
     }
 }
 
+fn kill_and_reap_bounded(mut child: Child, slot: &mut Option<Slot>) {
+    // Only send SIGKILL when the child is still running; an already-exited or
+    // reaped child must never be signalled after its PID could be recycled.
+    loop {
+        match child.try_wait() {
+            Ok(None) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(Some(_)) | Err(_) => return,
+        }
+    }
+    let _ = child.kill();
+    reap_bounded(child, REAP_BOUND, slot);
+}
+
+fn reap_bounded(mut child: Child, bound: Duration, slot: &mut Option<Slot>) {
+    let deadline = Instant::now().checked_add(bound);
+    loop {
+        match child.try_wait() {
+            Ok(None) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(Some(_)) | Err(_) => return,
+        }
+        let Some(deadline) = deadline else {
+            let guard = slot.take().unwrap_or_else(Slot::reserve_reap);
+            irlume_common::process::enqueue_reap_with_guard(child, guard);
+            return;
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let guard = slot.take().unwrap_or_else(Slot::reserve_reap);
+            irlume_common::process::enqueue_reap_with_guard(child, guard);
+            return;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+}
+
 pub(super) fn dispatch(req: &Request, peer: &Peer, stream: &UnixStream) -> Response {
-    dispatch_using(req, peer, stream, available(), |user, password, active| {
-        verify(user, password, active)
-    })
+    dispatch_using(
+        req,
+        peer,
+        stream,
+        available(),
+        |user, password, active, slot| verify(user, password, active, slot),
+    )
 }
 
 fn dispatch_using(
@@ -156,7 +182,7 @@ fn dispatch_using(
     peer: &Peer,
     stream: &UnixStream,
     is_available: bool,
-    verifier: impl FnOnce(&str, &[u8], &dyn Fn() -> bool) -> Result<(), &'static str>,
+    verifier: impl FnOnce(&str, &[u8], &dyn Fn() -> bool, &mut Option<Slot>) -> Result<(), &'static str>,
 ) -> Response {
     if let Some(response) = pregate(req, peer) {
         return response;
@@ -189,8 +215,8 @@ fn dispatch_using(
     if peer.uid != 0 && !is_available {
         return Response::Error(UNAVAILABLE.into());
     }
-    let _slot = match Slot::acquire() {
-        Some(slot) => slot,
+    let mut slot = match Slot::acquire() {
+        Some(slot) => Some(slot),
         None => {
             return Response::Error("another retry recovery is pending; try again shortly".into())
         }
@@ -203,7 +229,7 @@ fn dispatch_using(
     let active =
         || Instant::now() < deadline && connection_active(stream) && binding.validate(peer).is_ok();
     match gate.reset(peer.uid == 0, active, || {
-        verifier(user, password.expose(), &active)
+        verifier(user, password.expose(), &active, &mut slot)
     }) {
         Ok(()) => Response::Ok("face retry state reset".into()),
         Err(e) => Response::Error(e.into()),
@@ -230,19 +256,34 @@ static PENDING: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
 struct Slot;
 impl Slot {
     fn acquire() -> Option<Self> {
-        let mut n = PENDING.lock().ok()?;
+        {
+            let mut n = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            if *n < 8 {
+                *n += 1;
+                return Some(Self);
+            }
+        }
+        // All 8 slots are occupied; sweep any exited children queued while the
+        // shared reaper thread failed to start transiently before refusing.
+        irlume_common::process::try_reap_pending();
+        let mut n = PENDING.lock().unwrap_or_else(|e| e.into_inner());
         if *n >= 8 {
             return None;
         }
         *n += 1;
         Some(Self)
     }
+
+    fn reserve_reap() -> Self {
+        let mut n = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        *n += 1;
+        Self
+    }
 }
 impl Drop for Slot {
     fn drop(&mut self) {
-        if let Ok(mut n) = PENDING.lock() {
-            *n -= 1;
-        }
+        let mut n = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        *n = n.saturating_sub(1);
     }
 }
 

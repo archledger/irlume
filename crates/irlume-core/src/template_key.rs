@@ -79,6 +79,13 @@ impl UserStateLock {
         Self::acquire_with_options(user, false, true)
     }
 
+    /// Nonblocking acquisition of an existing per-account state lock without
+    /// creating directories, creating the lock file, or settling replacements.
+    /// Returns `Ok(None)` when the lock is currently held by another caller.
+    pub(crate) fn try_read_only(user: &str) -> Result<Option<Self>> {
+        Self::try_acquire_with_options(user, false, true)
+    }
+
     #[cfg(test)]
     pub(crate) fn acquire_read_only(user: &str) -> Result<Self> {
         Self::read_only_in(HYBRID, user)
@@ -121,17 +128,31 @@ impl UserStateLock {
         loading: bool,
         timeout: std::time::Duration,
     ) -> Result<Option<Self>> {
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = std::time::Instant::now().checked_add(timeout);
+        let mut retried = false;
         let lock = loop {
+            if retried && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Ok(None);
+            }
             if let Some(lock) = Self::try_acquire_with_options(user, true, true)? {
                 break lock;
             }
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                return Ok(None);
-            }
-            std::thread::sleep(remaining.min(std::time::Duration::from_millis(20)));
+            let sleep = match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Ok(None);
+                    }
+                    remaining.min(std::time::Duration::from_millis(20))
+                }
+                None => std::time::Duration::from_millis(20),
+            };
+            std::thread::sleep(sleep);
+            retried = true;
         };
+        if retried && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Ok(None);
+        }
         store.require_available(user)?;
         crate::replacement::settle_interrupted(store, user, loading)?;
         Ok(Some(lock))

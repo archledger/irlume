@@ -470,6 +470,59 @@ fn secret_verification_throttles_after_five_failures_and_isolates_scopes() {
 }
 
 #[test]
+fn release_reservation_undoes_only_pending_attempt_and_preserves_prior_failures() {
+    let f = Fixture::new();
+    for _ in 0..4 {
+        let gate = SecretVerification::begin(
+            f.store(),
+            f.identity(),
+            SecretScope::Seal,
+            now,
+            write_atomic_reporting,
+        )
+        .unwrap();
+        gate.reserve_attempt().unwrap();
+        gate.record_failure().unwrap();
+    }
+    // Reserve a 5th attempt, then release it as a transient contention error:
+    // the 4 prior failures must stay intact without arming a cooldown.
+    let transient = SecretVerification::begin(
+        f.store(),
+        f.identity(),
+        SecretScope::Seal,
+        now,
+        write_atomic_reporting,
+    )
+    .unwrap();
+    transient.reserve_attempt().unwrap();
+    transient.release_reservation().unwrap();
+    drop(transient);
+
+    // One more real failure reaches 5 and arms the cooldown.
+    let fifth = SecretVerification::begin(
+        f.store(),
+        f.identity(),
+        SecretScope::Seal,
+        now,
+        write_atomic_reporting,
+    )
+    .unwrap();
+    fifth.reserve_attempt().unwrap();
+    fifth.record_failure().unwrap();
+    drop(fifth);
+
+    let blocked = SecretVerification::begin(
+        f.store(),
+        f.identity(),
+        SecretScope::Seal,
+        now,
+        write_atomic_reporting,
+    )
+    .unwrap();
+    assert_eq!(blocked.reserve_attempt(), Err(SECRET_BLOCKED));
+}
+
+#[test]
 fn admin_reset_unblocks_exhausted_secret_verification_while_non_admin_does_not() {
     let f = Fixture::new();
     // Exhaust Recovery scope all the way to the hard LIMIT (50 failures).

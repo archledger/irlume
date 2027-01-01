@@ -168,6 +168,28 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden daemon, auth, and storage TPM/keyring handling (`#1771`): restrict the
+  `ResealPassword` `wallet_salt_checked` gate to `KdeWalletKey` (and unreadable)
+  envelopes so older clients can still reseal `LoginPassword` and
+  `GnomeKeyringToken` seals; enforce envelope UID ownership in
+  `HasSealedPassword`, `KeyringMetadata`, and `KeyringInfo` (reporting unarmed
+  and skipping `tpm::diagnose_pcrs` on recycled or absent accounts, and failing
+  closed on unresolved NSS lookups); add bounded, cancellable
+  `EnrollmentStore::load_snapshot_bounded` and `load_snapshot_read_only_bounded`
+  (backed by `UserStateLock::try_read_only` and overflow-safe deadlines) and
+  signal cancellation in `PendingEnrollmentLoad::drop` so contended per-account
+  locks do not stall the camera worker; replace unbounded `child.wait()` calls
+  in `retry_recovery` with PID-reuse-safe bounded reaping that keeps the
+  recovery admission slot held in the shared background reaper until exit;
+  switch `password_matches_login` to zeroized `setting` buffers, reentrant
+  `crypt_r` with a zeroized heap scratch buffer, constant-time hash comparison,
+  and `ERANGE` mismatch handling; release only the current pending
+  `SecretVerification` reservation (`release_reservation`) when `SealPassword`
+  aborts on token-delivery contention, moved-account refusal, or transient
+  TPM/I/O errors after `/etc/shadow` verification while still counting failed
+  `recovery::unwrap` attempts; and deduplicate root-owned file ancestry checks
+  between `token_delivery` and `retry_recovery` into `trusted_root_file`.
+
 - Harden PAM keyring session delivery, OSTree `/home -> var/home` wallet
   detection, and unprivileged helper credential checks: block remote sessions
   in `pam_irlume` `open_session` unconditionally (never issuing

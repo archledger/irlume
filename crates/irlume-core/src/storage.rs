@@ -1898,6 +1898,23 @@ impl EnrollmentStore {
         self.snapshot_in(user, template_key::KeyLoadPolicy::Keep)
     }
 
+    /// Like [`Self::load_snapshot`], but bounds waiting on the per-account
+    /// state lock by `timeout` and stops early when `cancelled` returns `true`.
+    ///
+    /// # Errors
+    /// As [`Self::load_snapshot`], plus [`irlume_common::Error::Preempted`]
+    /// when cancelled while waiting on the lock and
+    /// [`irlume_common::Error::DeadlineExpired`] when lock acquisition times
+    /// out.
+    pub fn load_snapshot_bounded(
+        &self,
+        user: &str,
+        timeout: std::time::Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> irlume_common::Result<Option<PrimarySnapshot>> {
+        self.snapshot_bounded_in(user, template_key::KeyLoadPolicy::Keep, timeout, cancelled)
+    }
+
     /// Snapshot without creating state, settling a replacement or persisting a TPM key.
     ///
     /// # Errors
@@ -1907,6 +1924,88 @@ impl EnrollmentStore {
         user: &str,
     ) -> irlume_common::Result<Option<PrimarySnapshot>> {
         self.snapshot_in(user, template_key::KeyLoadPolicy::ReadOnly)
+    }
+
+    /// Like [`Self::load_snapshot_read_only`], but bounds waiting on the
+    /// existing per-account state lock by `timeout` and stops early when
+    /// `cancelled` returns `true`, without creating lock state or settling
+    /// replacements.
+    ///
+    /// # Errors
+    /// As [`Self::load_snapshot_read_only`], plus
+    /// [`irlume_common::Error::Preempted`] when cancelled while waiting on the
+    /// lock and [`irlume_common::Error::DeadlineExpired`] when lock acquisition
+    /// times out.
+    pub fn load_snapshot_read_only_bounded(
+        self,
+        user: &str,
+        timeout: std::time::Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> irlume_common::Result<Option<PrimarySnapshot>> {
+        self.snapshot_bounded_in(
+            user,
+            template_key::KeyLoadPolicy::ReadOnly,
+            timeout,
+            cancelled,
+        )
+    }
+
+    fn snapshot_bounded_in(
+        self,
+        user: &str,
+        policy: template_key::KeyLoadPolicy,
+        timeout: std::time::Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> irlume_common::Result<Option<PrimarySnapshot>> {
+        let deadline = std::time::Instant::now().checked_add(timeout);
+        let mut retried = false;
+        let _state = loop {
+            if cancelled() {
+                return Err(irlume_common::Error::Preempted(
+                    "authentication cancelled".into(),
+                ));
+            }
+            if retried && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err(irlume_common::Error::DeadlineExpired);
+            }
+            let acquired = if policy == template_key::KeyLoadPolicy::ReadOnly {
+                template_key::UserStateLock::try_read_only(user)?
+            } else {
+                template_key::UserStateLock::try_acquire_in_bounded(
+                    self,
+                    user,
+                    true,
+                    std::time::Duration::ZERO,
+                )?
+            };
+            if let Some(lock) = acquired {
+                break lock;
+            }
+            let sleep = match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(irlume_common::Error::DeadlineExpired);
+                    }
+                    remaining.min(std::time::Duration::from_millis(20))
+                }
+                None => std::time::Duration::from_millis(20),
+            };
+            std::thread::sleep(sleep);
+            retried = true;
+        };
+        if retried && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err(irlume_common::Error::DeadlineExpired);
+        }
+        if policy == template_key::KeyLoadPolicy::ReadOnly {
+            self.require_available(user)?;
+        }
+        if cancelled() {
+            return Err(irlume_common::Error::Preempted(
+                "authentication cancelled".into(),
+            ));
+        }
+        self.snapshot_locked_in(user, policy)
     }
 
     fn snapshot_in(
@@ -8405,6 +8504,159 @@ mod tests {
             loaded,
             template_key::BoundedOutcome::Completed(Some(ref e)) if e.user == "u"
         ));
+
+        std::env::remove_var("IRLUME_STATE_DIR");
+        std::env::remove_var("IRLUME_TEMPLATE_KEY_DIR");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_snapshot_bounded_and_read_only_bounded_respect_timeout_and_cancel() {
+        let _guard = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _tpm = template_key::test_support::TpmPresence::force(false);
+        let dir = PathBuf::from(crate::test_tmp_dir("bounded-snapshot-lock"));
+        let _ = fs::remove_dir_all(&dir);
+        std::env::set_var("IRLUME_STATE_DIR", &dir);
+        let key_dir = dir.join("template-keys");
+        std::env::set_var("IRLUME_TEMPLATE_KEY_DIR", &key_dir);
+
+        // Read-only bounded load must fail without creating `.locks` or a lock file.
+        let missing_err = HYBRID
+            .load_snapshot_read_only_bounded("u", std::time::Duration::from_millis(50), || false)
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            matches!(missing_err, irlume_common::Error::Io(_)),
+            "{missing_err}"
+        );
+        assert!(
+            !key_dir.join(".locks").exists(),
+            "load_snapshot_read_only_bounded must not create .locks directory or lock file"
+        );
+
+        let mut enr = sample();
+        enr.user = "u".into();
+        HYBRID.save(&enr).unwrap();
+
+        let held = template_key::UserStateLock::acquire_raw("u").unwrap();
+
+        let started = std::time::Instant::now();
+        let err = HYBRID
+            .load_snapshot_bounded("u", std::time::Duration::from_millis(60), || false)
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            matches!(err, irlume_common::Error::DeadlineExpired),
+            "{err}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+        let started = std::time::Instant::now();
+        let err = HYBRID
+            .load_snapshot_read_only_bounded("u", std::time::Duration::from_millis(60), || false)
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            matches!(err, irlume_common::Error::DeadlineExpired),
+            "{err}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+        for read_only in [false, true] {
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cancel_bg = std::sync::Arc::clone(&cancel);
+            let trigger = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                cancel_bg.store(true, std::sync::atomic::Ordering::Release);
+            });
+            let started = std::time::Instant::now();
+            let err = if read_only {
+                HYBRID
+                    .load_snapshot_read_only_bounded("u", std::time::Duration::MAX, || {
+                        cancel.load(std::sync::atomic::Ordering::Acquire)
+                    })
+                    .map(|_| ())
+                    .unwrap_err()
+            } else {
+                HYBRID
+                    .load_snapshot_bounded("u", std::time::Duration::MAX, || {
+                        cancel.load(std::sync::atomic::Ordering::Acquire)
+                    })
+                    .map(|_| ())
+                    .unwrap_err()
+            };
+            trigger.join().unwrap();
+            assert!(
+                matches!(err, irlume_common::Error::Preempted(_)),
+                "read_only={read_only}: {err}"
+            );
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(2),
+                "read_only={read_only}: cancel must stop lock polling promptly"
+            );
+        }
+
+        drop(held);
+
+        let snap = HYBRID
+            .load_snapshot_bounded("u", std::time::Duration::from_millis(200), || false)
+            .unwrap()
+            .expect("snapshot loads once lock releases");
+        assert_eq!(snap.enrollment.user, "u");
+
+        let ro_snap = HYBRID
+            .load_snapshot_read_only_bounded("u", std::time::Duration::from_millis(200), || false)
+            .unwrap()
+            .expect("read-only snapshot loads once lock releases");
+        assert_eq!(ro_snap.enrollment.user, "u");
+
+        // Zero timeout preserves the initial nonblocking attempt when uncontended.
+        let zero_snap = HYBRID
+            .load_snapshot_bounded("u", std::time::Duration::ZERO, || false)
+            .unwrap()
+            .expect("zero timeout succeeds when lock is free");
+        assert_eq!(zero_snap.enrollment.user, "u");
+        let zero_ro = HYBRID
+            .load_snapshot_read_only_bounded("u", std::time::Duration::ZERO, || false)
+            .unwrap()
+            .expect("zero timeout read-only succeeds when lock is free");
+        assert_eq!(zero_ro.enrollment.user, "u");
+
+        // If a contended lock is released only after the deadline expires,
+        // both bounded loaders must return DeadlineExpired instead of retrying
+        // and loading the snapshot.
+        for read_only in [false, true] {
+            let held =
+                std::sync::Mutex::new(Some(template_key::UserStateLock::acquire_raw("u").unwrap()));
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let timeout = std::time::Duration::from_millis(10);
+            let release_after_expiry = || {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                if n == 1 {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    drop(held.lock().unwrap().take());
+                }
+                false
+            };
+            let err = if read_only {
+                HYBRID
+                    .load_snapshot_read_only_bounded("u", timeout, release_after_expiry)
+                    .map(|_| ())
+                    .unwrap_err()
+            } else {
+                HYBRID
+                    .load_snapshot_bounded("u", timeout, release_after_expiry)
+                    .map(|_| ())
+                    .unwrap_err()
+            };
+            assert!(
+                matches!(err, irlume_common::Error::DeadlineExpired),
+                "read_only={read_only}: lock freed after expiry must return DeadlineExpired, got {err}"
+            );
+            drop(held.lock().unwrap().take());
+        }
 
         std::env::remove_var("IRLUME_STATE_DIR");
         std::env::remove_var("IRLUME_TEMPLATE_KEY_DIR");

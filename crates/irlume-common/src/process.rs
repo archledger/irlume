@@ -355,23 +355,30 @@ impl Drop for ChildPermit {
 ///
 /// Drops the child immediately when `try_wait()` already reports an exit
 /// status or an unwaitable error (such as `ECHILD`). If starting the shared
-/// reaper thread fails transiently, performs one final non-blocking
-/// `try_wait()` before returning.
-pub fn enqueue_reap(mut child: Child) {
-    if !matches!(child.try_wait(), Ok(None)) {
-        return;
-    }
-    match Reaper::global() {
-        Ok(reaper) => reaper.enqueue(child, None),
-        Err(_) => {
-            let _ = child.try_wait();
-        }
-    }
+/// reaper thread fails transiently, the child remains queued in the shared
+/// reaper so a later sweep or worker retry reaps it rather than abandoning it.
+pub fn enqueue_reap(child: Child) {
+    enqueue_reap_with_guard(child, ());
+}
+
+/// Like [`enqueue_reap`], retaining `guard` until the child exits or becomes
+/// unwaitable so caller admission limits keep counting pending background
+/// reaps until the kernel actually reaps the process, even if starting the
+/// shared reaper thread fails transiently.
+pub fn enqueue_reap_with_guard<G: Send + 'static>(child: Child, guard: G) {
+    Reaper::shared().enqueue_with_spawn(child, Some(Box::new(guard)), Reaper::spawn_worker);
+}
+
+/// Sweep any exited children currently queued in the shared reaper and retry
+/// starting its background worker if an earlier spawn failed transiently.
+pub fn try_reap_pending() {
+    Reaper::shared().sweep_and_ensure_worker(Reaper::spawn_worker);
 }
 
 #[derive(Default)]
 struct ReaperState {
-    pending: Vec<(Child, Option<ChildPermit>)>,
+    pending: Vec<(Child, Option<Box<dyn Send>>)>,
+    worker_started: bool,
     #[cfg(test)]
     stopped: bool,
     #[cfg(test)]
@@ -385,37 +392,90 @@ struct Reaper {
 }
 
 impl Reaper {
+    fn shared() -> &'static Arc<Self> {
+        static REAPER: OnceLock<Arc<Reaper>> = OnceLock::new();
+        REAPER.get_or_init(|| Arc::new(Self::default()))
+    }
+
+    fn spawn_worker(worker: Arc<Self>) -> io::Result<()> {
+        std::thread::Builder::new()
+            .name("irlume-helper-reaper".into())
+            .spawn(move || worker.run())
+            .map(|_| ())
+    }
+
     fn global() -> io::Result<Arc<Self>> {
-        static REAPER: Mutex<Option<Arc<Reaper>>> = Mutex::new(None);
-        Self::initialize(&REAPER, |worker| {
-            std::thread::Builder::new()
-                .name("irlume-helper-reaper".into())
-                .spawn(move || worker.run())
-                .map(|_| ())
-        })
+        let reaper = Self::shared();
+        reaper.ensure_worker(Self::spawn_worker)?;
+        Ok(Arc::clone(reaper))
     }
 
-    fn initialize(
-        slot: &Mutex<Option<Arc<Reaper>>>,
-        spawn: impl FnOnce(Arc<Reaper>) -> io::Result<()>,
-    ) -> io::Result<Arc<Self>> {
-        let mut initialized = slot.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(reaper) = &*initialized {
-            return Ok(Arc::clone(reaper));
+    fn ensure_worker(
+        self: &Arc<Self>,
+        spawn: impl FnOnce(Arc<Self>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.worker_started {
+            return Ok(());
         }
-        let reaper = Arc::new(Self::default());
-        spawn(Arc::clone(&reaper))?;
-        *initialized = Some(Arc::clone(&reaper));
-        Ok(reaper)
+        spawn(Arc::clone(self))?;
+        state.worker_started = true;
+        if !state.pending.is_empty() {
+            self.wake.notify_one();
+        }
+        Ok(())
     }
 
-    fn enqueue(&self, child: Child, permit: Option<ChildPermit>) {
+    fn enqueue(&self, child: Child, guard: Option<Box<dyn Send>>) {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pending
-            .push((child, permit));
+            .push((child, guard));
         self.wake.notify_one();
+    }
+
+    fn enqueue_with_spawn(
+        self: &Arc<Self>,
+        mut child: Child,
+        guard: Option<Box<dyn Send>>,
+        spawn: impl FnOnce(Arc<Self>) -> io::Result<()>,
+    ) {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Sweep already-exited entries first so previously retained guards drop
+        // promptly even while thread creation is under pressure.
+        state
+            .pending
+            .retain_mut(|(pending, _)| matches!(pending.try_wait(), Ok(None)));
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        state.pending.push((child, guard));
+        if !state.worker_started && spawn(Arc::clone(self)).is_ok() {
+            state.worker_started = true;
+        }
+        if state.worker_started {
+            self.wake.notify_one();
+        }
+    }
+
+    fn sweep_and_ensure_worker(self: &Arc<Self>, spawn: impl FnOnce(Arc<Self>) -> io::Result<()>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .pending
+            .retain_mut(|(pending, _)| matches!(pending.try_wait(), Ok(None)));
+        if state.pending.is_empty() {
+            return;
+        }
+        if !state.worker_started && spawn(Arc::clone(self)).is_ok() {
+            state.worker_started = true;
+        }
+        if state.worker_started {
+            self.wake.notify_one();
+        }
     }
 
     fn run(&self) {
@@ -465,7 +525,7 @@ impl Drop for ObservedChild {
         if let (Some(mut child), Some(permit)) = (self.child.take(), self.permit.take()) {
             let _ = child.kill();
             if matches!(child.try_wait(), Ok(None)) {
-                self.reaper.enqueue(child, Some(permit));
+                self.reaper.enqueue(child, Some(Box::new(permit)));
             }
         }
     }
@@ -524,9 +584,9 @@ mod tests {
 
     #[test]
     fn reaper_creation_retries_after_transient_thread_failure() {
-        let slot = Mutex::new(None);
+        let reaper = Arc::new(Reaper::default());
         let calls = std::cell::Cell::new(0);
-        let first = Reaper::initialize(&slot, |_| {
+        let first = reaper.ensure_worker(|_| {
             calls.set(calls.get() + 1);
             Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -534,7 +594,7 @@ mod tests {
             ))
         });
         assert!(first.is_err());
-        let second = Reaper::initialize(&slot, |_| {
+        let second = reaper.ensure_worker(|_| {
             calls.set(calls.get() + 1);
             Ok(())
         });
@@ -543,7 +603,7 @@ mod tests {
             "a transient failure must not disable future helpers"
         );
         assert_eq!(calls.get(), 2);
-        assert!(Reaper::initialize(&slot, |_| panic!("already started")).is_ok());
+        assert!(reaper.ensure_worker(|_| panic!("already started")).is_ok());
     }
 
     #[test]
@@ -792,7 +852,7 @@ mod tests {
         // 2. Reaper::run must drop an enqueued ECHILD entry, release its permit, and park.
         let permit = ChildPermit::acquire(Arc::clone(&budget)).unwrap();
         let child = spawn_already_reaped_echild();
-        reaper.enqueue(child, Some(permit));
+        reaper.enqueue(child, Some(Box::new(permit)));
 
         let deadline = Instant::now() + Duration::from_secs(2);
         while budget.load(Ordering::Acquire) != 0 && Instant::now() < deadline {
@@ -839,5 +899,110 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!proc.exists(), "enqueued child must exit and be reaped");
+    }
+
+    #[test]
+    fn enqueue_reap_with_guard_retains_guard_until_child_is_reaped() {
+        use std::sync::atomic::AtomicBool;
+
+        struct ReleaseFlag(Arc<AtomicBool>);
+        impl Drop for ReleaseFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let child = Command::new("/bin/sleep")
+            .arg("20")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        let released = Arc::new(AtomicBool::new(false));
+        enqueue_reap_with_guard(child, ReleaseFlag(Arc::clone(&released)));
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            !released.load(Ordering::Acquire),
+            "guard must remain held while the child has not exited"
+        );
+        // SAFETY: `pid` is the live direct child spawned above.
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !released.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            released.load(Ordering::Acquire),
+            "guard must drop once the background reaper reaps the child"
+        );
+    }
+
+    #[test]
+    fn enqueue_with_spawn_retains_live_child_and_guard_across_transient_spawn_failure() {
+        use std::sync::atomic::AtomicBool;
+
+        struct ReleaseFlag(Arc<AtomicBool>);
+        impl Drop for ReleaseFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let reaper = Arc::new(Reaper::default());
+        let child = Command::new("/bin/sleep")
+            .arg("20")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        let released = Arc::new(AtomicBool::new(false));
+
+        reaper.enqueue_with_spawn(
+            child,
+            Some(Box::new(ReleaseFlag(Arc::clone(&released)))),
+            |_| {
+                Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "synthetic resource pressure",
+                ))
+            },
+        );
+        assert!(
+            !released.load(Ordering::Acquire),
+            "guard must stay held when reaper thread spawn fails transiently"
+        );
+        {
+            let state = reaper.state.lock().unwrap();
+            assert_eq!(state.pending.len(), 1);
+            assert!(!state.worker_started);
+        }
+
+        // Kill the child, then let a subsequent worker spawn succeed and drain it.
+        // SAFETY: `pid` is the live direct child spawned above.
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+        let mut worker = None;
+        reaper
+            .ensure_worker(|r| {
+                worker = Some(std::thread::spawn(move || r.run()));
+                Ok(())
+            })
+            .unwrap();
+        let worker = worker.expect("worker spawned on retry");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !released.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            released.load(Ordering::Acquire),
+            "guard must drop once the retried reaper worker reaps the child"
+        );
+        let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
+        assert!(!proc.exists(), "retried reaper must reap the child");
+        {
+            let mut state = reaper.state.lock().unwrap();
+            assert!(state.pending.is_empty());
+            state.stopped = true;
+            reaper.wake.notify_one();
+        }
+        worker.join().unwrap();
     }
 }

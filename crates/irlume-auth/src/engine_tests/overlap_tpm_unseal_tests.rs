@@ -4398,6 +4398,7 @@ fn coincident_camera_faults_yield_to_a_visible_loader_failure_but_not_to_cancel_
                     receiver: Some(receiver),
                     failed: Arc::clone(&failed),
                     stop_draining: Arc::new(AtomicBool::new(loader_failed)),
+                    cancel: Arc::default(),
                     diagnostics: Some(&sink),
                 };
                 let mut resolved_enr: Option<Enrollment> = None;
@@ -5201,6 +5202,7 @@ fn single_candidate_eligibility_and_nested_scope_state_restoration_edge_cases() 
                     receiver: Some(receiver),
                     failed: Arc::new(AtomicBool::new(false)),
                     stop_draining: Arc::new(AtomicBool::new(true)),
+                    cancel: Arc::default(),
                     diagnostics: Some(&sink),
                 };
                 cancel_checks.store(0, Ordering::SeqCst);

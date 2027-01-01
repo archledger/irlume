@@ -5255,6 +5255,18 @@ mod worker_engine {
                 &AttemptOutcome::Inconclusive(InconclusiveReason::DimScene),
             );
             assert!(dim.contains("dim scene (RGB mean 40)"), "{dim}");
+            let mut dark_ir = healthy_concurrent(6, 6);
+            dark_ir.sequential.rgb_mean = 140.0;
+            dark_ir.sequential.ir_mean = 0.0;
+            let dark_ir_msg = inconclusive_probe_why(
+                &dark_ir,
+                6,
+                &AttemptOutcome::Inconclusive(InconclusiveReason::DimScene),
+            );
+            assert!(
+                dark_ir_msg.contains("dark or occluded IR scene (IR mean 0, RGB mean 140)"),
+                "{dark_ir_msg}"
+            );
             let drift = inconclusive_probe_why(
                 &report,
                 6,
@@ -5497,11 +5509,15 @@ fn note_worker_idle() {
 
 /// Whether a job has been in flight with no progress for longer than `limit`.
 fn worker_wedged(limit: std::time::Duration) -> bool {
+    worker_wedged_at(limit, std::time::Instant::now())
+}
+
+fn worker_wedged_at(limit: std::time::Duration, now: std::time::Instant) -> bool {
     let p = match worker_progress().lock() {
         Ok(p) => p,
         Err(e) => e.into_inner(),
     };
-    p.is_some_and(|since| since.elapsed() > limit)
+    p.is_some_and(|since| now.saturating_duration_since(since) > limit)
 }
 
 /// When startup requalification last made progress, or `None` when it is not
@@ -10169,17 +10185,11 @@ fn run_capture_mode_probe_selected(
             error.to_string()
         }
     };
-    let expected_revision = if policy == ProbeStore::AutomaticIfAbsent {
-        None
+    let saved = if policy == ProbeStore::AutomaticIfAbsent {
+        save_selected_capture_qualification(&store, attempt, None, expected, &control)
     } else {
-        store
-            .load(attempt.context())
-            .map_err(format_qualification_err)?
-            .as_ref()
-            .map(irlume_auth::CaptureQualificationRecord::revision)
+        replace_selected_capture_qualification(&store, attempt, expected, &control)
     };
-    let saved =
-        save_selected_capture_qualification(&store, attempt, expected_revision, expected, &control);
     count_qualification_write(&saved);
     let stored = match saved {
         Ok(record) => record,
@@ -10218,6 +10228,39 @@ fn run_capture_mode_probe_selected(
     ))
 }
 
+fn publish_selected_capture_qualification(
+    path: &std::path::Path,
+    bytes: &[u8],
+    expected: Option<&irlume_auth::lease::OrdinaryLeaseRequest>,
+    control: &irlume_auth::CaptureControl,
+) -> Result<irlume_common::AtomicWrite, irlume_auth::QualificationStoreError> {
+    use irlume_auth::QualificationStoreError;
+    let publish = || {
+        // Cancellation can arrive while waiting for the store or inventory lock.
+        control
+            .check()
+            .map_err(|e| QualificationStoreError::PublicationRefused(tune_error(e)))?;
+        irlume_common::write_atomic_reporting_if(path, bytes, 0o600, || {
+            control.check().map_err(|error| {
+                std::io::Error::new(std::io::ErrorKind::Interrupted, tune_error(error))
+            })
+        })
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                QualificationStoreError::PublicationRefused(e.to_string())
+            } else {
+                QualificationStoreError::Io(format!("publish {}: {e}", path.display()))
+            }
+        })
+    };
+    if let Some(expected) = expected {
+        irlume_auth::with_selected_camera_publication(expected, publish)
+            .map_err(|e| QualificationStoreError::PublicationRefused(e.to_string()))?
+    } else {
+        publish()
+    }
+}
+
 fn save_selected_capture_qualification(
     store: &irlume_auth::QualificationStore,
     attempt: irlume_auth::QualificationAttempt,
@@ -10225,32 +10268,19 @@ fn save_selected_capture_qualification(
     expected: Option<&irlume_auth::lease::OrdinaryLeaseRequest>,
     control: &irlume_auth::CaptureControl,
 ) -> Result<irlume_auth::CaptureQualificationRecord, irlume_auth::QualificationStoreError> {
-    use irlume_auth::QualificationStoreError;
     store.save_attempt_with_publisher(attempt, expected_revision, |path, bytes| {
-        let publish = || {
-            // Cancellation can arrive while waiting for the store or inventory lock.
-            control
-                .check()
-                .map_err(|e| QualificationStoreError::PublicationRefused(tune_error(e)))?;
-            irlume_common::write_atomic_reporting_if(path, bytes, 0o600, || {
-                control.check().map_err(|error| {
-                    std::io::Error::new(std::io::ErrorKind::Interrupted, tune_error(error))
-                })
-            })
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::Interrupted {
-                    QualificationStoreError::PublicationRefused(e.to_string())
-                } else {
-                    QualificationStoreError::Io(format!("publish {}: {e}", path.display()))
-                }
-            })
-        };
-        if let Some(expected) = expected {
-            irlume_auth::with_selected_camera_publication(expected, publish)
-                .map_err(|e| QualificationStoreError::PublicationRefused(e.to_string()))?
-        } else {
-            publish()
-        }
+        publish_selected_capture_qualification(path, bytes, expected, control)
+    })
+}
+
+fn replace_selected_capture_qualification(
+    store: &irlume_auth::QualificationStore,
+    attempt: irlume_auth::QualificationAttempt,
+    expected: Option<&irlume_auth::lease::OrdinaryLeaseRequest>,
+    control: &irlume_auth::CaptureControl,
+) -> Result<irlume_auth::CaptureQualificationRecord, irlume_auth::QualificationStoreError> {
+    store.replace_attempt_with_publisher(attempt, |path, bytes| {
+        publish_selected_capture_qualification(path, bytes, expected, control)
     })
 }
 
@@ -10336,11 +10366,21 @@ fn inconclusive_probe_why(
         AttemptOutcome::Inconclusive(InconclusiveReason::IncompleteRounds) => {
             incomplete_probe_why(report, rounds)
         }
-        AttemptOutcome::Inconclusive(InconclusiveReason::DimScene) => format!(
-            "the probe ran in a dim scene (RGB mean {:.0}), where a clean \
-              concurrent reading proves nothing",
-            report.sequential.rgb_mean
-        ),
+        AttemptOutcome::Inconclusive(InconclusiveReason::DimScene) => {
+            if report.sequential_ir_too_dim() && !report.sequential_rgb_too_dim() {
+                format!(
+                    "the probe ran with a dark or occluded IR scene (IR mean {:.0}, RGB mean {:.0}), \
+                      where a clean concurrent reading proves nothing",
+                    report.sequential.ir_mean, report.sequential.rgb_mean
+                )
+            } else {
+                format!(
+                    "the probe ran in a dim scene (RGB mean {:.0}), where a clean \
+                      concurrent reading proves nothing",
+                    report.sequential.rgb_mean
+                )
+            }
+        }
         AttemptOutcome::ConcurrentQualified | AttemptOutcome::SequentialRequired(_) => {
             if !probe_rounds_complete(report, rounds) {
                 incomplete_probe_why(report, rounds)
@@ -13023,6 +13063,7 @@ fn split_group_authorization(
             generation: 0,
             primary_snapshot_sha256: String::new(),
             groups: Vec::new(),
+            last_consumed_authorization_id: None,
         });
     let group =
         irlume_core::multi_camera::derive_group_id(&store, pair.rgb_identity(), pair.ir_identity())
@@ -15321,6 +15362,7 @@ fn add_camera_group(
             generation: 0,
             primary_snapshot_sha256: String::new(),
             groups: Vec::new(),
+            last_consumed_authorization_id: None,
         }),
         Err(e) => return Response::Error(e.to_string()),
     };
@@ -26954,39 +26996,74 @@ mod tests {
     fn worker_is_wedged_only_when_a_job_stops_reporting_progress() {
         let _clock = worker_clock_lock();
         let short = std::time::Duration::from_millis(40);
+        let wall_short = std::time::Duration::from_millis(10);
 
         // Idle: nothing in flight, so nothing to be wedged about. A bare timer
         // would have to invent an answer here; this one does not.
         note_worker_idle();
         assert!(!worker_wedged(short), "an idle worker is not wedged");
 
-        // A job just picked up is healthy.
+        // A job just picked up is healthy up to the deadline and wedged once
+        // silent past it. Evaluate the boundary at explicit instants so ASan
+        // or CI runner scheduling pauses cannot turn a healthy interval into a
+        // false wedge, while still verifying wall-clock `worker_wedged`.
         note_worker_progress();
-        assert!(!worker_wedged(short));
-
-        // Gone quiet past the deadline: this is the wedge.
-        std::thread::sleep(std::time::Duration::from_millis(70));
+        let first_stamp = worker_progress()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .expect("progress recorded");
+        assert!(!worker_wedged_at(short, first_stamp));
+        assert!(!worker_wedged_at(short, first_stamp + short));
         assert!(
-            worker_wedged(short),
+            worker_wedged_at(
+                short,
+                first_stamp + short + std::time::Duration::from_nanos(1),
+            ),
             "no progress for longer than the limit"
         );
 
-        // A long job that keeps reporting stays healthy, which is what stops an
-        // enrolment capturing ten scans from being killed as a hang.
+        // Gone quiet past the wall-clock deadline: oversleeping only extends
+        // the silence, so this assertion is immune to scheduler pauses.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(
+            worker_wedged(wall_short),
+            "no progress for longer than the wall-clock limit"
+        );
+
+        // A long job that keeps reporting stays healthy even after total work
+        // duration exceeds `short`, which is what stops an enrolment capturing
+        // ten scans from being killed as a hang.
+        let mut previous = first_stamp;
         for _ in 0..4 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
             note_worker_progress();
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            let current = worker_progress()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .expect("progress recorded");
             assert!(
-                !worker_wedged(short),
+                current > previous,
+                "each progress report must advance the stored timestamp"
+            );
+            assert!(
+                !worker_wedged_at(short, current + std::time::Duration::from_millis(20)),
                 "progress between captures is healthy"
             );
+            previous = current;
         }
+        assert!(
+            previous.saturating_duration_since(first_stamp) > short,
+            "repeated progress reports spanned longer than the single-step limit"
+        );
 
         // Finishing returns it to idle rather than leaving the last timestamp to
         // age into a false wedge.
         note_worker_idle();
-        std::thread::sleep(std::time::Duration::from_millis(70));
-        assert!(!worker_wedged(short), "idle after a job is still healthy");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(
+            !worker_wedged(wall_short),
+            "idle after a job is still healthy"
+        );
     }
 
     /// Startup requalification can hold the camera lease, for its stored
@@ -28212,6 +28289,7 @@ mod tests {
             generation: removed_store.generation,
             primary_snapshot_sha256: removed_store.primary_snapshot_sha256.clone(),
             new_secondary_b64: b64_std(&new_bytes),
+            authorization_id: None,
         };
         std::fs::write(&intent_path, serde_json::to_vec(&intent).unwrap()).unwrap();
 
@@ -40380,6 +40458,7 @@ mod tests {
                 }],
                 ir_to_rgb_registration: None,
             }],
+            last_consumed_authorization_id: None,
         };
         irlume_core::multi_camera::save_secondary(
             &irlume_core::multi_camera::secondary_store_path("carol"),
@@ -40480,6 +40559,7 @@ mod tests {
                 }],
                 ir_to_rgb_registration: None,
             }],
+            last_consumed_authorization_id: None,
         };
         (enr, store)
     }
@@ -41156,6 +41236,7 @@ mod tests {
                 }],
                 ir_to_rgb_registration: None,
             }],
+            last_consumed_authorization_id: None,
         };
         // Plaintext, so neither load below asks for the template key.
         irlume_core::multi_camera::save_secondary_resolved(

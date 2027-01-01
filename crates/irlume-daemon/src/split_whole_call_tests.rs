@@ -270,6 +270,7 @@ mod split_whole_call {
                     }],
                     ir_to_rgb_registration: None,
                 }],
+                last_consumed_authorization_id: None,
             };
             irlume_core::multi_camera::save_secondary(
                 &irlume_core::multi_camera::secondary_store_path(user),

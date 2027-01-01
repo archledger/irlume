@@ -1524,6 +1524,22 @@ class ContractTests(unittest.TestCase):
                         self.assertTrue(validate_strict(doc))
                         self.assertTrue(validate_open(doc))
 
+        # FourCC boundaries: space-padded V4L2 codes (Y8  , Y10 , Y12 , Y16 ) are valid;
+        # all-space and control characters are rejected.
+        for side in ("requested", "accepted"):
+            for good_fourcc in ("Y8  ", "Y10 ", "Y12 ", "Y16 ", "YUYV"):
+                doc = copy.deepcopy(base)
+                doc["data"]["daemon"]["cameras"][0][side]["fourcc"] = good_fourcc
+                with self.subTest(side=side, good_fourcc=good_fourcc):
+                    self.assertEqual(validate_strict(doc), [])
+                    self.assertEqual(validate_open(doc), [])
+            for bad_fourcc in ("    ", "Y8\t ", "Y8\n ", "Y8 \n", "YUY\n", "Y8", "YUYVX"):
+                doc = copy.deepcopy(base)
+                doc["data"]["daemon"]["cameras"][0][side]["fourcc"] = bad_fourcc
+                with self.subTest(side=side, bad_fourcc=bad_fourcc):
+                    self.assertTrue(validate_strict(doc))
+                    self.assertTrue(validate_open(doc))
+
         # Additive install_channel_observation enum.
         for obs in ("confirmed", "partial", "unverified"):
             doc = copy.deepcopy(base)

@@ -57,6 +57,10 @@ pub struct CommitIntent {
     pub primary_snapshot_sha256: String,
     /// The complete serialized new secondary store (recover-forward payload).
     pub new_secondary_b64: String,
+    /// Authorization id embedded in `new_store` for one-shot consumption.
+    /// Omitted when absent so pre-existing journals recover cleanly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_id: Option<String>,
 }
 
 /// The only intent-journal format version.
@@ -331,6 +335,7 @@ fn prepare_with_intent_key(
         generation: new_store.generation,
         primary_snapshot_sha256: primary_snapshot_sha256.to_owned(),
         new_secondary_b64: base64::engine::general_purpose::STANDARD.encode(bytes.as_slice()),
+        authorization_id: new_store.last_consumed_authorization_id.clone(),
     };
     let journal = zeroize::Zeroizing::new(
         serde_json::to_vec(&intent).map_err(|e| CommitError::Io(e.to_string()))?,
@@ -579,6 +584,8 @@ fn resolve_at(secondary_path: &Path) -> Result<CommitResolution, CommitError> {
         store.validate()?;
         if store.generation != intent.generation
             || store.primary_snapshot_sha256 != intent.primary_snapshot_sha256
+            || (intent.authorization_id.is_some()
+                && store.last_consumed_authorization_id != intent.authorization_id)
         {
             return Err(CommitError::Io(
                 "journal payload disagrees with its own metadata".into(),
@@ -652,6 +659,8 @@ pub(crate) fn confirm_for_removal(
     if store.owner != user
         || store.generation != intent.generation
         || store.primary_snapshot_sha256 != intent.primary_snapshot_sha256
+        || (intent.authorization_id.is_some()
+            && store.last_consumed_authorization_id != intent.authorization_id)
     {
         return Err(CommitError::Io(
             "journal payload is not bound to the verified account".into(),
@@ -1125,6 +1134,7 @@ mod tests {
                 }],
                 ir_to_rgb_registration: None,
             }],
+            last_consumed_authorization_id: None,
         }
     }
 
@@ -1662,8 +1672,13 @@ mod tests {
             generation: 7,
             primary_snapshot_sha256: primary_digest.clone(),
             new_secondary_b64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+            authorization_id: None,
         };
         let journal = serde_json::to_vec(&intent).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&journal).contains("authorization_id"),
+            "absent authorization_id stays omitted for legacy journal compatibility"
+        );
         durable_write(&intent_path_for(&secondary_path), &journal).expect("journal");
         assert!(matches!(
             resolve_commit(&secondary_path),
@@ -1674,10 +1689,74 @@ mod tests {
             .expect("load")
             .expect("present");
         assert_eq!(recovered.generation, 7);
+        assert_eq!(recovered.last_consumed_authorization_id, None);
         assert!(matches!(
             resolve_commit(&secondary_path),
             Ok(CommitResolution::Clean)
         ));
+        let _ = std::fs::remove_dir_all(secondary_path.parent().unwrap());
+    }
+
+    #[test]
+    fn commit_intent_preserves_and_verifies_consumed_authorization_id() {
+        use base64::Engine as _;
+        let (secondary_path, _) = paths("authz-id");
+        let primary_digest = irlume_common::sha256_hex(b"primary-v1");
+        let mut store = store_for(&primary_digest, 2);
+        store.last_consumed_authorization_id = Some("auth-once-1".into());
+
+        // Publish through the intent protocol and verify persistence.
+        publish_with_intent_key(&secondary_path, &store, &primary_digest, None)
+            .expect("publish with authorization id");
+        let loaded = load_secondary(&secondary_path)
+            .expect("load")
+            .expect("present");
+        assert_eq!(
+            loaded.last_consumed_authorization_id.as_deref(),
+            Some("auth-once-1")
+        );
+
+        // A recover-forward journal carrying a matching authorization_id
+        // completes and preserves the consumed id.
+        let mut store3 = store_for(&primary_digest, 3);
+        store3.last_consumed_authorization_id = Some("auth-once-2".into());
+        let bytes3 = serde_json::to_vec(&store3).unwrap();
+        let intent = CommitIntent {
+            format_version: INTENT_FORMAT_VERSION,
+            generation: 3,
+            primary_snapshot_sha256: primary_digest.clone(),
+            new_secondary_b64: base64::engine::general_purpose::STANDARD.encode(&bytes3),
+            authorization_id: Some("auth-once-2".into()),
+        };
+        durable_write(
+            &intent_path_for(&secondary_path),
+            &serde_json::to_vec(&intent).unwrap(),
+        )
+        .expect("write journal");
+        assert!(matches!(
+            resolve_commit(&secondary_path),
+            Ok(CommitResolution::Completed)
+        ));
+        let recovered = load_secondary(&secondary_path)
+            .expect("load")
+            .expect("present");
+        assert_eq!(
+            recovered.last_consumed_authorization_id.as_deref(),
+            Some("auth-once-2")
+        );
+
+        // A journal whose authorization_id disagrees with the embedded store
+        // fails closed without overwriting the committed store.
+        let mismatched = CommitIntent {
+            authorization_id: Some("auth-other".into()),
+            ..intent
+        };
+        durable_write(
+            &intent_path_for(&secondary_path),
+            &serde_json::to_vec(&mismatched).unwrap(),
+        )
+        .expect("write mismatched journal");
+        assert!(resolve_commit(&secondary_path).is_err());
         let _ = std::fs::remove_dir_all(secondary_path.parent().unwrap());
     }
 

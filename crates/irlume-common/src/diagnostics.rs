@@ -209,11 +209,18 @@ pub struct FourCc([u8; 4]);
 impl FourCc {
     /// Validate a four-character code.
     ///
+    /// Accepts printable ASCII bytes (`0x20..=0x7E`, including trailing space
+    /// padding used by V4L2 formats such as `Y8  `, `Y10 `, `Y12 `, and
+    /// `Y16 `) while requiring at least one non-space graphic ASCII byte.
+    ///
     /// # Errors
     ///
-    /// Returns an error if any byte is not printable ASCII.
+    /// Returns an error if any byte is outside printable ASCII or if all four
+    /// bytes are spaces.
     pub fn new(value: [u8; 4]) -> Result<Self, InvalidDiagnosticValue> {
-        if !value.iter().all(u8::is_ascii_graphic) {
+        if !value.iter().all(|byte| (b' '..=b'~').contains(byte))
+            || !value.iter().any(u8::is_ascii_graphic)
+        {
             return Err(InvalidDiagnosticValue);
         }
         Ok(Self(value))
@@ -1790,6 +1797,32 @@ mod tests {
         );
         assert!(DigestToken::from_sha256_hex(&digest.to_uppercase()).is_err());
         assert!(DigestToken::from_sha256_hex(&digest[..63]).is_err());
+    }
+
+    #[test]
+    fn fourcc_accepts_space_padded_v4l2_formats_and_rejects_blank_or_control_bytes() {
+        for valid in [*b"Y8  ", *b"Y10 ", *b"Y12 ", *b"Y16 ", *b"GREY", *b"YUYV"] {
+            let parsed = FourCc::new(valid).expect("valid V4L2 FourCC");
+            assert_eq!(parsed.as_bytes(), &valid);
+            let encoded = serde_json::to_string(&parsed).expect("serialize FourCC");
+            let decoded: FourCc = serde_json::from_str(&encoded).expect("deserialize FourCC");
+            assert_eq!(decoded, parsed);
+        }
+
+        for invalid in [
+            *b"    ",
+            *b"\0Y8 ",
+            *b"Y8\t ",
+            *b"Y8\n ",
+            *b"Y8\x1f ",
+            *b"Y8\x7f ",
+            [0x80, b'Y', b'8', b' '],
+        ] {
+            assert_eq!(FourCc::new(invalid), Err(InvalidDiagnosticValue));
+        }
+        assert!(serde_json::from_str::<FourCc>(r#""    ""#).is_err());
+        assert!(serde_json::from_str::<FourCc>(r#""Y8\t ""#).is_err());
+        assert!(serde_json::from_str::<FourCc>(r#""Y8""#).is_err());
     }
 
     fn capture_status() -> CaptureStatus {

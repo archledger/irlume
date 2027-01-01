@@ -20,6 +20,10 @@ pub const MAX_RECORD_BYTES: usize = 256 * 1024;
 const MAX_TEXT_BYTES: usize = 512;
 const CONCURRENT_SIGNAL_FLOOR: f32 = 0.80;
 const CONCLUSIVE_RGB_MEAN: f32 = 100.0;
+/// Positive minimum sequential IR brightness below which an IR arm carries no
+/// usable active-IR signal (for example, black or occluded frames at `0.0`),
+/// making concurrent signal-retention arithmetic meaningless.
+pub(crate) const CONCLUSIVE_IR_MEAN: f32 = 5.0;
 
 /// Failure to construct or trust a capture qualification.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1163,6 +1167,7 @@ impl QualificationAttempt {
                 if !self.sequential.complete_and_healthy()
                     || !self.concurrent.complete_and_healthy()
                     || self.sequential.rgb_mean < CONCLUSIVE_RGB_MEAN
+                    || self.sequential.ir_mean < CONCLUSIVE_IR_MEAN
                     || !ratios_healthy
                 {
                     return Err(QualificationError::InvalidEvidence);
@@ -1190,8 +1195,9 @@ impl QualificationAttempt {
                     SequentialReason::SignalLoss => {
                         retained(self.concurrent.rgb_mean, self.sequential.rgb_mean)
                             < CONCURRENT_SIGNAL_FLOOR
-                            || retained(self.concurrent.ir_mean, self.sequential.ir_mean)
-                                < CONCURRENT_SIGNAL_FLOOR
+                            || (self.sequential.ir_mean >= CONCLUSIVE_IR_MEAN
+                                && retained(self.concurrent.ir_mean, self.sequential.ir_mean)
+                                    < CONCURRENT_SIGNAL_FLOOR)
                     }
                     SequentialReason::InvalidProvenance => {
                         self.concurrent.contract_failures > 0
@@ -1322,6 +1328,26 @@ impl CaptureQualificationRecord {
     pub fn from_json(bytes: &[u8]) -> Result<Self, QualificationError> {
         if bytes.len() > MAX_RECORD_BYTES {
             return Err(QualificationError::RecordTooLarge);
+        }
+        let raw: serde_json::Value = serde_json::from_slice(bytes)
+            .map_err(|error| QualificationError::Json(error.to_string()))?;
+        if let Some(version) = raw
+            .get("schema_version")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+        {
+            if version != SCHEMA_VERSION {
+                return Err(QualificationError::UnsupportedSchema(version));
+            }
+        }
+        if let Some(policy) = raw
+            .get("policy_version")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+        {
+            if policy != POLICY_VERSION {
+                return Err(QualificationError::UnsupportedPolicy(policy));
+            }
         }
         let value: Self = serde_json::from_slice(bytes)
             .map_err(|error| QualificationError::Json(error.to_string()))?;
@@ -1655,17 +1681,74 @@ impl QualificationStore {
             &[u8],
         ) -> Result<irlume_common::AtomicWrite, QualificationStoreError>,
     ) -> Result<CaptureQualificationRecord, QualificationStoreError> {
+        self.save_attempt_inner(attempt, Some(expected_revision), false, publish)
+    }
+
+    /// Explicitly replace any existing record under the pair's stable lock,
+    /// including a corrupt, oversized, or schema-mismatched regular file, once
+    /// `attempt` has validated. Passive [`Self::load`] and CAS
+    /// [`Self::save_attempt`] stay strictly fail-closed; non-regular files and
+    /// I/O errors are still rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid evidence, non-regular paths, or I/O and
+    /// durability failures.
+    pub fn replace_attempt(
+        &self,
+        attempt: QualificationAttempt,
+    ) -> Result<CaptureQualificationRecord, QualificationStoreError> {
+        self.replace_attempt_with_publisher(attempt, |path, body| {
+            irlume_common::write_atomic_reporting(path, body, 0o600)
+                .map_err(|error| io_error("publish", path, &error))
+        })
+    }
+
+    /// [`Self::replace_attempt`] with an atomic publisher run under the store
+    /// lock after validation and serialization.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation, non-regular file, publication-admission, or
+    /// durability errors.
+    pub fn replace_attempt_with_publisher(
+        &self,
+        attempt: QualificationAttempt,
+        publish: impl FnOnce(
+            &Path,
+            &[u8],
+        ) -> Result<irlume_common::AtomicWrite, QualificationStoreError>,
+    ) -> Result<CaptureQualificationRecord, QualificationStoreError> {
+        self.save_attempt_inner(attempt, None, true, publish)
+    }
+
+    fn save_attempt_inner(
+        &self,
+        attempt: QualificationAttempt,
+        expected_revision: Option<Option<u64>>,
+        allow_invalid_replace: bool,
+        publish: impl FnOnce(
+            &Path,
+            &[u8],
+        ) -> Result<irlume_common::AtomicWrite, QualificationStoreError>,
+    ) -> Result<CaptureQualificationRecord, QualificationStoreError> {
         attempt.validate()?;
         self.ensure_dir()?;
         let path = self.record_path(attempt.context());
         let _lock = StoreLock::acquire(&path.with_extension("lock"))?;
-        let previous = read_record(&path)?;
+        let previous = match read_record(&path) {
+            Ok(record) => record,
+            Err(QualificationStoreError::InvalidRecord(_)) if allow_invalid_replace => None,
+            Err(error) => return Err(error),
+        };
         let actual_revision = previous.as_ref().map(CaptureQualificationRecord::revision);
-        if actual_revision != expected_revision {
-            return Err(QualificationStoreError::StaleRevision {
-                expected: expected_revision,
-                actual: actual_revision,
-            });
+        if let Some(expected_revision) = expected_revision {
+            if actual_revision != expected_revision {
+                return Err(QualificationStoreError::StaleRevision {
+                    expected: expected_revision,
+                    actual: actual_revision,
+                });
+            }
         }
         let revision = actual_revision
             .unwrap_or(0)
@@ -1813,7 +1896,10 @@ fn validate_path(value: &str) -> Result<(), QualificationError> {
 }
 
 fn validate_fourcc(value: &str) -> Result<(), QualificationError> {
-    if value.len() != 4 || !value.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+    if value.len() != 4
+        || !value.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+        || !value.bytes().any(|byte| byte.is_ascii_graphic())
+    {
         return Err(QualificationError::InvalidFourcc);
     }
     Ok(())
@@ -3194,5 +3280,206 @@ mod tests {
                 "candidate open error must fail safe returning true"
             );
         }
+    }
+
+    #[test]
+    fn from_json_checks_schema_and_policy_version_before_full_deserialization() {
+        let changed_future = br#"{"schema_version": 99, "policy_version": "renamed", "body": []}"#;
+        assert_eq!(
+            CaptureQualificationRecord::from_json(changed_future),
+            Err(QualificationError::UnsupportedSchema(99))
+        );
+
+        let changed_policy = br#"{"schema_version": 2, "policy_version": 77, "body": []}"#;
+        assert_eq!(
+            CaptureQualificationRecord::from_json(changed_policy),
+            Err(QualificationError::UnsupportedPolicy(77))
+        );
+
+        assert!(matches!(
+            CaptureQualificationRecord::from_json(b"{truncated"),
+            Err(QualificationError::Json(_))
+        ));
+    }
+
+    #[test]
+    fn explicit_replace_overwrites_corrupt_and_future_schema_files_while_load_fails_closed() {
+        let temp = TempStore::new("explicit-replace-corrupt");
+        let store = temp.store();
+        let attempt = concurrent_attempt("/devices/pci0000:00/usb3/3-2");
+        store.ensure_dir().unwrap();
+        let path = store.record_path_for_test(attempt.context());
+
+        // 1. Truncated JSON fails closed on passive load and strict save_attempt,
+        //    but explicit replace_attempt recovers cleanly under lock.
+        std::fs::write(&path, b"{\"schema_version\": 2, \"rev").unwrap();
+        assert!(matches!(
+            store.load(attempt.context()),
+            Err(QualificationStoreError::InvalidRecord(
+                QualificationError::Json(_)
+            ))
+        ));
+        assert!(matches!(
+            store.save_attempt(attempt.clone(), None),
+            Err(QualificationStoreError::InvalidRecord(
+                QualificationError::Json(_)
+            ))
+        ));
+        let replaced = store
+            .replace_attempt(attempt.clone())
+            .expect("explicit replace recovers from truncated JSON");
+        assert_eq!(replaced.revision(), 1);
+        assert_eq!(
+            store.load(attempt.context()).unwrap().as_ref(),
+            Some(&replaced)
+        );
+
+        // 2. Future schema with an incompatible body reports UnsupportedSchema
+        //    on passive load, yet explicit replace_attempt replaces it cleanly.
+        let future = br#"{"schema_version": 99, "future_layout": true}"#;
+        std::fs::write(&path, future).unwrap();
+        assert_eq!(
+            store.load(attempt.context()),
+            Err(QualificationStoreError::InvalidRecord(
+                QualificationError::UnsupportedSchema(99)
+            ))
+        );
+        let replaced_future = store
+            .replace_attempt(attempt.clone())
+            .expect("explicit replace recovers from future-schema file");
+        assert_eq!(replaced_future.revision(), 1);
+        assert_eq!(
+            replaced_future.resolve(attempt.context()),
+            QualificationResolution::ConcurrentQualified
+        );
+
+        // 3. Replacing a valid existing record increments revision and preserves
+        //    prior authority when the new attempt is inconclusive.
+        let mut inconclusive = attempt.clone();
+        inconclusive.outcome = AttemptOutcome::Inconclusive(InconclusiveReason::DimScene);
+        let updated = store.replace_attempt(inconclusive).unwrap();
+        assert_eq!(updated.revision(), 2);
+        assert_eq!(
+            updated.resolve(attempt.context()),
+            QualificationResolution::ConcurrentQualified
+        );
+
+        // 4. Non-regular files (symlinks, FIFOs) are NEVER overwritten even by
+        //    explicit replace_attempt.
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("missing-target", &path).unwrap();
+        assert!(matches!(
+            store.replace_attempt(attempt),
+            Err(QualificationStoreError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn black_or_near_zero_ir_signal_is_inconclusive_and_cannot_qualify_concurrent() {
+        let make_arm = |rgb_mean: f32, ir_mean: f32| {
+            ArmEvidence::new(
+                6,
+                6,
+                0,
+                6,
+                6,
+                6,
+                6,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                Default::default(),
+                Default::default(),
+                0,
+                rgb_mean,
+                ir_mean,
+                850,
+            )
+            .unwrap()
+        };
+
+        // 1. QualificationAttempt::new rejects ConcurrentQualified when
+        //    sequential.ir_mean is 0.0 or below CONCLUSIVE_IR_MEAN even with
+        //    lit RGB frames (rgb_mean == 120.0).
+        for bad_ir in [0.0, 0.5, CONCLUSIVE_IR_MEAN - 0.1] {
+            let err = QualificationAttempt::new(
+                1_786_944_000,
+                context("/devices/pci0000:00/usb3/3-2"),
+                make_arm(120.0, bad_ir),
+                make_arm(120.0, bad_ir),
+                false,
+                AttemptOutcome::ConcurrentQualified,
+                None,
+            )
+            .expect_err("black or near-zero IR signal must not qualify concurrent");
+            assert_eq!(err, QualificationError::InvalidEvidence);
+        }
+
+        // Valid dim-IR above the floor still qualifies.
+        QualificationAttempt::new(
+            1_786_944_000,
+            context("/devices/pci0000:00/usb3/3-2"),
+            make_arm(120.0, CONCLUSIVE_IR_MEAN),
+            make_arm(120.0, CONCLUSIVE_IR_MEAN),
+            false,
+            AttemptOutcome::ConcurrentQualified,
+            None,
+        )
+        .expect("IR at or above CONCLUSIVE_IR_MEAN remains valid");
+
+        // 2. ContentionReport::conclusive() and qualification_outcome() mark
+        //    sequential.ir_mean == 0.0 (and near-zero IR) with rgb_mean == 120.0
+        //    as Inconclusive(DimScene), never ConcurrentQualified.
+        let sample = |rgb_mean: f32, ir_mean: f32| crate::PairSample {
+            rgb_mean,
+            ir_mean,
+            total_ms: 1_000.0,
+            rounds: 6,
+            failed: 0,
+            contract_rounds: 6,
+            rate_floor_rounds: 6,
+            continuous_rounds: 6,
+            active_ir_rounds: 6,
+            ..Default::default()
+        };
+        for (seq_ir, con_ir) in [(0.0, 0.0), (1.0, 1.0), (1.0, 0.2)] {
+            let report = crate::ContentionReport {
+                sequential: sample(120.0, seq_ir),
+                concurrent: sample(120.0, con_ir),
+                trailing_sequential_control: false,
+                sequential_measurement: None,
+                concurrent_measurement: None,
+            };
+            assert!(
+                !report.conclusive(),
+                "ir_mean={seq_ir} must not be conclusive"
+            );
+            assert_eq!(
+                crate::qualification_outcome(&report, 6, true),
+                AttemptOutcome::Inconclusive(InconclusiveReason::DimScene)
+            );
+        }
+
+        // Verify valid space-padded FourCCs also round-trip through diagnostic contexts.
+        let y8_ctx = QualificationContext::new(
+            endpoint(QualifiedStreamRole::Rgb, "/devices/pci0000:00/usb3/3-2"),
+            endpoint(QualifiedStreamRole::Ir, "/devices/pci0000:00/usb3/3-2"),
+            stream(QualifiedStreamRole::Rgb, "YUYV", 480),
+            stream(QualifiedStreamRole::Ir, "Y8  ", 400),
+        )
+        .expect("Y8   stream contract validates");
+        let diag = y8_ctx
+            .diagnostic_camera_contexts(1, 1)
+            .expect("Y8   converts cleanly to FourCc");
+        assert_eq!(diag[1].accepted.fourcc.as_bytes(), b"Y8  ");
+        assert!(
+            RequestedStream::new(640, 400, "    ".into(), ExactInterval::new(1, 30).unwrap())
+                .is_err()
+        );
     }
 }

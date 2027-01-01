@@ -191,6 +191,7 @@ fn plant(engine: &Engine, root: &std::path::Path, secondary: bool) {
                 }],
                 ir_to_rgb_registration: None,
             }],
+            last_consumed_authorization_id: None,
         };
         std::fs::create_dir_all(secondary_path.parent().unwrap()).unwrap();
         std::fs::write(secondary_path, serde_json::to_vec(&store).unwrap()).unwrap();

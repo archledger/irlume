@@ -182,6 +182,26 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden camera selection, multi-camera authorization, rate amortization, and
+  capture qualification: exclude hybrid built-in + external camera pairs when
+  the laptop lid is closed in `select_bound_for_account_with_lid` and
+  `standing_nodes_are_built_in`; reject backward wall-clock jumps in
+  `EnrollmentAuthorization::validate_for` and persist
+  `last_consumed_authorization_id` across `SecondaryStore` and `CommitIntent`
+  so `ensure_not_consumed` blocks replayed add/remove authorizations; evict
+  cached `rate_amortization` entries (including symlink-keyed paths) when
+  `CameraInventory` retires, removes, changes, invalidates, or re-adds
+  topologies on USB hotplug; accept space-padded V4L2 FourCCs (`Y8  `, `Y10 `,
+  `Y12 `, `Y16 `) in `FourCc::new` while rejecting blank and control bytes;
+  check `schema_version` and `policy_version` before full record
+  deserialization in `CaptureQualificationRecord::from_json` and let explicit
+  `irlume camera-tune` (`replace_attempt_with_publisher`) overwrite corrupt or
+  schema-mismatched regular qualification files under lock while keeping passive
+  loads fail-closed; and require `sequential.ir_mean >= 5.0` in both
+  `ContentionReport::conclusive` and `QualificationAttempt::validate` so black
+  or near-zero IR frames resolve as `Inconclusive` instead of
+  `ConcurrentQualified`.
+
 - Harden daemon camera seat enforcement, split-pair routing, startup
   requalification, helper fd hygiene, and CLI/TUI camera handling: periodically
   re-check `attempt_record::holds_an_active_seat` during non-root

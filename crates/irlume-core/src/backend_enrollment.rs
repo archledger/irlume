@@ -846,6 +846,7 @@ mod tests {
                 generation: 1,
                 primary_snapshot_sha256: irlume_common::sha256_hex(bytes),
                 groups: Vec::new(),
+                last_consumed_authorization_id: None,
             };
             plant(
                 store.secondary_path(USER),
@@ -1079,6 +1080,7 @@ mod tests {
             generation: 3,
             primary_snapshot_sha256: irlume_common::sha256_hex(b"previous primary bytes"),
             groups: Vec::new(),
+            last_consumed_authorization_id: None,
         }
     }
 
@@ -1196,6 +1198,7 @@ mod tests {
                 generation: store.generation,
                 primary_snapshot_sha256: store.primary_snapshot_sha256.clone(),
                 new_secondary_b64: base64::engine::general_purpose::STANDARD.encode(payload),
+                authorization_id: None,
             })
             .unwrap()
         };

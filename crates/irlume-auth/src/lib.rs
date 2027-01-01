@@ -307,13 +307,14 @@ impl Drop for LidStateScope<'_> {
     }
 }
 
-/// Pure classification of whether a standing camera configuration is built in.
+/// Pure classification of whether a standing camera configuration uses any
+/// built-in side.
 ///
-/// Returns `true` iff every active side's `node_removable_class` reports
-/// `"fixed"`. `"removable"` or `"unknown"` returns `false` so desktops and
-/// untagged USB bridges never suffer false refusals.
+/// Returns `true` when any active side's `node_removable_class` reports
+/// `"fixed"`. `"removable"` or `"unknown"` on every active side returns `false`
+/// so desktops and untagged USB bridges never suffer false refusals.
 fn standing_nodes_are_built_in(rgb_class: &str, ir_class: Option<&str>) -> bool {
-    rgb_class == "fixed" && ir_class.is_none_or(|class| class == "fixed")
+    rgb_class == "fixed" || ir_class == Some("fixed")
 }
 
 /// The rescue-slot detector (cascade stage 2): the shipped short-range
@@ -3622,7 +3623,14 @@ fn publish_camera_group_preparing_with(
             generation: 0,
             primary_snapshot_sha256: String::new(),
             groups: Vec::new(),
+            last_consumed_authorization_id: None,
         });
+    ensure_not_consumed(
+        authorization,
+        store.generation,
+        store.last_consumed_authorization_id.as_deref(),
+    )
+    .map_err(|error| irlume_common::Error::Policy(error.to_string()))?;
     if let Some(existing) = store.group_for_binding(pair) {
         return Err(irlume_common::Error::Protocol(format!(
             "this camera pair is already enrolled as group '{}'; remove it first",
@@ -3673,14 +3681,13 @@ fn publish_camera_group_preparing_with(
     let mut next = store.clone();
     next.generation += 1;
     next.primary_snapshot_sha256 = irlume_common::sha256_hex(&primary_bytes);
+    next.last_consumed_authorization_id = Some(authorization.authorization_id().to_owned());
     next.groups.push(irlume_core::multi_camera::SecondaryGroup {
         id: derived,
         pair: pair.clone(),
         profiles: vec![profile.clone()],
         ir_to_rgb_registration: ir_to_rgb_registration.filter(|r| r.is_valid()),
     });
-    ensure_not_consumed(authorization, next.generation, None)
-        .map_err(|error| irlume_common::Error::Policy(error.to_string()))?;
     if optional_file_digest(&secondary_path)? != secondary_digest {
         return Err(irlume_common::Error::Protocol(
             "the secondary store changed while loading; retry the addition".into(),
@@ -9235,14 +9242,15 @@ impl Engine {
         self.lid_state
     }
 
-    /// Whether the standing camera devices (`self.rgb_dev`, plus `self.ir_dev`
-    /// when IR is available) all report `removable=fixed`.
+    /// Whether any active standing camera endpoint (`self.rgb_dev`, or
+    /// `self.ir_dev` when IR is available) reports `removable=fixed`.
     ///
     /// Resolves pinned symlink aliases (`/dev/v4l/by-id/...`,
     /// `/dev/v4l/by-path/...`) through [`irlume_camera::node_removable_class`]
-    /// before checking sysfs. Returns `false` when any active side reports
-    /// `"removable"` or `"unknown"`, so desktops and untagged USB bridges never
-    /// suffer false closed-lid refusals.
+    /// before checking sysfs. A hybrid split pair (one built-in endpoint paired
+    /// with one external endpoint) still depends on the lid-occluded built-in
+    /// side and therefore returns `true`; only when no active side reports
+    /// `"fixed"` does this return `false`.
     pub(crate) fn standing_camera_is_built_in(&self) -> bool {
         self.pair_nodes_are_built_in(
             &self.rgb_dev,
@@ -9250,7 +9258,7 @@ impl Engine {
         )
     }
 
-    /// Whether the specified camera endpoints all report `removable=fixed`.
+    /// Whether any active specified camera endpoint reports `removable=fixed`.
     ///
     /// Used both for standing engine endpoints and for resolved
     /// `configured_ir_target()` endpoints so external `IRLUME_RGB_DEVICE` /
@@ -19449,6 +19457,12 @@ impl Engine {
             .load_secondary(user)
             .map_err(|error| irlume_common::Error::Protocol(error.to_string()))?;
         if let Some(store) = &existing {
+            irlume_core::multi_camera::authz::ensure_not_consumed(
+                authorization,
+                store.generation,
+                store.last_consumed_authorization_id.as_deref(),
+            )
+            .map_err(|error| irlume_common::Error::Policy(error.to_string()))?;
             if let Some(group) = store.group_for_binding(&pair) {
                 return Err(irlume_common::Error::Protocol(format!(
                     "this camera pair is already enrolled as group '{}'; remove it first",
@@ -19467,6 +19481,7 @@ impl Engine {
                     generation: 0,
                     primary_snapshot_sha256: String::new(),
                     groups: Vec::new(),
+                    last_consumed_authorization_id: None,
                 }),
             pair.rgb_identity(),
             pair.ir_identity(),
@@ -19652,19 +19667,20 @@ impl Engine {
             .ok_or_else(|| {
                 irlume_common::Error::Protocol("no secondary cameras are enrolled".into())
             })?;
+        irlume_core::multi_camera::authz::ensure_not_consumed(
+            authorization,
+            store.generation,
+            store.last_consumed_authorization_id.as_deref(),
+        )
+        .map_err(|error| irlume_common::Error::Policy(error.to_string()))?;
         if !store.groups.iter().any(|g| g.id.as_str() == group) {
             return Err(irlume_common::Error::Protocol(format!(
                 "no camera group '{group}' is enrolled"
             )));
         }
-        irlume_core::multi_camera::authz::ensure_not_consumed(
-            authorization,
-            store.generation,
-            None,
-        )
-        .map_err(|error| irlume_common::Error::Policy(error.to_string()))?;
         let mut next = store.clone();
         next.generation += 1;
+        next.last_consumed_authorization_id = Some(authorization.authorization_id().to_owned());
         next.groups.retain(|g| g.id.as_str() != group);
         if optional_file_digest(&secondary_path)? != secondary_digest {
             return Err(irlume_common::Error::Protocol(
@@ -27081,6 +27097,7 @@ mod engine_tests {
             generation: 3,
             primary_snapshot_sha256: irlume_common::sha256_hex(&authorized_against),
             groups: vec![stale],
+            last_consumed_authorization_id: None,
         };
         // The primary changed: the retained group is inactive and the store
         // refuses another addition.

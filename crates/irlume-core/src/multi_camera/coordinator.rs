@@ -1383,6 +1383,7 @@ mod integration {
                     }],
                     ir_to_rgb_registration: None,
                 }],
+                last_consumed_authorization_id: None,
             };
             let digest = store.primary_snapshot_sha256.clone();
             publish_with_intent_key(&self.secondary_path(), &store, &digest, None)
@@ -1437,6 +1438,7 @@ mod integration {
                 }],
                 ir_to_rgb_registration: None,
             }],
+            last_consumed_authorization_id: None,
         };
         super::super::save_secondary_with_key(&secondary_path, &store, secondary_key)
             .expect("secondary write");
@@ -1676,6 +1678,7 @@ mod integration {
                 }],
                 ir_to_rgb_registration: None,
             }],
+            last_consumed_authorization_id: None,
         };
         publish_with_intent_key(&rig.secondary_path(), &store, &digest, None).expect("publish");
         let context = SecondaryAuthContext::pin(
@@ -1717,6 +1720,7 @@ mod integration {
                 }],
                 ir_to_rgb_registration: None,
             }],
+            last_consumed_authorization_id: None,
         };
         publish_with_intent_key(&rig.secondary_path(), &store, &digest, None).expect("publish");
         let refused = SecondaryAuthContext::pin(

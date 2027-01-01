@@ -22,6 +22,12 @@ use irlume_core::multi_camera::{
 use irlume_core::storage::{CameraBinding, Enrollment, FaceScan};
 use std::cell::Cell;
 
+fn next_test_auth_id() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("auth-test-{id}")
+}
+
 fn mint(
     user: &str,
     operation: EnrollmentOperation,
@@ -31,7 +37,7 @@ fn mint(
         operation,
         1_000_000,
         900,
-        "auth-test".into(),
+        next_test_auth_id(),
         AuthorizationVia::ElevatedPeer { uid: 0 },
     )
     .expect("mint")
@@ -167,6 +173,7 @@ fn desk_store(
             }],
             ir_to_rgb_registration: None,
         }],
+        last_consumed_authorization_id: None,
     }
 }
 
@@ -621,7 +628,7 @@ fn mint_now(
         operation,
         now_unix(),
         900,
-        "auth-test".into(),
+        next_test_auth_id(),
         AuthorizationVia::ElevatedPeer { uid: 0 },
     )
     .expect("mint at the real clock")
@@ -1217,6 +1224,7 @@ fn publish_camera_group_distinguishes_split_locations_and_ordinary_aliases() {
             profiles: vec![desk_profile_payload()],
             ir_to_rgb_registration: None,
         }],
+        last_consumed_authorization_id: None,
     };
     save_secondary(&secondary_store_path("pad-contract"), &store).expect("save ordinary alias");
     let key = split_desk_key();
@@ -1391,6 +1399,7 @@ fn publish_camera_group_refuses_wrong_scope_or_taken_pair() {
             profiles: vec![desk_profile_payload()],
             ir_to_rgb_registration: None,
         }],
+        last_consumed_authorization_id: None,
     };
     save_secondary(&secondary_store_path("pad-contract"), &occupied).expect("save");
     let refused = publish_camera_group(
@@ -1666,6 +1675,7 @@ fn subsequent_group_mutation_recovers_interrupted_journal_instead_of_overwriting
             profiles: vec![desk_profile_payload()],
             ir_to_rgb_registration: None,
         }],
+        last_consumed_authorization_id: None,
     };
     let pending_bytes = serde_json::to_vec(&pending_store).unwrap();
     fn encode_base64(input: &[u8]) -> String {
@@ -1697,6 +1707,7 @@ fn subsequent_group_mutation_recovers_interrupted_journal_instead_of_overwriting
         generation: 1,
         primary_snapshot_sha256: primary_digest,
         new_secondary_b64: encode_base64(&pending_bytes),
+        authorization_id: None,
     };
     let intent_path = irlume_core::multi_camera::commit::intent_path_for(&secondary_path);
     std::fs::write(&intent_path, serde_json::to_vec(&intent).unwrap()).unwrap();
@@ -1730,4 +1741,104 @@ fn subsequent_group_mutation_recovers_interrupted_journal_instead_of_overwriting
     assert_eq!(final_store.generation, 2);
     let ids: Vec<&str> = final_store.groups.iter().map(|g| g.id.as_str()).collect();
     assert_eq!(ids, vec!["cam-046d-desk", "cam-046d-dock"]);
+}
+
+#[test]
+fn committed_add_authorization_cannot_be_replayed() {
+    let _g = env_guard();
+    let sandbox = Sandbox::new("authz-replay-add");
+    let (enr, _) = pad_matching_fixture(0.2, false);
+    let _bytes = sandbox.write_primary("pad-contract", &enr);
+
+    let pair = GroupPair::Ordinary {
+        rgb: Some("046d:desk".into()),
+        ir: Some("046d:desk".into()),
+    };
+    let add_auth = EnrollmentAuthorization::mint(
+        "pad-contract".into(),
+        EnrollmentOperation::add_group("cam-046d-desk".into(), &pair),
+        1_000_000,
+        900,
+        "auth-replay-add-1".into(),
+        AuthorizationVia::ElevatedPeer { uid: 0 },
+    )
+    .expect("mint add");
+
+    publish_camera_group(
+        "pad-contract",
+        &pair,
+        "cam-046d-desk",
+        &desk_profile_payload(),
+        &enr,
+        &add_auth,
+        1_000_100,
+    )
+    .expect("initial add commits");
+
+    let stored = irlume_core::multi_camera::load_secondary(&secondary_store_path("pad-contract"))
+        .expect("load")
+        .expect("present");
+    assert_eq!(
+        stored.last_consumed_authorization_id.as_deref(),
+        Some("auth-replay-add-1")
+    );
+
+    // Replaying the exact same add authorization is rejected by ensure_not_consumed.
+    let add_replay = publish_camera_group(
+        "pad-contract",
+        &pair,
+        "cam-046d-desk",
+        &desk_profile_payload(),
+        &enr,
+        &add_auth,
+        1_000_101,
+    )
+    .expect_err("replayed add authorization must refuse");
+    assert!(
+        add_replay.to_string().contains("already consumed"),
+        "expected one-shot replay refusal, got: {add_replay}"
+    );
+}
+
+#[test]
+fn committed_remove_authorization_cannot_be_replayed() {
+    let _g = env_guard();
+    let mut s = shared();
+    let sandbox = Sandbox::new("authz-replay-remove");
+    let _ = pinned_fixture(&sandbox);
+
+    let remove_auth = EnrollmentAuthorization::mint(
+        "pad-contract".into(),
+        EnrollmentOperation::RemoveGroup {
+            group: "desk".into(),
+        },
+        now_unix(),
+        900,
+        "auth-replay-remove-1".into(),
+        AuthorizationVia::ElevatedPeer { uid: 0 },
+    )
+    .expect("mint remove");
+    s.engine
+        .remove_camera_group("pad-contract", "desk", &remove_auth)
+        .expect("initial remove commits");
+
+    let after_remove =
+        irlume_core::multi_camera::load_secondary(&secondary_store_path("pad-contract"))
+            .expect("load")
+            .expect("present");
+    assert_eq!(
+        after_remove.last_consumed_authorization_id.as_deref(),
+        Some("auth-replay-remove-1")
+    );
+
+    // Replaying the consumed remove authorization is rejected by ensure_not_consumed.
+    let remove_replay = s
+        .engine
+        .remove_camera_group("pad-contract", "desk", &remove_auth)
+        .expect_err("replayed remove authorization must refuse");
+    assert!(
+        remove_replay.to_string().contains("already consumed"),
+        "expected one-shot replay refusal, got: {remove_replay}"
+    );
+    s.engine.begin_attempt();
 }

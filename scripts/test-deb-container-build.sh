@@ -125,10 +125,10 @@ exit 1
 EOF
     chmod +x "$tmp/bin/$tool"
 done
-donor="$tmp/irlume_0.21.0_amd64.deb"
+donor="$tmp/irlume_0.22.0_amd64.deb"
 printf 'wrong package\n' > "$donor"
 wrong=$(sha256sum < "$donor" | cut -d' ' -f1)
-expected=78de47a17a419e90ab8d92f7f33247e94e7bf682b49fc9a798ea0ad08f0372bb
+expected=e70706a99b5beed68a6e62c3d01c890b1b31470ca9931e4e7793726c857cbcb4
 for mode in --offline --litert-capable; do
     if DONOR_SHA256="$wrong" bash "$src/packaging/debian/build-deb.sh" "$mode" "$donor" > "$tmp/donor.log" 2>&1; then
         echo "FAIL: $mode accepted incorrect donor bytes" >&2
@@ -137,7 +137,7 @@ for mode in --offline --litert-capable; do
     grep -F "$expected" "$tmp/donor.log" || { cat "$tmp/donor.log" >&2; exit 1; }
     test ! -e "$CALLS"
 done
-echo 'PASS: both offline builds require the signed 0.21.0 donor digest before extraction.'
+echo 'PASS: both offline builds require the signed 0.22.0 donor digest before extraction.'
 
 # Verify standard build-deb.sh binds CARGO_TARGET_DIR and --target
 # x86_64-unknown-linux-gnu, ignores stale flat target/release/ binaries,

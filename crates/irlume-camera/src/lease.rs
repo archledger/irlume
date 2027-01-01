@@ -6,10 +6,7 @@
 use std::{
     cell::RefCell,
     collections::BTreeMap,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Condvar, Mutex,
-    },
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 
@@ -512,20 +509,35 @@ impl Drop for AuthorityPermit {
     }
 }
 
+struct CameraLeaseRuntime {
+    state: CameraSessionState,
+    streams: usize,
+}
+
+fn is_terminal_state(state: CameraSessionState) -> bool {
+    matches!(
+        state,
+        CameraSessionState::ContinuityLost
+            | CameraSessionState::Fault
+            | CameraSessionState::Released
+    )
+}
+
 struct CameraLeaseInner {
     _permit: AuthorityPermit,
     inventory: Arc<Mutex<CameraInventory>>,
     references: Vec<CameraInventoryRef>,
     operation: CameraOperationKind,
-    state: Mutex<CameraSessionState>,
-    streams: AtomicUsize,
+    runtime: Mutex<CameraLeaseRuntime>,
     split: Option<Box<SplitLeaseRequest>>,
 }
 
 impl Drop for CameraLeaseInner {
     fn drop(&mut self) {
-        if let Ok(state) = self.state.get_mut() {
-            *state = CameraSessionState::Released;
+        if let Ok(runtime) = self.runtime.get_mut() {
+            if !is_terminal_state(runtime.state) {
+                runtime.state = CameraSessionState::Released;
+            }
         }
     }
 }
@@ -597,8 +609,10 @@ impl CameraLease {
                 inventory,
                 references,
                 operation,
-                state: Mutex::new(CameraSessionState::Acquiring),
-                streams: AtomicUsize::new(0),
+                runtime: Mutex::new(CameraLeaseRuntime {
+                    state: CameraSessionState::Acquiring,
+                    streams: 0,
+                }),
                 split,
             }),
         };
@@ -718,9 +732,9 @@ impl CameraLease {
 
     pub fn state(&self) -> CameraSessionState {
         self.inner
-            .state
+            .runtime
             .lock()
-            .map(|state| *state)
+            .map(|runtime| runtime.state)
             .unwrap_or(CameraSessionState::Fault)
     }
 
@@ -900,15 +914,12 @@ impl CameraLease {
 
     pub(crate) fn start_stream(&self) -> Result<(), CameraLeaseError> {
         self.validate()?;
-        let mut state = self
+        let mut runtime = self
             .inner
-            .state
+            .runtime
             .lock()
             .map_err(|_| CameraLeaseError::Poisoned)?;
-        let from = *state;
-        if self.inner.split.is_some() && self.inner.streams.load(Ordering::SeqCst) != 0 {
-            return Err(CameraLeaseError::SplitRequiresSequential);
-        }
+        let from = runtime.state;
         if !matches!(
             from,
             CameraSessionState::Acquired
@@ -921,30 +932,37 @@ impl CameraLease {
                 to: CameraSessionState::Streaming,
             });
         }
-        if matches!(
-            from,
-            CameraSessionState::Acquired | CameraSessionState::Stopping
-        ) {
-            *state = CameraSessionState::Configured;
+        if self.inner.split.is_some() && runtime.streams != 0 {
+            return Err(CameraLeaseError::SplitRequiresSequential);
         }
-        self.inner.streams.fetch_add(1, Ordering::SeqCst);
-        *state = CameraSessionState::Streaming;
+        let next_streams = runtime
+            .streams
+            .checked_add(1)
+            .ok_or(CameraLeaseError::TokenExhausted)?;
+        runtime.streams = next_streams;
+        runtime.state = CameraSessionState::Streaming;
         Ok(())
     }
 
     pub(crate) fn stop_stream(&self) {
-        let previous = self.inner.streams.fetch_sub(1, Ordering::SeqCst);
-        if previous == 0 {
-            self.inner.streams.store(0, Ordering::SeqCst);
-            self.set_state(CameraSessionState::Fault);
-        } else if previous == 1 && self.state() == CameraSessionState::Streaming {
-            self.set_state(CameraSessionState::Stopping);
+        let Ok(mut runtime) = self.inner.runtime.lock() else {
+            return;
+        };
+        if let Some(remaining) = runtime.streams.checked_sub(1) {
+            runtime.streams = remaining;
+            if remaining == 0 && runtime.state == CameraSessionState::Streaming {
+                runtime.state = CameraSessionState::Stopping;
+            }
+        } else if !is_terminal_state(runtime.state) {
+            runtime.state = CameraSessionState::Fault;
         }
     }
 
     fn set_state(&self, state: CameraSessionState) {
-        if let Ok(mut current) = self.inner.state.lock() {
-            *current = state;
+        if let Ok(mut runtime) = self.inner.runtime.lock() {
+            if !is_terminal_state(runtime.state) {
+                runtime.state = state;
+            }
         }
     }
 }
@@ -1185,13 +1203,13 @@ impl CameraOperationSession {
 
     fn transition(&mut self, to: CameraSessionState) -> Result<(), CameraLeaseError> {
         self.lease.validate()?;
-        let mut state = self
+        let mut runtime = self
             .lease
             .inner
-            .state
+            .runtime
             .lock()
             .map_err(|_| CameraLeaseError::Poisoned)?;
-        let from = *state;
+        let from = runtime.state;
         let valid = matches!(
             (from, to),
             (CameraSessionState::Acquired, CameraSessionState::Configured)
@@ -1207,7 +1225,7 @@ impl CameraOperationSession {
         if !valid {
             return Err(CameraLeaseError::InvalidTransition { from, to });
         }
-        *state = to;
+        runtime.state = to;
         Ok(())
     }
 }
@@ -1217,14 +1235,7 @@ impl Drop for CameraOperationSession {
         if !self.release_on_drop {
             return;
         }
-        if !matches!(
-            self.lease.state(),
-            CameraSessionState::Fault
-                | CameraSessionState::ContinuityLost
-                | CameraSessionState::Released
-        ) {
-            self.lease.set_state(CameraSessionState::Released);
-        }
+        self.lease.set_state(CameraSessionState::Released);
     }
 }
 
@@ -2238,6 +2249,106 @@ mod tests {
         lease
             .require_split_descriptor("/dev/video0", &dev, StreamRole::Rgb)
             .expect("ordinary lease must admit physical pinned fd");
+    }
+
+    #[test]
+    fn stop_stream_never_overwrites_terminal_states() {
+        // Released must survive both active-stream stop and underflow stop.
+        {
+            let (_authority, _inventory, lease) = lease_fixture();
+            let session = CameraOperationSession::new(lease);
+            let observed = session.lease().clone();
+            observed.start_stream().unwrap();
+            drop(session);
+            assert_eq!(observed.state(), CameraSessionState::Released);
+            observed.stop_stream();
+            assert_eq!(observed.state(), CameraSessionState::Released);
+            observed.stop_stream();
+            assert_eq!(observed.state(), CameraSessionState::Released);
+        }
+
+        // Fault must survive active-stream stop and underflow stop.
+        {
+            let (_authority, _inventory, lease) = lease_fixture();
+            let mut session = CameraOperationSession::new(lease);
+            let observed = session.lease().clone();
+            observed.start_stream().unwrap();
+            session.fault();
+            assert_eq!(observed.state(), CameraSessionState::Fault);
+            observed.stop_stream();
+            assert_eq!(observed.state(), CameraSessionState::Fault);
+            observed.stop_stream();
+            assert_eq!(observed.state(), CameraSessionState::Fault);
+        }
+
+        // ContinuityLost must survive active-stream stop and underflow stop.
+        {
+            let (_authority, inventory, lease) = lease_fixture();
+            let _session = CameraOperationSession::new(lease.clone());
+            lease.start_stream().unwrap();
+            inventory
+                .lock()
+                .unwrap()
+                .retire_unavailable(irlume_common::live_camera::CameraInventoryReason::Monitor);
+            assert_eq!(lease.validate(), Err(CameraLeaseError::Stale));
+            assert_eq!(lease.state(), CameraSessionState::ContinuityLost);
+            lease.stop_stream();
+            assert_eq!(lease.state(), CameraSessionState::ContinuityLost);
+            lease.stop_stream();
+            assert_eq!(lease.state(), CameraSessionState::ContinuityLost);
+        }
+    }
+
+    #[test]
+    fn concurrent_start_and_stop_stream_maintain_atomic_state_invariant() {
+        let (_authority, _inventory, lease) = lease_fixture();
+        let _session = CameraOperationSession::new(lease.clone());
+
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let worker_lease = lease.clone();
+            let worker_barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                worker_barrier.wait();
+                for _ in 0..500 {
+                    worker_lease.start_stream().expect("start_stream");
+                    {
+                        let runtime = worker_lease.inner.runtime.lock().unwrap();
+                        assert!(runtime.streams >= 1);
+                        assert_eq!(runtime.state, CameraSessionState::Streaming);
+                    }
+                    worker_lease.stop_stream();
+                }
+            }));
+        }
+
+        // Observer thread verifies (streams > 0) => Streaming and (streams == 0) != Fault.
+        let observer_lease = lease.clone();
+        barrier.wait();
+        for _ in 0..2000 {
+            let runtime = observer_lease.inner.runtime.lock().unwrap();
+            if runtime.streams > 0 {
+                assert_eq!(
+                    runtime.state,
+                    CameraSessionState::Streaming,
+                    "active stream count {} must never observe non-Streaming state {:?}",
+                    runtime.streams,
+                    runtime.state
+                );
+            } else {
+                assert_ne!(runtime.state, CameraSessionState::Fault);
+            }
+            drop(runtime);
+            std::thread::yield_now();
+        }
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let runtime = lease.inner.runtime.lock().unwrap();
+        assert_eq!(runtime.streams, 0);
+        assert_eq!(runtime.state, CameraSessionState::Stopping);
     }
 }
 

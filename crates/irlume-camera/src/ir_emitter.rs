@@ -3433,15 +3433,56 @@ impl UvcMode {
         //
         // A control that no longer holds this guard's value is left alone. The
         // change irlume made is already gone, so there is nothing of its to undo.
-        // Before anything touches the camera: make the record incapable of
-        // authorising another restore. The unlink at the end can fail, and an
-        // `applied` record outliving its own resolution would later authorise
-        // a firmware write over whatever unrelated value happened to match it
-        // (review round 2). If even the demotion cannot be written, nothing is
-        // restored at all: the mode stays applied and the record stays
-        // claimable, and the next session finishes the job when the store
-        // recovers. Restoring anyway would recreate the exact hole, since a
-        // store that cannot take a rename is not going to take the unlink.
+        // Read the current control value BEFORE retiring the record so a failed
+        // teardown GET_CUR does not spend a claimed record's `restore_attempts`
+        // budget when no restoring write was ever attempted.
+        match get_cur(self.fd(), self.unit, self.selector, self.applied.len()) {
+            // An unreadable control authorises NOTHING: writing blind here
+            // could put the restore value over bytes some other client set
+            // mid-stream. Drop the record handle without retiring so the
+            // Applied record stays claimable with its restore_attempts intact.
+            Err(e) => {
+                let _ = self.record.take();
+                return Err(RestoreError::Camera(e));
+            }
+            Ok(now) if now != self.applied => {
+                eprintln!(
+                    "irlume: leaving unit{}/sel{} at {:02x?}: it no longer holds what irlume \
+                     applied ({:02x?}), so the change to undo is not there",
+                    self.unit, self.selector, now, self.applied
+                );
+                if let Some(record) = self.record.take() {
+                    match record.retire() {
+                        Ok(record) => {
+                            if let Err(why) = record.resolve() {
+                                eprintln!("irlume: {why}");
+                            }
+                        }
+                        Err(e) => {
+                            let (record, why) = *e;
+                            drop(record);
+                            return Err(RestoreError::Bookkeeping(format!(
+                                "unit{}/sel{} no longer holds what irlume applied, but its \
+                                 stream record cannot be retired ({why}); the record stays \
+                                 claimable for the next session",
+                                self.unit, self.selector
+                            )));
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            Ok(_) => {}
+        }
+
+        // Control still holds `self.applied`: make the record incapable of
+        // authorising another restore BEFORE anything writes to the camera.
+        // The unlink at the end can fail, and an `applied` record outliving
+        // its own resolution would later authorise a firmware write over
+        // whatever unrelated value happened to match it (review round 2). If
+        // even the demotion cannot be written, nothing is restored at all:
+        // the mode stays applied and the record stays claimable, and the next
+        // session finishes the job when the store recovers.
         let record = match self.record.take() {
             Some(record) => match record.retire() {
                 Ok(record) => Some(record),
@@ -3462,69 +3503,71 @@ impl UvcMode {
             },
             None => None,
         };
-        let outcome = match get_cur(self.fd(), self.unit, self.selector, self.applied.len()) {
-            Ok(now) if now != self.applied => {
-                eprintln!(
-                    "irlume: leaving unit{}/sel{} at {:02x?}: it no longer holds what irlume \
-                     applied ({:02x?}), so the change to undo is not there",
-                    self.unit, self.selector, now, self.applied
-                );
-                Ok(())
+        // Recheck the control AFTER retiring the record so a value set by
+        // another camera client during filesystem retirement is never
+        // overwritten by `SET_CUR`.
+        let post_retire_changed = if record.is_some() {
+            match get_cur(self.fd(), self.unit, self.selector, self.applied.len()) {
+                Ok(now) if now != self.applied => {
+                    eprintln!(
+                        "irlume: leaving unit{}/sel{} at {:02x?}: it no longer holds what irlume \
+                         applied ({:02x?}), so the change to undo is not there",
+                        self.unit, self.selector, now, self.applied
+                    );
+                    Ok(true)
+                }
+                Ok(_) => Ok(false),
+                Err(e) => Err(e),
             }
-            Ok(_) => {
-                let written = if let Some(lease) = self
-                    .handle
-                    .as_ref()
-                    .and_then(|handle| handle.lease.as_ref())
-                {
-                    if lease.is_split_pair() {
-                        let endpoint = std::fs::read_link(format!("/proc/self/fd/{}", self.fd()))
-                            .map_err(|_| XuError::Unresponsive(libc::ESTALE));
-                        match endpoint {
-                            Ok(endpoint) => match endpoint.to_str() {
-                                Some(endpoint) => lease
-                                    .require_restore_fd(endpoint, self.fd())
-                                    .map_err(|_| XuError::Unresponsive(libc::ESTALE))
-                                    .and_then(|()| {
-                                        set_cur_admitted(
-                                            self.fd(),
-                                            self.unit,
-                                            self.selector,
-                                            &self.restore,
-                                        )
-                                    }),
-                                None => Err(XuError::Unresponsive(libc::ESTALE)),
-                            },
-                            Err(error) => Err(error),
-                        }
-                    } else {
-                        set_cur(self.fd(), self.unit, self.selector, &self.restore)
+        } else {
+            Ok(false)
+        };
+        let outcome = post_retire_changed.and_then(|changed| {
+            if changed {
+                return Ok(());
+            }
+            let written = if let Some(lease) = self
+                .handle
+                .as_ref()
+                .and_then(|handle| handle.lease.as_ref())
+            {
+                if lease.is_split_pair() {
+                    let endpoint = std::fs::read_link(format!("/proc/self/fd/{}", self.fd()))
+                        .map_err(|_| XuError::Unresponsive(libc::ESTALE));
+                    match endpoint {
+                        Ok(endpoint) => match endpoint.to_str() {
+                            Some(endpoint) => lease
+                                .require_restore_fd(endpoint, self.fd())
+                                .map_err(|_| XuError::Unresponsive(libc::ESTALE))
+                                .and_then(|()| {
+                                    set_cur_admitted(
+                                        self.fd(),
+                                        self.unit,
+                                        self.selector,
+                                        &self.restore,
+                                    )
+                                }),
+                            None => Err(XuError::Unresponsive(libc::ESTALE)),
+                        },
+                        Err(error) => Err(error),
                     }
                 } else {
                     set_cur(self.fd(), self.unit, self.selector, &self.restore)
-                };
-                // An acknowledged SET_CUR can be ignored or clamped. Only a
-                // matching readback allows the restoration record to resolve.
-                written.and_then(|()| {
-                    let restored =
-                        get_cur(self.fd(), self.unit, self.selector, self.restore.len())?;
-                    if restored == self.restore {
-                        Ok(())
-                    } else {
-                        Err(XuError::Unresponsive(libc::EIO))
-                    }
-                })
-            }
-            // An unreadable control authorises NOTHING: writing blind here
-            // could put the restore value over bytes some other client set
-            // mid-stream, the exact class this file exists to prevent. #184
-            // chose to restore anyway, reasoning that a stranded mode was the
-            // worse error — a calculus the claim machinery has since
-            // inverted: this error path re-promotes the record below, so a
-            // recorded change stays claimable and nothing strands, while an
-            // unrecorded one surfaces through the caller (review round 13).
-            Err(e) => Err(e),
-        };
+                }
+            } else {
+                set_cur(self.fd(), self.unit, self.selector, &self.restore)
+            };
+            // An acknowledged SET_CUR can be ignored or clamped. Only a matching
+            // readback allows the restoration record to resolve.
+            written.and_then(|()| {
+                let restored = get_cur(self.fd(), self.unit, self.selector, self.restore.len())?;
+                if restored == self.restore {
+                    Ok(())
+                } else {
+                    Err(XuError::Unresponsive(libc::EIO))
+                }
+            })
+        });
         match outcome {
             // Nothing is outstanding any more: the control is back, or the
             // change irlume made is already gone. Either way the record must
@@ -4799,6 +4842,28 @@ pub(crate) enum OverrideRefusal {
     },
 }
 
+impl OverrideRefusal {
+    /// Whether this refusal is a permanent descriptor, capability, or safety
+    /// policy rejection that should be memoized for this run. Transient I/O
+    /// failures (`Unreadable`) and dynamic `GET_INFO` state bits (`D2` disabled
+    /// due to automatic mode, `D5` asynchronous update in flight) stay uncached
+    /// so a camera whose mode settles is retried.
+    fn is_permanent(&self) -> bool {
+        match self {
+            Self::NoSuchUnit { .. }
+            | Self::AmbiguousUnit { .. }
+            | Self::NotAdvertised { .. }
+            | Self::WrongLength { .. }
+            | Self::UnsafeTarget { .. } => true,
+            // Only cache WriteNotAccepted when the control permanently lacks
+            // UVC GET_INFO bit D1 (SET_SUPPORTED); dynamic D2/D5 refusals can
+            // clear once camera state changes.
+            Self::WriteNotAccepted { info, .. } => *info & (1 << 1) == 0,
+            Self::Unreadable { .. } => false,
+        }
+    }
+}
+
 impl std::fmt::Display for OverrideRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -5034,9 +5099,10 @@ fn override_memo() -> &'static OverrideMemo {
 
 /// Clear remembered successful `IRLUME_IR_EMITTER` override decisions after a
 /// suspend-resume gap so post-resume USB re-enumeration re-validates emitter
-/// state cleanly. Preserves failed/refused (`applied == false`) entries so
-/// suspend never weakens the per-device write limiter, and leaves a poisoned
-/// mutex untouched (fail-closed write-limiter invariant).
+/// state cleanly. Preserves permanent descriptor/policy refusal
+/// (`applied == false`) entries so suspend never weakens the per-device write
+/// limiter, and leaves a poisoned mutex untouched (fail-closed write-limiter
+/// invariant).
 pub(crate) fn clear_override_memo() {
     if let Ok(mut memo) = override_memo().lock() {
         memo.retain(|_, decision| !decision.applied);
@@ -5203,6 +5269,9 @@ fn apply_override_guarded(
         // applied again for this stream. That is one write per stream, which is
         // the documented sequence, not the repeated writing this change removes.
         Reuse::Answer(true) => {
+            // Drop the process-global memo lock before issuing USB ioctls on
+            // already-validated overrides so unrelated cameras are not blocked.
+            drop(memo);
             return match check_and_apply_override_guarded(fd, id, ctrl, before_forward_write) {
                 Ok(write) => Ok(write),
                 Err(GuardedApplyError::Apply(why)) => {
@@ -5213,7 +5282,7 @@ fn apply_override_guarded(
                     Ok(CaptureWrite::refused())
                 }
                 Err(GuardedApplyError::Guard(why)) => Err(why),
-            }
+            };
         }
         Reuse::RefuseChanged => {
             eprintln!(
@@ -5228,8 +5297,23 @@ fn apply_override_guarded(
         }
         Reuse::Decide => {}
     }
-    let write = match check_and_apply_override_guarded(fd, id, ctrl, before_forward_write) {
-        Ok(write) => write,
+    match check_and_apply_override_guarded(fd, id, ctrl, before_forward_write) {
+        Ok(write) => {
+            // Only cache a validated acceptance (`Wrote` or `AlreadyHeld`).
+            // `Applied::Nothing` from transient lock contention (`Busy`), an
+            // outstanding record, or a transient `SET_CUR` failure must stay
+            // uncached so the next capture can retry once the camera clears.
+            if write.outcome != Applied::Nothing {
+                memo.insert(
+                    key,
+                    OverrideDecision {
+                        payload: ctrl.payload.clone(),
+                        applied: true,
+                    },
+                );
+            }
+            Ok(write)
+        }
         Err(GuardedApplyError::Apply(why)) => {
             // Silence here would read as "the value was applied and the camera
             // is simply dark", which is the reading that sends someone back to
@@ -5238,20 +5322,22 @@ fn apply_override_guarded(
                 "irlume: refusing IRLUME_IR_EMITTER={}: {why}",
                 ctrl.encode()
             );
-            CaptureWrite::refused()
+            // Memoize `applied: false` only for permanent descriptor,
+            // capability, or safety-policy refusals, never for transient I/O
+            // errors (`OverrideRefusal::Unreadable`).
+            if why.is_permanent() {
+                memo.insert(
+                    key,
+                    OverrideDecision {
+                        payload: ctrl.payload.clone(),
+                        applied: false,
+                    },
+                );
+            }
+            Ok(CaptureWrite::refused())
         }
-        Err(GuardedApplyError::Guard(why)) => return Err(why),
-    };
-    memo.insert(
-        key,
-        OverrideDecision {
-            payload: ctrl.payload.clone(),
-            // The record answers "was this payload accepted", so a value found
-            // already in place counts the same as a write the camera took.
-            applied: write.outcome != Applied::Nothing,
-        },
-    );
-    Ok(write)
+        Err(GuardedApplyError::Guard(why)) => Err(why),
+    }
 }
 
 /// Test-only: hold a caller inside the gate so another thread can observe what
@@ -6821,6 +6907,26 @@ pub(crate) fn discover_with_measurements<
     measure: &mut F,
     before_forward_write: &mut G,
 ) -> std::result::Result<DiscoveryOutcome, DiscoveryError> {
+    discover_with_measurements_and_abort(
+        fd,
+        id,
+        measure,
+        before_forward_write,
+        &mut abort_requested,
+    )
+}
+
+pub(crate) fn discover_with_measurements_and_abort<
+    F: FnMut() -> Option<SetupMeasurement>,
+    G: FnMut() -> Result<(), String>,
+    A: FnMut() -> bool,
+>(
+    fd: c_int,
+    id: &crate::uvc_descriptor::CameraIdentity,
+    measure: &mut F,
+    before_forward_write: &mut G,
+    should_abort: &mut A,
+) -> std::result::Result<DiscoveryOutcome, DiscoveryError> {
     crate::xu_safety::check_dfu_device(id.vid, id.pid).map_err(DiscoveryError::UnsafeTarget)?;
 
     let ms = id.microsoft_xu();
@@ -6923,7 +7029,7 @@ pub(crate) fn discover_with_measurements<
             }
             crate::xu_safety::check_identity_write_allowed(id, ms_unit.unit_id, selector)
                 .map_err(DiscoveryError::UnsafeTarget)?;
-            match try_documented_control(
+            match try_documented_control_with_abort(
                 fd,
                 id,
                 ms_unit.unit_id,
@@ -6931,6 +7037,7 @@ pub(crate) fn discover_with_measurements<
                 kind,
                 measure,
                 before_forward_write,
+                should_abort,
             ) {
                 // The lock travels with the open record: the camera stays held until
                 // the configuration naming the applied control is durable, so nothing
@@ -6999,7 +7106,7 @@ pub(crate) fn discover_with_measurements<
     for (unit_id, selector, kind) in &vendor_candidates {
         crate::xu_safety::check_identity_write_allowed(id, *unit_id, *selector)
             .map_err(DiscoveryError::UnsafeTarget)?;
-        match try_documented_control(
+        match try_documented_control_with_abort(
             fd,
             id,
             *unit_id,
@@ -7007,6 +7114,7 @@ pub(crate) fn discover_with_measurements<
             *kind,
             measure,
             before_forward_write,
+            should_abort,
         ) {
             Ok(Attempt::Lit(control, pending)) => {
                 return Ok(DiscoveryOutcome::Applied(Discovered {
@@ -7229,6 +7337,7 @@ impl From<XuError> for TryFailure {
 
 /// Try one advertised, documented control, leaving it as it was found unless it
 /// worked.
+#[cfg(test)]
 fn try_documented_control<
     F: FnMut() -> Option<SetupMeasurement>,
     G: FnMut() -> Result<(), String>,
@@ -7240,6 +7349,33 @@ fn try_documented_control<
     kind: DocumentedEmitterKind,
     measure: &mut F,
     before_forward_write: &mut G,
+) -> std::result::Result<Attempt, TryFailure> {
+    try_documented_control_with_abort(
+        fd,
+        id,
+        unit,
+        selector,
+        kind,
+        measure,
+        before_forward_write,
+        &mut abort_requested,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_documented_control_with_abort<
+    F: FnMut() -> Option<SetupMeasurement>,
+    G: FnMut() -> Result<(), String>,
+    A: FnMut() -> bool,
+>(
+    fd: c_int,
+    id: &crate::uvc_descriptor::CameraIdentity,
+    unit: u8,
+    selector: u8,
+    kind: DocumentedEmitterKind,
+    measure: &mut F,
+    before_forward_write: &mut G,
+    should_abort: &mut A,
 ) -> std::result::Result<Attempt, TryFailure> {
     crate::xu_safety::check_identity_write_allowed(id, unit, selector)
         .map_err(TryFailure::UnsafeTarget)?;
@@ -7330,7 +7466,7 @@ fn try_documented_control<
     // several; the camera worker's frame wait may never see EINTR at all. So the
     // abort is polled again at each point that is about to change the camera,
     // rather than relied on to interrupt a syscall.
-    if abort_requested() {
+    if should_abort() {
         return Err(TryFailure::Measurement);
     }
 
@@ -7370,7 +7506,7 @@ fn try_documented_control<
         )));
     }
 
-    if abort_requested() {
+    if should_abort() {
         pending
             .abandon_before_write()
             .map_err(TryFailure::Journal)?;
@@ -7516,7 +7652,7 @@ fn try_documented_control<
     // The record stays OPEN. The camera is deliberately changed from here on,
     // and until `save_conf` records which control did it there is still nothing
     // on disk that could put it back. `Discovered::committed` closes it.
-    if abort_requested() {
+    if should_abort() {
         pending.confirm_restored().map_err(TryFailure::Journal)?;
         return Err(TryFailure::Measurement);
     }
@@ -18637,5 +18773,324 @@ mod tests {
         );
         // Default level above max fails closed.
         assert!(realtek_mirametrix_ir_led_payload(&[0x01, 0x70], &[0x03, 0x64]).is_err());
+    }
+
+    #[test]
+    fn uvc_mode_failed_teardown_get_cur_does_not_spend_restore_attempts() {
+        let _lock = crate::testenv::env_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-uvcmode-getcur-attempts-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _env = EnvGuard::set("IRLUME_STATE_DIR", &dir);
+        let asus = identity(0x3277, 0x0059);
+
+        let lock = crate::stream_record::acquire(&asus).expect("lock is free");
+        drop(
+            crate::stream_record::save(lock, &asus, 14, 6, &[1, 3, 2], &[1, 3, 1])
+                .expect("save stream record")
+                .mark_applied()
+                .expect("mark applied"),
+        );
+
+        // 3 consecutive failed teardown GET_CUR calls on a claimed record must
+        // NOT burn restore_attempts; the 4th claim + restore must succeed.
+        for _ in 0..3 {
+            let lock = crate::stream_record::acquire(&asus).expect("lock is free");
+            let (displaced, claimed) = crate::stream_record::claim(lock, &asus, 14, 6, &[1, 3, 2])
+                .expect("record must remain claimable across GET_CUR failures");
+            assert_eq!(displaced, vec![1, 3, 1]);
+
+            let _fake = fake_camera::install(fake_camera::Camera {
+                current: vec![1, 3, 2],
+                ..a_working_camera()
+            });
+            fake_camera::fail_reads(libc::ETIMEDOUT);
+
+            let mut mode = UvcMode {
+                handle: None,
+                record: Some(claimed),
+                _lock: None,
+                unit: 14,
+                selector: 6,
+                restore: displaced,
+                applied: vec![1, 3, 2],
+                armed: true,
+                active: true,
+            };
+            let result = mode.restore();
+            assert!(
+                matches!(result, Err(RestoreError::Camera(_))),
+                "failed GET_CUR must surface camera error: {result:?}"
+            );
+            assert!(
+                !fake_camera::log()
+                    .iter()
+                    .any(|r| matches!(r, fake_camera::Request::Set(_))),
+                "failed GET_CUR must not issue SET_CUR"
+            );
+            let (count, records) = stream_store_state(&dir);
+            assert_eq!(count, 1);
+            assert_eq!(records[0].state, crate::stream_record::WriteState::Applied);
+            assert_eq!(
+                records[0].restore_attempts, 0,
+                "failed teardown GET_CUR without any write must not spend restore_attempts"
+            );
+        }
+
+        // 4th claim succeeds and restores cleanly.
+        let lock = crate::stream_record::acquire(&asus).expect("lock is free");
+        let (displaced, claimed) = crate::stream_record::claim(lock, &asus, 14, 6, &[1, 3, 2])
+            .expect("4th session must still claim record after 3 failed reads");
+        let _fake = fake_camera::install(fake_camera::Camera {
+            current: vec![1, 3, 2],
+            ..a_working_camera()
+        });
+        let mut mode = UvcMode {
+            handle: None,
+            record: Some(claimed),
+            _lock: None,
+            unit: 14,
+            selector: 6,
+            restore: displaced,
+            applied: vec![1, 3, 2],
+            armed: true,
+            active: true,
+        };
+        mode.restore().expect("4th restore succeeds");
+        assert_eq!(fake_camera::current(), vec![1, 3, 1]);
+        let (count, _) = stream_store_state(&dir);
+        assert_eq!(count, 0, "resolved record must be removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uvc_mode_rechecks_control_after_record_retire_before_writing() {
+        let _lock = crate::testenv::env_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-uvcmode-post-retire-recheck-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _env = EnvGuard::set("IRLUME_STATE_DIR", &dir);
+        let asus = identity(0x3277, 0x0059);
+
+        let lock = crate::stream_record::acquire(&asus).expect("lock is free");
+        let record = crate::stream_record::save(lock, &asus, 14, 6, &[1, 3, 2], &[1, 3, 1])
+            .expect("save stream record")
+            .mark_applied()
+            .expect("mark applied");
+
+        // Preliminary GET_CUR sees `applied` ([1, 3, 2]), then another client
+        // moves the control to [1, 3, 3] while `record.retire()` publishes.
+        // The post-retire recheck must detect the change and leave it untouched.
+        let _fake = fake_camera::install(fake_camera::Camera {
+            current: vec![1, 3, 2],
+            change_after_gets: Some((1, vec![1, 3, 3])),
+            ..a_working_camera()
+        });
+        let mut mode = UvcMode {
+            handle: None,
+            record: Some(record),
+            _lock: None,
+            unit: 14,
+            selector: 6,
+            restore: vec![1, 3, 1],
+            applied: vec![1, 3, 2],
+            armed: true,
+            active: true,
+        };
+        mode.restore()
+            .expect("control changed during retire resolves without writing");
+        assert!(
+            !fake_camera::log()
+                .iter()
+                .any(|r| matches!(r, fake_camera::Request::Set(_))),
+            "post-retire control change must not be overwritten by SET_CUR"
+        );
+        assert_eq!(fake_camera::current(), vec![1, 3, 3]);
+        let (count, _) = stream_store_state(&dir);
+        assert_eq!(count, 0, "retired record must be resolved and removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn override_memo_does_not_cache_transient_busy_outstanding_or_io_failures() {
+        use std::os::fd::AsRawFd;
+
+        let _lock = crate::testenv::env_lock();
+        let _fixture = crate::hostfs::test::empty_fixture();
+        let dir =
+            std::env::temp_dir().join(format!("irlume-override-transient-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _env = EnvGuard::set("IRLUME_STATE_DIR", &dir);
+
+        let f = non_uvc_fd();
+        let fd = f.as_raw_fd();
+        let asus = identity(0x3277, 0x0059);
+        let c = ctrl(14, 6, vec![1, 3, 2]);
+        let key = override_key(fd, &asus, &c).unwrap();
+        let _cleanup = OverrideMemoGuard::new(vec![key]);
+
+        // 1. Transient AcquireError::Busy must NOT be cached as a permanent refusal.
+        {
+            let _fake = fake_camera::install(a_working_camera());
+            let held_lock = crate::stream_record::acquire(&asus).expect("hold stream lock");
+            let busy = apply_override(fd, &asus, &c);
+            assert_eq!(busy.outcome, Applied::Nothing);
+            assert!(
+                !override_memo().lock().unwrap().contains_key(&key),
+                "transient Busy must not be cached in override_memo"
+            );
+            drop(held_lock);
+        }
+
+        // 2. Transient SaveError::Outstanding must NOT be cached as a permanent refusal.
+        {
+            let _fake = fake_camera::install(a_working_camera());
+            let lock = crate::stream_record::acquire(&asus).expect("acquire lock");
+            let outstanding =
+                crate::stream_record::save(lock, &asus, 14, 9, &[9, 9, 9], &[1, 1, 1])
+                    .expect("save outstanding record")
+                    .mark_applied()
+                    .expect("mark applied");
+            drop(outstanding);
+
+            let blocked = apply_override(fd, &asus, &c);
+            assert_eq!(blocked.outcome, Applied::Nothing);
+            assert!(
+                !override_memo().lock().unwrap().contains_key(&key),
+                "transient SaveError::Outstanding must not be cached in override_memo"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 3. Transient hardware I/O error (OverrideRefusal::Unreadable) must NOT be cached.
+        {
+            let _fake = fake_camera::install(a_working_camera());
+            fake_camera::fail_reads(libc::ETIMEDOUT);
+            let unreadable = apply_override(fd, &asus, &c);
+            assert_eq!(unreadable.outcome, Applied::Nothing);
+            assert!(
+                !override_memo().lock().unwrap().contains_key(&key),
+                "transient Unreadable I/O error must not be cached in override_memo"
+            );
+        }
+
+        // 4. A failed SET_CUR write (returning Applied::Nothing) must NOT be cached either.
+        {
+            let _fake = fake_camera::install(a_working_camera());
+            let failed_write = apply_override(fd, &asus, &c);
+            assert_eq!(failed_write.outcome, Applied::Nothing);
+            assert!(
+                !override_memo().lock().unwrap().contains_key(&key),
+                "transient SET_CUR failure must not be cached in override_memo"
+            );
+        }
+
+        // 5. Once the camera accepts/holds the payload, apply_override caches applied=true.
+        {
+            let _fake = fake_camera::install(fake_camera::Camera {
+                current: vec![1, 3, 2],
+                ..a_working_camera()
+            });
+            let ok = apply_override(fd, &asus, &c);
+            assert_eq!(ok.outcome, Applied::AlreadyHeld);
+            assert_eq!(
+                override_memo().lock().unwrap().get(&key).map(|d| d.applied),
+                Some(true)
+            );
+        }
+
+        // 6. Permanent descriptor refusal (wrong length) IS cached as applied=false,
+        // and WriteNotAccepted is permanent only when SET_SUPPORTED (D1) is clear.
+        assert!(OverrideRefusal::WriteNotAccepted {
+            unit: 14,
+            selector: 6,
+            info: 0x01,
+        }
+        .is_permanent());
+        assert!(!OverrideRefusal::WriteNotAccepted {
+            unit: 14,
+            selector: 6,
+            info: 0x07, // SET_SUPPORTED set, D2 disabled-by-auto-mode set
+        }
+        .is_permanent());
+        assert!(!OverrideRefusal::WriteNotAccepted {
+            unit: 14,
+            selector: 6,
+            info: 0x23, // SET_SUPPORTED set, D5 async update in flight
+        }
+        .is_permanent());
+        {
+            let wrong_len = ctrl(14, 6, vec![1, 3]);
+            let other_id = identity(0x3277, 0x005a);
+            let perm_key = override_key(fd, &other_id, &wrong_len).unwrap();
+            let _perm_cleanup = OverrideMemoGuard::new(vec![perm_key]);
+            let _fake = fake_camera::install(a_working_camera());
+            let refused = apply_override(fd, &other_id, &wrong_len);
+            assert_eq!(refused.outcome, Applied::Nothing);
+            assert_eq!(
+                override_memo()
+                    .lock()
+                    .unwrap()
+                    .get(&perm_key)
+                    .map(|d| d.applied),
+                Some(false),
+                "permanent WrongLength refusal must be cached as applied=false"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn override_memo_drops_lock_before_reapplying_cached_success() {
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _env = crate::testenv::env_lock();
+        let f = non_uvc_fd();
+        let fd = f.as_raw_fd();
+        let mut id = identity(0x3277, 0x0059);
+        id.pid = 0x005b;
+        let c = ctrl(14, 6, vec![1, 3, 2]);
+        let key = override_key(fd, &id, &c).unwrap();
+        let _cleanup = OverrideMemoGuard::new(vec![key]);
+        override_memo().lock().unwrap().insert(
+            key,
+            OverrideDecision {
+                payload: c.payload.clone(),
+                applied: true,
+            },
+        );
+
+        let parked = std::thread::spawn(move || {
+            let _fixture = crate::hostfs::test::empty_fixture();
+            *test_park().armed.lock().unwrap() = Some(std::thread::current().id());
+            apply_override(fd, &id, &c)
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !test_park().reached.load(SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "parked caller never entered check_and_apply_override_guarded"
+            );
+            std::thread::yield_now();
+        }
+        let free_during_ioctl = override_memo().try_lock().is_ok();
+
+        test_park().release.store(true, SeqCst);
+        let _ = parked.join();
+        *test_park().armed.lock().unwrap() = None;
+        test_park().reached.store(false, SeqCst);
+        test_park().release.store(false, SeqCst);
+
+        assert!(
+            free_during_ioctl,
+            "override_memo lock must be dropped before USB ioctls on Reuse::Answer(true)"
+        );
     }
 }

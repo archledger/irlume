@@ -207,10 +207,29 @@ pub(crate) fn check_probe(device: &str) {
     let _ = device;
 }
 
+/// Set `FD_CLOEXEC` on an opened descriptor, failing closed on any `fcntl` error.
+fn set_fd_cloexec(fd: libc::c_int) -> std::io::Result<()> {
+    // SAFETY: `F_GETFD` takes no pointer argument and inspects only descriptor flags.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if flags & libc::FD_CLOEXEC == 0 {
+        // SAFETY: `F_SETFD` takes an integer bitmask and updates only descriptor flags.
+        let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// The V4L open boundary, guarded in unit-test builds.
 pub(crate) fn open_video(device: &str) -> std::io::Result<v4l::Device> {
     check_probe(device);
-    v4l::Device::with_path(device)
+    let dev = v4l::Device::with_path(device)?;
+    set_fd_cloexec(dev.handle().fd())?;
+    Ok(dev)
 }
 
 /// Whether `device` names or resolves to host hardware, including an alias
@@ -636,5 +655,46 @@ mod tests {
         test::host();
         check_probe("/dev/video0");
         check_probe("/dev/media1");
+    }
+
+    #[test]
+    fn set_fd_cloexec_sets_flag_and_fails_closed_on_bad_fd() {
+        let mut fds = [-1 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element c_int array for `pipe`.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: `fds[0]` is an open descriptor created by `pipe` above.
+        let before = unsafe { libc::fcntl(fds[0], libc::F_GETFD) };
+        assert!(before >= 0);
+        assert_eq!(
+            before & libc::FD_CLOEXEC,
+            0,
+            "pipe() starts without FD_CLOEXEC"
+        );
+
+        set_fd_cloexec(fds[0]).expect("set_fd_cloexec must succeed on valid fd");
+        // SAFETY: `fds[0]` is still open.
+        let after = unsafe { libc::fcntl(fds[0], libc::F_GETFD) };
+        assert!(after >= 0);
+        assert_ne!(after & libc::FD_CLOEXEC, 0, "FD_CLOEXEC must be set");
+
+        // SAFETY: both pipe endpoints are owned by this test and closed once.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+
+        let err = set_fd_cloexec(-1).expect_err("invalid fd must fail closed");
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+
+        let _fixture = test::empty_fixture();
+        let dev = open_video("/dev/null").expect("open /dev/null stand-in");
+        // SAFETY: `dev` owns this fd across the F_GETFD query.
+        let dev_flags = unsafe { libc::fcntl(dev.handle().fd(), libc::F_GETFD) };
+        assert!(dev_flags >= 0);
+        assert_ne!(
+            dev_flags & libc::FD_CLOEXEC,
+            0,
+            "open_video must leave FD_CLOEXEC set on the V4L2 descriptor"
+        );
     }
 }

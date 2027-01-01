@@ -1479,6 +1479,80 @@ fn query_v4l2_ext_ctrl(
     Ok(query)
 }
 
+fn decode_v4l2_ext_ctrl_value(
+    query: &v4l::v4l_sys::v4l2_query_ext_ctrl,
+    value32: i32,
+    value64: i64,
+) -> std::io::Result<v4l::control::Value> {
+    use v4l::v4l_sys as raw;
+
+    if query.flags & raw::V4L2_CTRL_FLAG_HAS_PAYLOAD != 0 || query.nr_of_dims > 0 || query.elems > 1
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "payload or array V4L2 control {:#x} is not a scalar control",
+                query.id
+            ),
+        ));
+    }
+    match query.type_ {
+        raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER
+        | raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_MENU
+        | raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER_MENU => {
+            Ok(v4l::control::Value::Integer(i64::from(value32)))
+        }
+        raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER64 => Ok(v4l::control::Value::Integer(value64)),
+        raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_BOOLEAN => {
+            Ok(v4l::control::Value::Boolean(value32 != 0))
+        }
+        other => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "unsupported V4L2 control type {other} for id {:#x}",
+                query.id
+            ),
+        )),
+    }
+}
+
+/// Read a scalar V4L2 control using `VIDIOC_QUERY_EXT_CTRL` and
+/// `VIDIOC_G_EXT_CTRLS` without going through `v4l::Device::control`, which
+/// panics on non-UTF-8 driver control names or unrecognized control types.
+pub(crate) fn read_v4l2_ext_ctrl(
+    dev: &v4l::Device,
+    id: u32,
+) -> std::io::Result<v4l::control::Control> {
+    let query = query_v4l2_ext_ctrl(dev, id)?;
+    // Validate the control type before issuing VIDIOC_G_EXT_CTRLS so compound
+    // or payload-bearing controls never see a zeroed buffer pointer.
+    let _ = decode_v4l2_ext_ctrl_value(&query, 0, 0)?;
+    // SAFETY: `v4l2_ext_control` is a C POD struct whose reserved fields must
+    // be zeroed per the Linux V4L2 ioctl contract.
+    let mut control: v4l::v4l_sys::v4l2_ext_control = unsafe { std::mem::zeroed() };
+    control.id = id;
+    // SAFETY: `v4l2_ext_controls` is a C POD struct whose reserved fields must
+    // be zeroed; leaving `which` at 0 selects `V4L2_CTRL_WHICH_CUR_VAL`.
+    let mut controls: v4l::v4l_sys::v4l2_ext_controls = unsafe { std::mem::zeroed() };
+    controls.count = 1;
+    controls.controls = std::ptr::from_mut(&mut control);
+    // SAFETY: `dev` owns this fd through the call, and `controls` points to a
+    // single initialized `v4l2_ext_control` for the duration of the ioctl.
+    let (value32, value64) = unsafe {
+        v4l::v4l2::ioctl(
+            dev.handle().fd(),
+            v4l::v4l2::vidioc::VIDIOC_G_EXT_CTRLS,
+            std::ptr::from_mut(&mut controls).cast(),
+        )?;
+        (
+            control.__bindgen_anon_1.value,
+            control.__bindgen_anon_1.value64,
+        )
+    };
+    let value = decode_v4l2_ext_ctrl_value(&query, value32, value64)?;
+    Ok(v4l::control::Control { id, value })
+}
+
 fn query_v4l2_menu_supported(dev: &v4l::Device, id: u32, index: u32) -> bool {
     // SAFETY: `v4l2_querymenu` is a C POD struct whose reserved fields must be
     // zeroed per the Linux V4L2 ioctl contract.
@@ -1615,7 +1689,7 @@ impl Drop for BlcRestore<'_> {
         // like the write; a failed restore costs the next application a
         // tuned picture, which is the pre-#426 behaviour on every session,
         // and must not disturb an authentication's teardown.
-        let read = self.cam.dev.control(V4L2_CID_BACKLIGHT_COMPENSATION);
+        let read = read_v4l2_ext_ctrl(&self.cam.dev, V4L2_CID_BACKLIGHT_COMPENSATION);
         let Some(put_back) = blc_restore_decision(self.target, self.displaced, read) else {
             self.record_outcome(BlcRestoreOutcome::LeftMovedOrUnreadable);
             return;
@@ -1753,7 +1827,7 @@ fn apply_blc_with_policy(
         &cam.device,
         cam.dev.handle().fd(),
         restore_outcome.as_deref(),
-        || cam.dev.control(V4L2_CID_BACKLIGHT_COMPENSATION),
+        || read_v4l2_ext_ctrl(&cam.dev, V4L2_CID_BACKLIGHT_COMPENSATION),
         || query_backlight_capability(&cam.dev),
         |value| {
             cam.dev.set_control(v4l::control::Control {
@@ -2027,7 +2101,7 @@ impl Drop for ExposurePriorityRestore<'_> {
             );
             return;
         }
-        let read = self.cam.dev.control(V4L2_CID_EXPOSURE_AUTO_PRIORITY);
+        let read = read_v4l2_ext_ctrl(&self.cam.dev, V4L2_CID_EXPOSURE_AUTO_PRIORITY);
         if let Some(put_back) = exposure_auto_priority_restore_decision(self.displaced, read) {
             if self
                 .cam
@@ -2073,7 +2147,7 @@ fn apply_exposure_auto_priority(cam: &RgbCamera) -> Option<ExposurePriorityResto
         &cam.lease,
         &cam.device,
         cam.dev.handle().fd(),
-        || cam.dev.control(V4L2_CID_EXPOSURE_AUTO_PRIORITY),
+        || read_v4l2_ext_ctrl(&cam.dev, V4L2_CID_EXPOSURE_AUTO_PRIORITY),
         || query_v4l2_ext_ctrl(&cam.dev, V4L2_CID_EXPOSURE_AUTO_PRIORITY),
         |value| {
             cam.dev.set_control(v4l::control::Control {
@@ -2249,7 +2323,7 @@ impl Drop for ZoomRestore<'_> {
             &self.cam.device,
             self.cam.dev.handle().fd(),
             (self.target, self.displaced),
-            || self.cam.dev.control(V4L2_CID_ZOOM_ABSOLUTE),
+            || read_v4l2_ext_ctrl(&self.cam.dev, V4L2_CID_ZOOM_ABSOLUTE),
             |put_back| {
                 self.cam.dev.set_control(v4l::control::Control {
                     id: V4L2_CID_ZOOM_ABSOLUTE,
@@ -2303,7 +2377,7 @@ fn apply_zoom_reset(cam: &RgbCamera) -> Option<ZoomRestore<'_>> {
         &cam.lease,
         &cam.device,
         cam.dev.handle().fd(),
-        || cam.dev.control(V4L2_CID_ZOOM_ABSOLUTE),
+        || read_v4l2_ext_ctrl(&cam.dev, V4L2_CID_ZOOM_ABSOLUTE),
         || query_v4l2_ext_ctrl(&cam.dev, V4L2_CID_ZOOM_ABSOLUTE),
         |value| set_v4l2_ext_ctrl_int(&cam.dev, V4L2_CID_ZOOM_ABSOLUTE, value),
     )
@@ -2512,7 +2586,7 @@ fn snapshot_manual_controls(dev: &v4l::Device, ids: &[u32]) -> Vec<SavedManualCo
         if let Ok(v4l::control::Control {
             value: v4l::control::Value::Integer(value),
             ..
-        }) = dev.control(id)
+        }) = read_v4l2_ext_ctrl(dev, id)
         {
             saved.push(SavedManualControl { id, value });
         }
@@ -2765,7 +2839,7 @@ impl Drop for ExposureAutoModeRestore<'_> {
             },
             (self.target, self.displaced),
             &self.saved_manual,
-            || self.cam.dev.control(V4L2_CID_EXPOSURE_AUTO),
+            || read_v4l2_ext_ctrl(&self.cam.dev, V4L2_CID_EXPOSURE_AUTO),
             |put_back| {
                 self.cam.dev.set_control(v4l::control::Control {
                     id: V4L2_CID_EXPOSURE_AUTO,
@@ -2793,7 +2867,7 @@ fn apply_exposure_auto_mode(cam: &RgbCamera) -> Option<ExposureAutoModeRestore<'
             fd: cam.dev.handle().fd(),
             label: "exposure-auto",
         },
-        || cam.dev.control(V4L2_CID_EXPOSURE_AUTO),
+        || read_v4l2_ext_ctrl(&cam.dev, V4L2_CID_EXPOSURE_AUTO),
         || query_v4l2_ext_ctrl(&cam.dev, V4L2_CID_EXPOSURE_AUTO),
         |index| query_v4l2_menu_supported(&cam.dev, V4L2_CID_EXPOSURE_AUTO, index),
         || snapshot_manual_controls(&cam.dev, &[V4L2_CID_EXPOSURE_ABSOLUTE]),
@@ -2832,7 +2906,7 @@ impl Drop for PowerLineFrequencyRestore<'_> {
             },
             (self.target, self.displaced),
             &[],
-            || self.cam.dev.control(V4L2_CID_POWER_LINE_FREQUENCY),
+            || read_v4l2_ext_ctrl(&self.cam.dev, V4L2_CID_POWER_LINE_FREQUENCY),
             |put_back| {
                 self.cam.dev.set_control(v4l::control::Control {
                     id: V4L2_CID_POWER_LINE_FREQUENCY,
@@ -2860,7 +2934,7 @@ fn apply_power_line_frequency(cam: &RgbCamera) -> Option<PowerLineFrequencyResto
             fd: cam.dev.handle().fd(),
             label: "power-line-frequency",
         },
-        || cam.dev.control(V4L2_CID_POWER_LINE_FREQUENCY),
+        || read_v4l2_ext_ctrl(&cam.dev, V4L2_CID_POWER_LINE_FREQUENCY),
         || query_v4l2_ext_ctrl(&cam.dev, V4L2_CID_POWER_LINE_FREQUENCY),
         |index| query_v4l2_menu_supported(&cam.dev, V4L2_CID_POWER_LINE_FREQUENCY, index),
         |value| set_v4l2_ext_ctrl_int(&cam.dev, V4L2_CID_POWER_LINE_FREQUENCY, value),
@@ -3056,7 +3130,7 @@ impl Drop for BoolControlRestore<'_> {
             },
             self.displaced,
             &self.saved_manual,
-            || self.cam.dev.control(id),
+            || read_v4l2_ext_ctrl(&self.cam.dev, id),
             |put_back| {
                 self.cam.dev.set_control(v4l::control::Control {
                     id,
@@ -3085,7 +3159,7 @@ fn apply_focus_auto(cam: &RgbCamera) -> Option<BoolControlRestore<'_>> {
             fd: cam.dev.handle().fd(),
             label: "focus-auto",
         },
-        || cam.dev.control(V4L2_CID_FOCUS_AUTO),
+        || read_v4l2_ext_ctrl(&cam.dev, V4L2_CID_FOCUS_AUTO),
         || query_v4l2_ext_ctrl(&cam.dev, V4L2_CID_FOCUS_AUTO),
         || snapshot_manual_controls(&cam.dev, &[V4L2_CID_FOCUS_ABSOLUTE]),
         |value| {
@@ -3122,7 +3196,7 @@ fn apply_white_balance_auto(cam: &RgbCamera) -> Option<BoolControlRestore<'_>> {
             fd: cam.dev.handle().fd(),
             label: "auto-white-balance",
         },
-        || cam.dev.control(V4L2_CID_AUTO_WHITE_BALANCE),
+        || read_v4l2_ext_ctrl(&cam.dev, V4L2_CID_AUTO_WHITE_BALANCE),
         || query_v4l2_ext_ctrl(&cam.dev, V4L2_CID_AUTO_WHITE_BALANCE),
         || {
             snapshot_manual_controls(
@@ -3170,7 +3244,7 @@ impl Drop for IrZoomRestore<'_> {
             &self.cam.device,
             self.cam.dev.handle().fd(),
             (self.target, self.displaced),
-            || self.cam.dev.control(V4L2_CID_ZOOM_ABSOLUTE),
+            || read_v4l2_ext_ctrl(&self.cam.dev, V4L2_CID_ZOOM_ABSOLUTE),
             |put_back| {
                 self.cam.dev.set_control(v4l::control::Control {
                     id: V4L2_CID_ZOOM_ABSOLUTE,
@@ -3781,7 +3855,7 @@ impl Drop for ManualCaptureLockGuard<'_> {
                 label: "manual-lock",
             },
             &self.state,
-            |id| self.cam.dev.control(id),
+            |id| read_v4l2_ext_ctrl(&self.cam.dev, id),
             |id, value| write_manual_int_control(&self.cam.dev, id, value),
             |id, value| {
                 self.cam.dev.set_control(v4l::control::Control {
@@ -3810,7 +3884,7 @@ fn apply_ir_zoom_reset(cam: &IrCamera) -> Option<IrZoomRestore<'_>> {
         &cam.lease,
         &cam.device,
         cam.dev.handle().fd(),
-        || cam.dev.control(V4L2_CID_ZOOM_ABSOLUTE),
+        || read_v4l2_ext_ctrl(&cam.dev, V4L2_CID_ZOOM_ABSOLUTE),
         || query_v4l2_ext_ctrl(&cam.dev, V4L2_CID_ZOOM_ABSOLUTE),
         |value| {
             // Re-check privacy immediately before the forward IR zoom write
@@ -9829,7 +9903,7 @@ fn control_read_failure_means_absent(e: &std::io::Error) -> bool {
 /// collapsed the third into the second, which let a transient read failure on
 /// a shuttered camera license a firmware write.
 fn privacy_state(dev: &Device) -> std::io::Result<Option<bool>> {
-    match dev.control(V4L2_CID_PRIVACY) {
+    match read_v4l2_ext_ctrl(dev, V4L2_CID_PRIVACY) {
         Ok(ctrl) => Ok(Some(
             matches!(ctrl.value, v4l::control::Value::Boolean(true))
                 || matches!(ctrl.value, v4l::control::Value::Integer(n) if n != 0),
@@ -12486,9 +12560,7 @@ impl RgbCamera {
     #[must_use]
     pub fn read_backlight_compensation(&self) -> Option<i64> {
         self.lease.require_endpoint(&self.device).ok()?;
-        match self
-            .dev
-            .control(V4L2_CID_BACKLIGHT_COMPENSATION)
+        match read_v4l2_ext_ctrl(&self.dev, V4L2_CID_BACKLIGHT_COMPENSATION)
             .ok()?
             .value
         {
@@ -12798,7 +12870,7 @@ impl RgbCamera {
             target,
             |id| query_v4l2_ext_ctrl(&self.dev, id),
             |id, idx| query_v4l2_menu_supported(&self.dev, id, idx),
-            |id| self.dev.control(id),
+            |id| read_v4l2_ext_ctrl(&self.dev, id),
             |id, value| set_v4l2_ext_ctrl_int(&self.dev, id, value),
             |id, value| {
                 self.dev.set_control(v4l::control::Control {
@@ -18392,7 +18464,7 @@ impl IrSession<'_> {
             let evidence = ir_dark::DarkEvidence {
                 emitter_active: lit,
                 emitter_disabled: ir_emitter::emitter_explicitly_disabled(),
-                privacy_engaged: privacy_engaged(device),
+                privacy_engaged: matches!(privacy_state(&self.cam.dev), Ok(Some(true))),
                 frames_lit,
                 frames_classified: effective_classified,
                 frame_mean: best_mean,
@@ -23803,8 +23875,43 @@ fn setup_measurement_from_burst(
     ))
 }
 
-#[expect(clippy::missing_errors_doc, reason = "doc backlog")]
+/// Discover and save the IR emitter control for a standalone caller,
+/// installing temporary `SIGINT`/`SIGTERM`/`SIGHUP` abort handlers so an
+/// interrupted run restores the camera control before exiting.
+///
+/// Multi-threaded callers such as `irlumed` must use
+/// [`setup_ir_emitter_with_control`] so process-wide signal dispositions are
+/// never overwritten.
+///
+/// # Errors
+/// Returns an error if the device fails pinning, lease acquisition, privacy
+/// verification, format negotiation, stream opening, or emitter discovery.
 pub fn setup_ir_emitter(device: &str) -> irlume_common::Result<String> {
+    setup_ir_emitter_inner(device, None)
+}
+
+/// Discover and save the IR emitter control using cooperative cancellation and
+/// watchdog heartbeats from `control`, without installing process-wide signal
+/// handlers.
+///
+/// # Errors
+/// Returns [`Error::Preempted`] or [`Error::DeadlineExpired`] if `control`
+/// cancels the run, or a hardware/policy error if pinning, lease acquisition,
+/// privacy verification, stream opening, or emitter discovery fails.
+pub fn setup_ir_emitter_with_control(
+    device: &str,
+    control: &CaptureControl,
+) -> irlume_common::Result<String> {
+    setup_ir_emitter_inner(device, Some(control))
+}
+
+fn setup_ir_emitter_inner(
+    device: &str,
+    control: Option<&CaptureControl>,
+) -> irlume_common::Result<String> {
+    if let Some(ctrl) = control {
+        ctrl.check()?;
+    }
     verify_pinned(device)?;
     let permit = lease::permit_for_endpoint(
         device,
@@ -23834,8 +23941,13 @@ pub fn setup_ir_emitter(device: &str) -> irlume_common::Result<String> {
     // Declared before the stream and the guards below, so it is dropped LAST:
     // the guard that puts the control back lives inside `discover` (or inside
     // `found` on the success path) and has to finish before this re-raises the
-    // signal that stops the process.
-    let _abort_orderly = ir_emitter::AbortOnSignal::install();
+    // signal that stops the process. Only standalone runs install signal
+    // handlers; multi-threaded daemon runs pass a `CaptureControl` instead.
+    let _abort_orderly = if control.is_none() {
+        Some(ir_emitter::AbortOnSignal::install())
+    } else {
+        None
+    };
     let (fmt, pix, interval) = negotiate_ir_format_and_interval(device, &dev, &permit)?;
     let metadata_crop = resolve_ir_metadata_crop_for_fd(&dev, device, &fmt);
     let mut dec = IrDecoder::new(pix, fmt.quantization);
@@ -23858,6 +23970,10 @@ pub fn setup_ir_emitter(device: &str) -> irlume_common::Result<String> {
     let mut resources = RawMetadataResources { stream, meta };
     let RawMetadataResources { stream, meta } = &mut resources;
     for _ in 0..4 {
+        if let Some(ctrl) = control {
+            (ctrl.progress)();
+            ctrl.check()?;
+        }
         let _ = stream.next(); // let the sensor settle before baseline
         if let Some(log) = meta.as_mut() {
             log.drain();
@@ -23874,21 +23990,19 @@ pub fn setup_ir_emitter(device: &str) -> irlume_common::Result<String> {
     // exactly the daemon's watchdog deadline, so a stall during setup could get
     // the daemon killed before the control it changed was restored. A fix for a
     // hang is not worth a race with systemd.
+    let is_aborted = || match control {
+        Some(ctrl) => {
+            (ctrl.progress)();
+            ctrl.check_io().is_err()
+        }
+        None => ir_emitter::abort_requested(),
+    };
     let last_decode_err = std::cell::RefCell::new(None::<mjpg::MjpgDecodeError>);
     let mut measure = || -> Option<ir_emitter::SetupMeasurement> {
         *last_decode_err.borrow_mut() = None;
-        // A stop signal aborts through the same path a dead stream does, which
-        // is the path that puts the control back.
-        //
-        // Polled between frames rather than relied on to interrupt one. A
-        // process-directed signal goes to an ARBITRARY thread that has it
-        // unblocked, and the daemon has a watchdog, a listener and a connection
-        // thread besides this worker; only the syscall in the thread the kernel
-        // picks is interrupted, so dropping SA_RESTART does not guarantee this
-        // frame wait ever returns EINTR (signal(7)). Checking each iteration
-        // bounds the abort by one frame timeout, which this crate sets to five
-        // seconds, instead of by a whole measurement.
-        if ir_emitter::abort_requested() {
+        // A stop signal or cooperative cancel aborts through the same path a
+        // dead stream does, which is the path that puts the control back.
+        if is_aborted() {
             return None;
         }
         if let Some(log) = meta.as_mut() {
@@ -23898,7 +24012,7 @@ pub fn setup_ir_emitter(device: &str) -> irlume_common::Result<String> {
         // taking the brightest of the burst makes one stale frame decide the
         // answer. Discard a stream's worth before believing anything.
         for _ in 0..IR_BURST {
-            if ir_emitter::abort_requested() {
+            if is_aborted() {
                 return None;
             }
             stream.next().ok()?;
@@ -23910,7 +24024,7 @@ pub fn setup_ir_emitter(device: &str) -> irlume_common::Result<String> {
         let mut stamps = Vec::with_capacity(8);
         let mut sequences = Vec::with_capacity(8);
         for _ in 0..8 {
-            if ir_emitter::abort_requested() {
+            if is_aborted() {
                 return None;
             }
             let (buf, facts) = stream.next().ok()?;
@@ -23973,12 +24087,14 @@ pub fn setup_ir_emitter(device: &str) -> irlume_common::Result<String> {
             .map_err(|error| error.to_string())?;
         privacy_permits_setup(privacy_state(&dev))
     };
+    let mut should_abort = || is_aborted();
     permit.run_active(|| {
-        match ir_emitter::discover_with_measurements(
+        match ir_emitter::discover_with_measurements_and_abort(
             fd,
             &id,
             &mut measure,
             &mut privacy_allows_write,
+            &mut should_abort,
         ) {
             Ok(ir_emitter::DiscoveryOutcome::Applied(found)) => {
                 let encoded = found.control().encode();
@@ -23993,11 +24109,22 @@ pub fn setup_ir_emitter(device: &str) -> irlume_common::Result<String> {
             Ok(ir_emitter::DiscoveryOutcome::ActiveByDeviceDefault(control)) => {
                 Ok(active_by_device_default_message(&control))
             }
-            Err(e) => Err(map_setup_discovery_error(
-                device,
-                e,
-                last_decode_err.borrow_mut().take(),
-            )),
+            Err(e) => {
+                // Only convert `MeasurementFailed` (which is what our
+                // measurement closure produces when preempted) into
+                // `Error::Preempted`; never swallow `RestoreFailed` or
+                // `JournalUnwritable`, which carry mandatory recovery info.
+                if matches!(e, ir_emitter::DiscoveryError::MeasurementFailed) {
+                    if let Some(ctrl) = control {
+                        ctrl.check()?;
+                    }
+                }
+                Err(map_setup_discovery_error(
+                    device,
+                    e,
+                    last_decode_err.borrow_mut().take(),
+                ))
+            }
         }
     })
 }
@@ -38497,8 +38624,8 @@ mod tests {
                 "verify_pinned_fd(device, dev.handle().fd())?;",
             ),
             (
-                "setup_ir_emitter",
-                source_body(lib, "\npub fn setup_ir_emitter("),
+                "setup_ir_emitter_inner",
+                source_body(lib, "\nfn setup_ir_emitter_inner("),
                 "verify_pinned_fd(device, dev.handle().fd())?;",
             ),
             (
@@ -50960,7 +51087,7 @@ mod tests {
         // right after format negotiation and applies it between dec.decode and
         // burst mean computation.
         let lib = include_str!("lib.rs");
-        let setup_body = source_body(lib, "\npub fn setup_ir_emitter(");
+        let setup_body = source_body(lib, "\nfn setup_ir_emitter_inner(");
         let mut cursor = 0;
         for step in [
             "negotiate_ir_format_and_interval(device, &dev, &permit)?;",
@@ -51686,6 +51813,177 @@ mod tests {
             apply_body.contains("self.dec.pix == IrPixel::Grey8")
                 && apply_body.contains("SunplusCenter400x400To340x340"),
             "apply_face_roi must gate pending_roi_settle_sensor_bbox on Grey8 and non-Sunplus crop"
+        );
+    }
+
+    #[test]
+    fn read_v4l2_ext_ctrl_decoder_handles_non_utf8_names_and_unknown_types_without_panicking() {
+        use v4l::v4l_sys as raw;
+
+        // SAFETY: POD struct with zeroed reserved fields.
+        let mut query: raw::v4l2_query_ext_ctrl = unsafe { std::mem::zeroed() };
+        query.id = V4L2_CID_PRIVACY;
+        // Invalid UTF-8 bytes in the driver-supplied name must never panic.
+        query.name[0] = 0xFFu8 as libc::c_char;
+        query.name[1] = 0xFEu8 as libc::c_char;
+
+        query.type_ = raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_BOOLEAN;
+        assert_eq!(
+            decode_v4l2_ext_ctrl_value(&query, 0, 0).unwrap(),
+            v4l::control::Value::Boolean(false)
+        );
+        assert_eq!(
+            decode_v4l2_ext_ctrl_value(&query, 1, 0).unwrap(),
+            v4l::control::Value::Boolean(true)
+        );
+        assert_eq!(
+            decode_v4l2_ext_ctrl_value(&query, 7, 0).unwrap(),
+            v4l::control::Value::Boolean(true)
+        );
+
+        query.type_ = raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER;
+        assert_eq!(
+            decode_v4l2_ext_ctrl_value(&query, -42, 0).unwrap(),
+            v4l::control::Value::Integer(-42)
+        );
+
+        query.type_ = raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_MENU;
+        assert_eq!(
+            decode_v4l2_ext_ctrl_value(&query, 3, 0).unwrap(),
+            v4l::control::Value::Integer(3)
+        );
+
+        query.type_ = raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER_MENU;
+        assert_eq!(
+            decode_v4l2_ext_ctrl_value(&query, 5, 0).unwrap(),
+            v4l::control::Value::Integer(5)
+        );
+
+        query.type_ = raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER64;
+        assert_eq!(
+            decode_v4l2_ext_ctrl_value(&query, 0, 1_i64 << 40).unwrap(),
+            v4l::control::Value::Integer(1_i64 << 40)
+        );
+
+        query.flags = raw::V4L2_CTRL_FLAG_HAS_PAYLOAD;
+        query.type_ = raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER;
+        assert!(decode_v4l2_ext_ctrl_value(&query, 1, 0).is_err());
+
+        query.flags = 0;
+        query.nr_of_dims = 1;
+        assert!(decode_v4l2_ext_ctrl_value(&query, 1, 0).is_err());
+
+        query.nr_of_dims = 0;
+        query.elems = 2;
+        assert!(decode_v4l2_ext_ctrl_value(&query, 1, 0).is_err());
+
+        query.elems = 1;
+        query.type_ = 0xDEAD_BEEF;
+        assert!(decode_v4l2_ext_ctrl_value(&query, 1, 0).is_err());
+
+        // Source-shape: none of lib.rs, sensor_mount.rs, or rgb_controls.rs
+        // retains unsafe v4l::Device::control(id) reads.
+        for (name, src) in [
+            ("lib.rs", include_str!("lib.rs")),
+            ("sensor_mount.rs", include_str!("sensor_mount.rs")),
+            ("rgb_controls.rs", include_str!("rgb_controls.rs")),
+        ] {
+            let prod_end = src.find("#[cfg(test)]\nmod tests").unwrap_or(src.len());
+            assert!(
+                !src[..prod_end].contains("dev.control("),
+                "production {name} must route V4L2 control reads through read_v4l2_ext_ctrl"
+            );
+        }
+    }
+
+    #[test]
+    fn ir_session_dark_burst_reads_open_device_privacy_without_lease_or_reopen() {
+        let lib = include_str!("lib.rs");
+        let ir_impl = source_body(lib, "\nimpl IrSession<'_> {");
+        let start = ir_impl
+            .find("\n    fn capture_with_stats_inner(")
+            .expect("capture_with_stats_inner present");
+        let end = ir_impl[start..]
+            .find("\n    }\n")
+            .expect("capture_with_stats_inner closing brace");
+        let body = &ir_impl[start..start + end];
+        assert!(
+            body.contains("privacy_state(&self.cam.dev)"),
+            "dark/saturated IR bursts must query privacy_state on the already-open self.cam.dev"
+        );
+        assert!(
+            !body.contains("privacy_engaged("),
+            "dark/saturated IR bursts must not call privacy_engaged(device) and self-deadlock or double-open"
+        );
+
+        // Behavioral: querying privacy_state directly on an already-open
+        // descriptor returns immediately with zero lease acquisition or reopen.
+        let _fixture = hostfs::test::empty_fixture();
+        let dev = hostfs::open_video("/dev/null").expect("open /dev/null stand-in");
+        let started = std::time::Instant::now();
+        let observed = privacy_state(&dev);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "privacy_state(&dev) must never block on a 2s lease acquisition"
+        );
+        assert_eq!(observed.unwrap(), None);
+    }
+
+    #[test]
+    fn setup_ir_emitter_with_control_skips_signal_handlers_and_honors_cancel() {
+        let _lock = crate::testenv::env_lock();
+        let lib = include_str!("lib.rs");
+        let inner_body = source_body(lib, "\nfn setup_ir_emitter_inner(");
+        assert!(
+            inner_body.contains("if control.is_none()"),
+            "setup_ir_emitter_inner must gate AbortOnSignal::install() on control.is_none()"
+        );
+        let with_ctrl_body = source_body(lib, "\npub fn setup_ir_emitter_with_control(");
+        assert!(
+            with_ctrl_body.contains("setup_ir_emitter_inner(device, Some(control))"),
+            "setup_ir_emitter_with_control must pass Some(control)"
+        );
+
+        struct RestoreSigint(libc::sigaction);
+        impl Drop for RestoreSigint {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` was populated by `sigaction` on install.
+                unsafe {
+                    libc::sigaction(libc::SIGINT, &self.0, std::ptr::null_mut());
+                }
+            }
+        }
+
+        // SAFETY: sigaction structs are zeroed and initialized before use.
+        let _restore = unsafe {
+            let mut ignore: libc::sigaction = std::mem::zeroed();
+            ignore.sa_sigaction = libc::SIG_IGN;
+            libc::sigemptyset(&mut ignore.sa_mask);
+            let mut before: libc::sigaction = std::mem::zeroed();
+            assert_eq!(libc::sigaction(libc::SIGINT, &ignore, &mut before), 0);
+            RestoreSigint(before)
+        };
+
+        let control = CaptureControl::new(no_progress(), std::sync::Arc::new(|| true));
+        let result = setup_ir_emitter_with_control("/dev/irlume-test-missing", &control);
+        assert!(
+            matches!(result, Err(Error::Preempted(_))),
+            "cancelled control must preempt before opening hardware: {result:?}"
+        );
+
+        // SAFETY: `after` is zeroed before querying the current SIGINT action.
+        let after = unsafe {
+            let mut after: libc::sigaction = std::mem::zeroed();
+            assert_eq!(
+                libc::sigaction(libc::SIGINT, std::ptr::null(), &mut after),
+                0
+            );
+            after
+        };
+        assert_eq!(
+            after.sa_sigaction,
+            libc::SIG_IGN,
+            "setup_ir_emitter_with_control must preserve process signal dispositions"
         );
     }
 }

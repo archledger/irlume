@@ -182,6 +182,23 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden V4L2 camera control reads, descriptor inheritance, udev polling,
+  daemon emitter setup, lease stream refcounting, UVC emitter restoration,
+  override memoization, and POSIX ACL mirroring in `irlume-camera` and
+  `irlume-daemon`: replace unchecked `v4l::Device::control` reads with a safe
+  `VIDIOC_QUERY_EXT_CTRL` and `VIDIOC_G_EXT_CTRLS` helper, query privacy
+  directly on the already-open IR device during dark or saturated bursts
+  instead of re-acquiring the camera lease, enforce `FD_CLOEXEC` and
+  `O_CLOEXEC | O_NOFOLLOW` on V4L2 video and metadata opens, retry `EINTR` in
+  udev monitor polling and event draining, route daemon `SetupIrEmitter`
+  through `setup_ir_emitter_with_control` so `irlumed` never overwrites
+  process-wide signal handlers, unify `CameraLease` state and stream count
+  under one mutex without clobbering terminal states, read `GET_CUR` before
+  retiring `UvcMode` stream records so transient read errors do not burn
+  `restore_attempts`, stop memoizing transient override failures or holding
+  the override memo lock across re-applied USB ioctls, and tolerate `ENOTSUP`
+  POSIX ACL queries and absent-ACL removals in `emitter_journal`.
+
 - Harden TPM, keyring helper, and recovery-crypto internals: enable the
   `zeroize` feature on `sha2`, `aes`, `cfb-mode`, `hmac`, `aes-gcm`, and `argon2`, lock
   key buffers with `memlock::lock_slice` before writing secret bytes in

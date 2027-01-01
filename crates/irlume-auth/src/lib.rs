@@ -99,10 +99,10 @@ pub use irlume_camera::{
     measure_capture_qualification_in_operation_with_control,
     measure_capture_qualification_with_control, measure_capture_qualification_with_progress,
     measure_contention, measure_contention_with_progress, no_progress, setup_ir_emitter,
-    store_capture_mode, store_capture_mode_if_absent, stored_capture_mode,
-    stored_capture_qualification, CaptureControl, CaptureMode, CaptureModeOrigin,
-    CaptureQualificationMeasurement, ContentionReport, MeasurementSource, PairSample, Progress,
-    StoreIfAbsent, FIRST_FRAME_TIMEOUT,
+    setup_ir_emitter_with_control, store_capture_mode, store_capture_mode_if_absent,
+    stored_capture_mode, stored_capture_qualification, CaptureControl, CaptureMode,
+    CaptureModeOrigin, CaptureQualificationMeasurement, ContentionReport, MeasurementSource,
+    PairSample, Progress, StoreIfAbsent, FIRST_FRAME_TIMEOUT,
 };
 /// Resolve explicitly configured devices without camera discovery or image opens.
 pub use irlume_camera::{configured_ir_target, configured_pair_no_probe};

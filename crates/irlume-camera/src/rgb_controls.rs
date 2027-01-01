@@ -267,7 +267,7 @@ fn probe_rgb_controls_with(
 pub fn probe_rgb_controls(dev: &v4l::Device) -> Vec<RgbControlSnapshotEntry> {
     probe_rgb_controls_with(
         |id| crate::query_v4l2_ext_ctrl(dev, id).map(|q| raw_query_from_v4l2(&q)),
-        |id| dev.control(id),
+        |id| crate::read_v4l2_ext_ctrl(dev, id),
     )
 }
 
@@ -275,14 +275,14 @@ pub(crate) fn probe_rgb_controls_without_blc(dev: &v4l::Device) -> Vec<RgbContro
     probe_rgb_controls_filtered_with(
         false,
         |id| crate::query_v4l2_ext_ctrl(dev, id).map(|q| raw_query_from_v4l2(&q)),
-        |id| dev.control(id),
+        |id| crate::read_v4l2_ext_ctrl(dev, id),
     )
 }
 
 fn probe_rgb_sharpness(dev: &v4l::Device) -> Option<RgbControlSnapshotEntry> {
     probe_rgb_sharpness_with(
         |id| crate::query_v4l2_ext_ctrl(dev, id).map(|q| raw_query_from_v4l2(&q)),
-        |id| dev.control(id),
+        |id| crate::read_v4l2_ext_ctrl(dev, id),
     )
 }
 

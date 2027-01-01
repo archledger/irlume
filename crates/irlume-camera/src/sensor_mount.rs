@@ -231,7 +231,7 @@ pub(crate) fn probe_sensor_mount_via(
 
 /// Read-only query on an already-opened V4L2 capture handle (zero extra opens).
 pub(crate) fn probe_sensor_mount(dev: &v4l::Device, device_label: &str) -> SensorMount {
-    let mount = probe_sensor_mount_via(|id| dev.control(id));
+    let mount = probe_sensor_mount_via(|id| crate::read_v4l2_ext_ctrl(dev, id));
     if let Some(warning) = mount.rear_warning(device_label) {
         eprintln!("{warning}");
     }

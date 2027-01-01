@@ -504,21 +504,51 @@ pub(super) fn lightdm_files(root: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
+/// Group names from GKeyFile headers in first-occurrence order.
+fn lightdm_group_headers(text: &str) -> impl Iterator<Item = &str> {
+    text.split_inclusive('\n').filter_map(|raw| {
+        let line = match raw.strip_suffix('\n') {
+            Some(line) => line.strip_suffix('\r').unwrap_or(line),
+            None => raw,
+        };
+        line.trim_matches([' ', '\t'])
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+    })
+}
+
 /// LightDM's `autologin-user=` in any seat section, the last one read for
-/// each section deciding.
+/// each section deciding. Folds `[SeatDefaults]` into `[Seat:*]` per file in
+/// load order, matching LightDM's `config_load_from_file` and `loader.rs`.
 fn lightdm_source(root: &Path, user: &str) -> Result<Option<PathBuf>, String> {
     let files = lightdm_files(root)?;
-    let mut seats: std::collections::HashMap<String, (String, PathBuf)> =
-        std::collections::HashMap::new();
+    let mut seats: std::collections::BTreeMap<String, (String, PathBuf)> =
+        std::collections::BTreeMap::new();
     for path in files {
         let Some(text) = read(&path)? else { continue };
+        let mut groups: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
         for (section, key, value) in
             assignments(&text).map_err(|e| format!("{}: {e}", path.display()))?
         {
             let seat = section.starts_with("Seat:") || section == "SeatDefaults";
             if seat && key == "autologin-user" {
-                seats.insert(section, (value, path.clone()));
+                groups.insert(section, value);
             }
+        }
+        // GLib merges repeated groups into their first occurrence, then
+        // LightDM copies groups in first-occurrence order while folding
+        // `[SeatDefaults]` onto `[Seat:*]`.
+        for group in lightdm_group_headers(&text) {
+            let Some(value) = groups.remove(group) else {
+                continue;
+            };
+            let section = if group == "SeatDefaults" {
+                "Seat:*"
+            } else {
+                group
+            };
+            seats.insert(section.to_owned(), (value, path.clone()));
         }
     }
     Ok(seats
@@ -1066,6 +1096,51 @@ mod tests {
             "[Seat:*]\nautologin-user=\n[SeatDefaults]\nautologin-user=alice\n",
         );
         assert_eq!(root.source("lightdm", "alice"), Ok(Some(seat0)));
+    }
+
+    #[test]
+    fn lightdm_folds_seat_defaults_into_seat_star_across_files_and_within_file() {
+        // Drop-in sets [SeatDefaults] autologin-user=alice; lightdm.conf clears
+        // it via [Seat:*] autologin-user=.
+        let root = Root::new("lightdm-seat-defaults-fold");
+        let dropin = root.put(
+            "etc/lightdm/lightdm.conf.d/50-auto.conf",
+            "[SeatDefaults]\nautologin-user=alice\n",
+        );
+        assert_eq!(root.source("lightdm", "alice"), Ok(Some(dropin)));
+        root.put("etc/lightdm/lightdm.conf", "[Seat:*]\nautologin-user=\n");
+        assert_eq!(
+            root.source("lightdm", "alice"),
+            Ok(None),
+            "[Seat:*] in lightdm.conf must override [SeatDefaults] from drop-in"
+        );
+
+        // Reverse across files: [Seat:*] in drop-in cleared by [SeatDefaults] in main.
+        let reverse = Root::new("lightdm-seat-star-to-defaults");
+        reverse.put(
+            "usr/share/lightdm/lightdm.conf.d/50-auto.conf",
+            "[Seat:*]\nautologin-user=alice\n",
+        );
+        reverse.put(
+            "etc/lightdm/lightdm.conf",
+            "[SeatDefaults]\nautologin-user=\n",
+        );
+        assert_eq!(reverse.source("lightdm", "alice"), Ok(None));
+
+        // Within a single file: [SeatDefaults] followed by [Seat:*] clears it,
+        // and a repeated [SeatDefaults] merges into its first occurrence before [Seat:*].
+        let same_file = Root::new("lightdm-same-file-fold");
+        same_file.put(
+            "etc/lightdm/lightdm.conf",
+            "[SeatDefaults]\nautologin-user=alice\n[Seat:*]\nautologin-user=\n",
+        );
+        assert_eq!(same_file.source("lightdm", "alice"), Ok(None));
+        same_file.put(
+            "etc/lightdm/lightdm.conf",
+            "[SeatDefaults]\nautologin-user=bob\n[Seat:*]\nautologin-user=\n\
+             [SeatDefaults]\nautologin-user=alice\n",
+        );
+        assert_eq!(same_file.source("lightdm", "alice"), Ok(None));
     }
 
     #[test]

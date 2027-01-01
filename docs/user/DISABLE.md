@@ -22,7 +22,7 @@ Surfaces irlume can wire:
 | Surface | PAM service | Scope |
 |---|---|---|
 | Login greeter (GNOME, SDDM, LightDM, Plasma, COSMIC, greetd, ly) | `gdm-password`, `sddm`, `lightdm`, `plasmalogin`, `cosmic-greeter`, `greetd`, `ly` | default |
-| Lock screen (KDE) | `kde` | default |
+| Lock screen (KDE, Cinnamon, Omarchy) | `kde`, `cinnamon-screensaver`, `omarchy-lock-password` | default |
 | Fingerprint keyring handoff (GDM) | `gdm-fingerprint` | default, where present |
 | Terminal privilege (`sudo`) | `sudo` | opt-in `--with-sudo` |
 | App consent prompts (`pkexec`, Bitwarden) | `polkit-1` | opt-in `--with-polkit` |

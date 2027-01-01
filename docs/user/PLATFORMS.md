@@ -112,6 +112,8 @@ Measured August 6–7, 2026 (USB2 `#187` session and USB3 dark room):
 | `ly` (TUI) | Detected, wired, and password fallback verified; live face login not driven, so face-first wiring is the conservative default |
 | `polkit-1` (Bitwarden, `pkexec`) | Validated live on Bitwarden Flatpak (originally pre-v0.12 head-nod; current confirmation is typed `yes`) |
 
+For custom Wayland lockers wired with `ondemand` face unlock, `hyprlock` with `general:ignore_empty_input = true` (common with native `hyprlock` fingerprint auth) or `swaylock -e` (`--ignore-empty-password`) drops empty Enter before PAM sees it; set `ignore_empty_input = false` or omit `-e` so empty Enter reaches `pam_irlume.so` ([DESKTOP-AUTH.md](DESKTOP-AUTH.md)).
+
 <a id="not-tested-yet-reports-welcome"></a>
 
 ## Limited qualification and untested configurations

@@ -23,15 +23,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fs::{File, Metadata, OpenOptions};
-use std::io::Read;
+use std::fs::Metadata;
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
 
 use super::super::super::autologin::assignments;
+use super::super::evidence;
 
 /// Every candidate is a few kilobytes; anything near this is not one.
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -324,35 +324,21 @@ fn untrimmed_values(text: &str) -> Vec<&str> {
 }
 
 /// The bytes of one candidate, following symlinks as LightDM does, or `None`
-/// when nothing is there. Anything but a bounded regular file is refused, and
-/// the descriptor read is checked to be the file that was examined.
+/// when nothing is there. Pins via `O_PATH` -> `fstat` -> `/proc/self/fd/<fd>`
+/// (shared with `evidence.rs`) so non-regular files (FIFOs/devices) are never
+/// opened, and checks that the descriptor read still matches the public path.
 fn read_candidate(path: &Path, public: bool) -> Result<Option<(Vec<u8>, Metadata)>, String> {
-    let meta = match std::fs::metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.to_string()),
+    let Some((bytes, opened)) = evidence::read_bytes_with_metadata(path, MAX_FILE_BYTES)? else {
+        return Ok(None);
     };
-    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
-        return Err("not a bounded regular file".into());
-    }
     if public {
-        readable_by_anyone(path, false)?;
-    }
-    let file: File = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
-        .open(path)
-        .map_err(|e| e.to_string())?;
-    let opened: Metadata = file.metadata().map_err(|e| e.to_string())?;
-    if !opened.is_file() || (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
-        return Err("changed while being read".into());
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err("not a bounded regular file".into());
+        if opened.mode() & 0o004 != 0o004 {
+            return Err("not readable by others".into());
+        }
+        let checked = readable_by_anyone(path, false)?;
+        if (checked.dev(), checked.ino()) != (opened.dev(), opened.ino()) {
+            return Err("changed while being read".into());
+        }
     }
     Ok(Some((bytes, opened)))
 }
@@ -374,12 +360,13 @@ fn identity(meta: &Metadata) -> String {
 /// Whether a user with no special rights could read `path` the same way:
 /// every directory on the way, through any symlink, grants others search,
 /// and the object itself grants others read (and search for a directory).
-fn readable_by_anyone(path: &Path, directory: bool) -> Result<(), String> {
+fn readable_by_anyone(path: &Path, directory: bool) -> Result<Metadata, String> {
     if path.as_os_str().is_empty() {
         return Err("empty configuration path".into());
     }
     // Keep the kernel's final-component semantics (including a trailing '/').
-    let mode = std::fs::metadata(path).map_err(|e| e.to_string())?.mode();
+    let final_meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    let mode = final_meta.mode();
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -436,7 +423,7 @@ fn readable_by_anyone(path: &Path, directory: bool) -> Result<(), String> {
     if mode & wanted != wanted {
         return Err("not readable by others".into());
     }
-    Ok(())
+    Ok(final_meta)
 }
 
 fn fingerprint(bytes: &[u8]) -> String {
@@ -1090,5 +1077,17 @@ mod tests {
         assert!(readable_by_anyone(&link, false).is_ok());
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(readable_by_anyone(&link, false).is_err());
+    }
+
+    #[test]
+    fn fifo_candidate_is_refused_without_blocking() {
+        let tree = Tree::new("fifo-candidate");
+        let dir = tree.dir("etc/lightdm/lightdm.conf.d");
+        let fifo = dir.join("50-fifo.conf");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path in our scratch directory.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
+        assert!(tree.observe().is_err());
+        assert!(observe(&tree.0, &Profile::standard(), true).is_err());
     }
 }

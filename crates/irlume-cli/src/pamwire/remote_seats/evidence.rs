@@ -61,6 +61,16 @@ pub(super) fn read(path: &Path) -> Result<Option<String>, String> {
 }
 
 pub(super) fn read_bytes(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
+    Ok(read_bytes_with_metadata(path, limit)?.map(|(bytes, _)| bytes))
+}
+
+/// Pin `path` with `O_PATH` before checking its file type and reopening via
+/// `/proc/self/fd/<fd>`, eliminating the `stat()`-to-`open()` device/FIFO
+/// TOCTOU window. Follows symlinks as LightDM does.
+pub(super) fn read_bytes_with_metadata(
+    path: &Path,
+    limit: u64,
+) -> Result<Option<(Vec<u8>, Metadata)>, String> {
     // Pin the resolved object without invoking a device's open operation.
     // Follow distro symlinks, then type-check before any normal open.
     let pinned = match OpenOptions::new()
@@ -75,7 +85,7 @@ pub(super) fn read_bytes(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, Str
     read_pinned(pinned, path, limit).map(Some)
 }
 
-fn read_pinned(pinned: File, path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+fn read_pinned(pinned: File, path: &Path, limit: u64) -> Result<(Vec<u8>, Metadata), String> {
     let meta = pinned
         .metadata()
         .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -102,7 +112,7 @@ fn read_pinned(pinned: File, path: &Path, limit: u64) -> Result<Vec<u8>, String>
     if bytes.len() as u64 > limit {
         return Err(format!("{}: configuration too large", path.display()));
     }
-    Ok(bytes)
+    Ok((bytes, opened))
 }
 
 /// Capture link inodes and resolved targets, using the nearest surviving
@@ -209,7 +219,7 @@ mod tests {
             .unwrap();
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, b"replacement").unwrap();
-        assert_eq!(read_pinned(pinned, &path, 1024).unwrap(), b"original");
+        assert_eq!(read_pinned(pinned, &path, 1024).unwrap().0, b"original");
         assert_eq!(read_bytes(&path, 1024).unwrap().unwrap(), b"replacement");
     }
 }

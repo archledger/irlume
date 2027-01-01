@@ -697,30 +697,70 @@ where
     )
 }
 
+fn classify_ostree_copr_or_local(
+    nevra: &str,
+    copr_repo: impl FnOnce() -> Option<crate::immutable::CoprRepoConfig>,
+) -> InstallOrigin {
+    use crate::immutable::{classify_rpm_nevra_channel, CoprChannel, CoprRepoConfig};
+    match (copr_repo(), classify_rpm_nevra_channel(nevra)) {
+        // An installed nightly RPM always stays on the nightly lane when a Copr
+        // repo is enabled (even if the user swapped `.repo` files before
+        // upgrading or switching back to releases).
+        (Some(_), Some(CoprChannel::Nightly)) => InstallOrigin::OstreeCoprNightly,
+        (Some(CoprRepoConfig::Nightly), _) => InstallOrigin::OstreeCoprNightly,
+        (Some(CoprRepoConfig::Stable), _) => InstallOrigin::OstreeCopr,
+        (Some(CoprRepoConfig::Both), Some(CoprChannel::Stable)) => InstallOrigin::OstreeCopr,
+        (Some(CoprRepoConfig::Both), None) | (None, _) => {
+            InstallOrigin::OstreeLocalRpm(nevra.trim().to_owned())
+        }
+    }
+}
+
 fn classify_ostree_installed_origin(
     nevra: &str,
     status: &crate::immutable::OstreeStatus,
     copr_repo: impl FnOnce() -> Option<crate::immutable::CoprRepoConfig>,
 ) -> InstallOrigin {
-    use crate::immutable::{classify_rpm_nevra_channel, CoprChannel, CoprRepoConfig};
     if status.has_layered_base_irlume() {
         if let Some(local) = status.layered_local_base_irlume() {
             InstallOrigin::OstreeLocalRpm(local.to_owned())
         } else {
-            match copr_repo() {
-                Some(CoprRepoConfig::Stable) => InstallOrigin::OstreeCopr,
-                Some(CoprRepoConfig::Nightly) => InstallOrigin::OstreeCoprNightly,
-                Some(CoprRepoConfig::Both) => match classify_rpm_nevra_channel(nevra) {
-                    Some(CoprChannel::Stable) => InstallOrigin::OstreeCopr,
-                    Some(CoprChannel::Nightly) => InstallOrigin::OstreeCoprNightly,
-                    None => InstallOrigin::OstreeLocalRpm(nevra.trim().to_owned()),
-                },
-                None => InstallOrigin::OstreeLocalRpm(nevra.trim().to_owned()),
-            }
+            classify_ostree_copr_or_local(nevra, copr_repo)
         }
+    } else if let Some(img) = status
+        .container_image
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        InstallOrigin::BootcImage(img.to_owned())
+    } else if let Some(local) = status.staged_local_base_irlume() {
+        // Classic non-OCI OSTree (e.g. Silverblue after `rpm-ostree install
+        // --apply-live ./irlume.rpm`): never mislabel as `BootcImage("")`.
+        InstallOrigin::OstreeLocalRpm(local.to_owned())
     } else {
-        InstallOrigin::BootcImage(status.container_image.clone().unwrap_or_default())
+        classify_ostree_copr_or_local(nevra, copr_repo)
     }
+}
+
+/// Classify a staged pending `rpm-ostree install irlume` before reboot when
+/// `rpm -q irlume` is still absent on the booted deployment.
+fn classify_ostree_staged_origin(
+    status: &crate::immutable::OstreeStatus,
+    copr_repo: impl FnOnce() -> Option<crate::immutable::CoprRepoConfig>,
+) -> Option<InstallOrigin> {
+    use crate::immutable::CoprRepoConfig;
+    if !status.has_staged_base_irlume() {
+        return None;
+    }
+    if let Some(local) = status.staged_local_base_irlume() {
+        return Some(InstallOrigin::OstreeLocalRpm(local.to_owned()));
+    }
+    Some(match copr_repo() {
+        Some(CoprRepoConfig::Stable) => InstallOrigin::OstreeCopr,
+        Some(CoprRepoConfig::Nightly) => InstallOrigin::OstreeCoprNightly,
+        Some(CoprRepoConfig::Both) | None => InstallOrigin::OstreeLocalRpm(String::new()),
+    })
 }
 
 pub(crate) fn detect_install_origin_for<Q, S, O, C, E>(
@@ -748,6 +788,13 @@ where
                 query(SystemCommand::Rpm, &["-q", "irlume"]),
             ) {
                 PkgQueryOutcome::Absent => {
+                    if let Ok(status) = ostree_status() {
+                        if let Some(staged_origin) =
+                            classify_ostree_staged_origin(&status, copr_repo)
+                        {
+                            return Ok(staged_origin);
+                        }
+                    }
                     return Ok(sysext().map_or(InstallOrigin::Source, InstallOrigin::SystemdSysext));
                 }
                 PkgQueryOutcome::Failed(reason) => return Err(reason),
@@ -1007,11 +1054,14 @@ where
                 query(SystemCommand::Rpm, &["-q", "irlume"]),
             ) {
                 PkgQueryOutcome::Absent => {
-                    let pending = ostree_status()
-                        .map(|s| s.pending_reboot_for_irlume)
-                        .unwrap_or(false);
-                    let origin =
-                        sysext().map_or(InstallOrigin::Source, InstallOrigin::SystemdSysext);
+                    let status = ostree_status().ok();
+                    let pending = status.as_ref().is_some_and(|s| s.pending_reboot_for_irlume);
+                    let origin = status
+                        .as_ref()
+                        .and_then(|s| classify_ostree_staged_origin(s, copr_repo))
+                        .unwrap_or_else(|| {
+                            sysext().map_or(InstallOrigin::Source, InstallOrigin::SystemdSysext)
+                        });
                     return (InstallOriginObservation::Confirmed(origin), pending);
                 }
                 PkgQueryOutcome::Failed(reason) => {
@@ -8082,8 +8132,10 @@ irlume:
         );
 
         // 4c. Freshly staged `rpm-ostree install irlume` (RPM absent on running boot,
-        // pending_reboot_for_irlume == true) MUST warn.
+        // pending deployment requests `irlume`): classifies as an OSTree origin
+        // (NOT Source) and warns before reboot.
         let staged_new_irlume = OstreeStatus {
+            target_uninstall_packages: Some(vec!["irlume".into()]),
             container_image: Some(
                 "ostree-image-signed:docker://ghcr.io/ublue-os/bluefin:stable".into(),
             ),
@@ -8091,22 +8143,105 @@ irlume:
             staged_deployment_present: true,
             ..OstreeStatus::default()
         };
+        let origin = detect_install_origin_for(
+            DistroFamily::Fedora,
+            Some(ImmutableKind::Ostree),
+            rpm_absent,
+            no_dnf,
+            || Ok(staged_new_irlume.clone()),
+            || Some(CoprRepoConfig::Stable),
+            || None,
+        )
+        .unwrap();
+        assert_eq!(
+            origin,
+            InstallOrigin::OstreeCopr,
+            "staged rpm-ostree install irlume must classify as OstreeCopr, not Source"
+        );
         let (obs, pending) = observe_install_origin_for(
             DistroFamily::Fedora,
             Some(ImmutableKind::Ostree),
             rpm_absent,
             no_dnf_res,
             || Ok(staged_new_irlume),
-            || None,
+            || Some(CoprRepoConfig::Stable),
             || None,
         );
         assert_eq!(
             obs,
-            InstallOriginObservation::Confirmed(InstallOrigin::Source)
+            InstallOriginObservation::Confirmed(InstallOrigin::OstreeCopr)
         );
         assert!(
             pending,
             "freshly staged rpm-ostree install irlume must warn before reboot"
+        );
+
+        // Staged local RPM before reboot classifies as OstreeLocalRpm, not Source.
+        let staged_local_irlume = OstreeStatus {
+            target_uninstall_packages: Some(vec!["irlume-0.22.0-1.fc44.x86_64".into()]),
+            pending_reboot_for_irlume: true,
+            staged_deployment_present: true,
+            ..OstreeStatus::default()
+        };
+        let origin = detect_install_origin_for(
+            DistroFamily::Fedora,
+            Some(ImmutableKind::Ostree),
+            rpm_absent,
+            no_dnf,
+            || Ok(staged_local_irlume),
+            || None,
+            || None,
+        )
+        .unwrap();
+        assert_eq!(
+            origin,
+            InstallOrigin::OstreeLocalRpm("irlume-0.22.0-1.fc44.x86_64".into())
+        );
+
+        // 4d. Classic non-OCI OSTree (`container_image: None`) with live-applied
+        // `rpm -q irlume` (booted deployment does not list layered base irlume
+        // yet) MUST NOT be misclassified as `BootcImage("")`.
+        let apply_live_silverblue = OstreeStatus {
+            layered_irlume_packages: Vec::new(),
+            target_uninstall_packages: Some(vec!["irlume".into()]),
+            container_image: None,
+            pending_reboot_for_irlume: true,
+            staged_deployment_present: true,
+            ..OstreeStatus::default()
+        };
+        let origin = detect_install_origin_for(
+            DistroFamily::Fedora,
+            Some(ImmutableKind::Ostree),
+            rpm_installed,
+            no_dnf,
+            || Ok(apply_live_silverblue),
+            || Some(CoprRepoConfig::Stable),
+            || None,
+        )
+        .unwrap();
+        assert_eq!(
+            origin,
+            InstallOrigin::OstreeCopr,
+            "non-OCI OSTree without container_image must never classify as BootcImage(\"\")"
+        );
+
+        // 4e. Single Copr repo (`Stable`) enabled while a nightly RPM is still
+        // installed (user swapped `.repo` before switching back) MUST stay
+        // `OstreeCoprNightly` via NEVRA inspection.
+        let origin = detect_install_origin_for(
+            DistroFamily::Fedora,
+            Some(ImmutableKind::Ostree),
+            rpm_nightly,
+            no_dnf,
+            || Ok(layered_status.clone()),
+            || Some(CoprRepoConfig::Stable),
+            || None,
+        )
+        .unwrap();
+        assert_eq!(
+            origin,
+            InstallOrigin::OstreeCoprNightly,
+            "installed nightly RPM must classify as OstreeCoprNightly even when only Stable .repo is enabled"
         );
 
         // 5. NixOS never queries any distro package manager.
@@ -8156,7 +8291,7 @@ irlume:
             Some(ImmutableKind::Ostree),
             rpm_absent,
             no_dnf,
-            || panic!("absent RPM skips ostree lookup in detect"),
+            || Ok(OstreeStatus::default()),
             || None,
             || Some("/run/extensions/irlume".into()),
         )

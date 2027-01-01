@@ -87,7 +87,7 @@ impl OstreeStatus {
     pub(crate) fn has_layered_base_irlume(&self) -> bool {
         self.layered_irlume_packages
             .iter()
-            .any(|pkg| pkg == "irlume" || is_irlume_arch_qualified(pkg) || is_irlume_nevra(pkg))
+            .any(|pkg| is_base_irlume_pkg(pkg))
     }
 
     /// Return the local RPM NEVRA entry when base `irlume` was layered via
@@ -100,19 +100,73 @@ impl OstreeStatus {
             .map(String::as_str)
     }
 
+    /// Whether a staged pending deployment requests the base `irlume` package
+    /// (before the user has rebooted into it).
+    pub(crate) fn has_staged_base_irlume(&self) -> bool {
+        self.staged_deployment_present
+            && self
+                .target_uninstall_packages
+                .as_deref()
+                .is_some_and(|pkgs| pkgs.iter().any(|pkg| is_base_irlume_pkg(pkg)))
+    }
+
+    /// Return the local RPM NEVRA entry when base `irlume` is staged in the
+    /// pending deployment via `requested-local-packages` or
+    /// `requested-local-fileoverride-packages`.
+    pub(crate) fn staged_local_base_irlume(&self) -> Option<&str> {
+        if !self.staged_deployment_present {
+            return None;
+        }
+        self.target_uninstall_packages
+            .as_deref()?
+            .iter()
+            .find(|pkg| is_irlume_nevra(pkg))
+            .map(String::as_str)
+    }
+
     /// Plan `rpm-ostree uninstall` against the target deployment (pending when
-    /// staged, otherwise booted), distinguishing an already-staged full removal
-    /// from an unknown fallback so uninstall never passes obsolete booted
-    /// NEVRAs or aborts with "is not currently requested".
+    /// staged, otherwise booted), excluding `irlume-bitwarden-polkit` (which
+    /// serves Bitwarden independently and must survive uninstall per audit F6)
+    /// and distinguishing an already-staged full removal from an unknown
+    /// fallback so uninstall never passes obsolete booted NEVRAs or aborts
+    /// with "is not currently requested".
     pub(crate) fn uninstall_plan(&self) -> OstreeUninstallPlan {
         match self.target_uninstall_packages.as_deref() {
-            Some(pkgs) if !pkgs.is_empty() => OstreeUninstallPlan::Uninstall(pkgs.to_vec()),
-            Some(_) if self.staged_deployment_present => OstreeUninstallPlan::AlreadyStaged,
-            Some(_) | None => {
-                if self.layered_irlume_packages.is_empty() {
+            Some(pkgs) => {
+                let removable: Vec<String> = pkgs
+                    .iter()
+                    .filter(|pkg| !is_bitwarden_polkit_pkg(pkg))
+                    .cloned()
+                    .collect();
+                if !removable.is_empty() {
+                    OstreeUninstallPlan::Uninstall(removable)
+                } else if self.staged_deployment_present {
+                    OstreeUninstallPlan::AlreadyStaged
+                } else {
+                    let booted: Vec<String> = self
+                        .layered_irlume_packages
+                        .iter()
+                        .filter(|pkg| !is_bitwarden_polkit_pkg(pkg))
+                        .cloned()
+                        .collect();
+                    if booted.is_empty() {
+                        OstreeUninstallPlan::Fallback
+                    } else {
+                        OstreeUninstallPlan::Uninstall(booted)
+                    }
+                }
+            }
+            None => {
+                let booted: Vec<String> = self
+                    .layered_irlume_packages
+                    .iter()
+                    .filter(|pkg| !is_bitwarden_polkit_pkg(pkg))
+                    .cloned()
+                    .collect();
+                if booted.is_empty() {
                     OstreeUninstallPlan::Fallback
                 } else {
-                    OstreeUninstallPlan::Uninstall(self.layered_irlume_packages.clone())
+                    OstreeUninstallPlan::Uninstall(booted)
                 }
             }
         }
@@ -132,6 +186,24 @@ fn is_irlume_arch_qualified(pkg: &str) -> bool {
 fn is_irlume_nevra(pkg: &str) -> bool {
     pkg.strip_prefix("irlume-")
         .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+fn is_base_irlume_pkg(pkg: &str) -> bool {
+    pkg == "irlume" || is_irlume_arch_qualified(pkg) || is_irlume_nevra(pkg)
+}
+
+/// Whether `pkg` names the `irlume-bitwarden-polkit` policy package (plain
+/// name, arch-qualified `irlume-bitwarden-polkit.<arch>`, or local RPM NEVRA
+/// `irlume-bitwarden-polkit-<digit>...`). Per uninstall audit F6, this package
+/// serves Bitwarden independently of irlume and must survive `irlume uninstall`.
+pub(crate) fn is_bitwarden_polkit_pkg(pkg: &str) -> bool {
+    pkg == "irlume-bitwarden-polkit"
+        || pkg
+            .strip_prefix("irlume-bitwarden-polkit.")
+            .is_some_and(is_valid_rpm_arch)
+        || pkg
+            .strip_prefix("irlume-bitwarden-polkit-")
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 /// Outcome of scanning `/etc/yum.repos.d` for removable single-section Copr `.repo` files.
@@ -355,10 +427,17 @@ pub(crate) fn parse_rpm_ostree_status_json(json: &str) -> Result<OstreeStatus, S
     // when one is staged, otherwise the booted deployment. Never union booted
     // and pending requests, or obsolete booted NEVRAs / already-removed
     // subpackages abort `rpm-ostree uninstall` with "is not currently requested".
-    let target_uninstall_packages = Some(match pending {
-        Some(pending_obj) => deployment_requested_irlume(pending_obj),
-        None => deployment_requested_irlume(booted),
-    });
+    // Exclude `irlume-bitwarden-polkit` so Bitwarden's polkit action survives
+    // uninstall (audit F6, matching `dnf remove irlume`).
+    let target_uninstall_packages = Some(
+        match pending {
+            Some(pending_obj) => deployment_requested_irlume(pending_obj),
+            None => deployment_requested_irlume(booted),
+        }
+        .into_iter()
+        .filter(|pkg| !is_bitwarden_polkit_pkg(pkg))
+        .collect(),
+    );
     let container_image = deployment_container_image(booted).map(str::to_owned);
     let staged_deployment_present = pending.is_some();
 
@@ -865,13 +944,162 @@ pub(crate) fn removable_copr_repo_files_in(
     scan_removable_copr_repo_files_in(yum_repos_dir, channel).removable
 }
 
+fn renameat2_noreplace_in_dir(
+    dirfd: libc::c_int,
+    from: &std::ffi::CStr,
+    to: &std::ffi::CStr,
+) -> std::io::Result<()> {
+    loop {
+        // SAFETY: `dirfd` is a valid open directory descriptor owned by caller,
+        // and `from`/`to` are valid NUL-terminated basenames in that directory.
+        let rc = unsafe {
+            libc::renameat2(
+                dirfd,
+                from.as_ptr(),
+                dirfd,
+                to.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+fn unlinkat_in_dir(dirfd: libc::c_int, name: &std::ffi::CStr) -> std::io::Result<()> {
+    loop {
+        // SAFETY: `dirfd` is a valid open directory descriptor owned by caller,
+        // and `name` is a valid NUL-terminated basename in that directory.
+        let rc = unsafe { libc::unlinkat(dirfd, name.as_ptr(), 0) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+fn quarantine_repo_entry_in_dir(
+    dirfd: libc::c_int,
+    c_name: &std::ffi::CStr,
+) -> std::io::Result<std::ffi::CString> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+
+    for _ in 0..16 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".irlume-copr-remove-{pid}-{seq}.tmp");
+        let c_tmp = std::ffi::CString::new(tmp_name)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        let moved = match renameat2_noreplace_in_dir(dirfd, c_name, &c_tmp) {
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) => {
+                // Filesystem without RENAME_NOREPLACE: verify our hidden temp
+                // name does not exist yet via `fstatat(AT_SYMLINK_NOFOLLOW)`,
+                // then perform `renameat` inside the pinned directory fd.
+                // SAFETY: `libc::stat` is a plain C struct; all-zero bytes are valid.
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                let stat_res = loop {
+                    // SAFETY: `dirfd` is an open directory fd, `c_tmp` is a valid
+                    // NUL-terminated basename, and `st` is valid writable memory.
+                    let stat_rc = unsafe {
+                        libc::fstatat(dirfd, c_tmp.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+                    };
+                    if stat_rc == 0 {
+                        break Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+                    }
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        break Ok(());
+                    }
+                    break Err(err);
+                };
+                match stat_res {
+                    Ok(()) => loop {
+                        // SAFETY: `dirfd` is an open directory fd and both
+                        // pointers are valid NUL-terminated basenames.
+                        let rc = unsafe {
+                            libc::renameat(dirfd, c_name.as_ptr(), dirfd, c_tmp.as_ptr())
+                        };
+                        if rc == 0 {
+                            break Ok(());
+                        }
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() != std::io::ErrorKind::Interrupted {
+                            break Err(err);
+                        }
+                    },
+                    Err(err) => Err(err),
+                }
+            }
+            other => other,
+        };
+        match moved {
+            Ok(()) => return Ok(c_tmp),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate unique quarantine filename for Copr repo removal",
+    ))
+}
+
+fn restore_quarantined_repo_entry_in_dir(
+    dirfd: libc::c_int,
+    c_tmp: &std::ffi::CStr,
+    c_name: &std::ffi::CStr,
+) -> std::io::Result<()> {
+    match renameat2_noreplace_in_dir(dirfd, c_tmp, c_name) {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) => {
+            // Without `RENAME_NOREPLACE`, `linkat` atomically refuses with
+            // `EEXIST` if a newer writer already occupied `c_name`.
+            loop {
+                // SAFETY: `dirfd` is an open directory fd and both pointers are
+                // valid NUL-terminated basenames in that directory.
+                let rc = unsafe { libc::linkat(dirfd, c_tmp.as_ptr(), dirfd, c_name.as_ptr(), 0) };
+                if rc == 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            }
+            unlinkat_in_dir(dirfd, c_tmp)
+        }
+        other => other,
+    }
+}
+
 /// Safely remove verified single-section, non-symlink Copr `.repo` files for
-/// `channel` under `yum_repos_dir` using `O_DIRECTORY | O_NOFOLLOW` +
-/// `unlinkat`, returning an error when any unsafe (multi-section or symlink)
-/// file referencing `channel` was left untouched.
+/// `channel` under `yum_repos_dir` without a validation-to-unlink TOCTOU window:
+/// each pre-verified candidate is atomically quarantined to a hidden non-`.repo`
+/// sibling name (`renameat2(..., RENAME_NOREPLACE)`), re-opened (`O_NOFOLLOW |
+/// O_NONBLOCK`) and re-validated under the private name, then either unlinked
+/// or atomically restored with `RENAME_NOREPLACE` if its contents changed.
 pub(crate) fn remove_copr_repo_files_in(
     yum_repos_dir: &Path,
     channel: CoprChannel,
+) -> Result<Vec<PathBuf>, String> {
+    remove_copr_repo_files_in_with_hook(yum_repos_dir, channel, |_| {})
+}
+
+fn remove_copr_repo_files_in_with_hook(
+    yum_repos_dir: &Path,
+    channel: CoprChannel,
+    mut before_quarantine: impl FnMut(&Path),
 ) -> Result<Vec<PathBuf>, String> {
     use std::ffi::CString;
     use std::io::Read as _;
@@ -889,6 +1117,7 @@ pub(crate) fn remove_copr_repo_files_in(
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(yum_repos_dir)
             .map_err(|e| format!("could not open {}: {e}", yum_repos_dir.display()))?;
+        let dirfd = dir_file.as_raw_fd();
 
         for path in &scan.removable {
             let Some(name) = path.file_name() else {
@@ -897,16 +1126,25 @@ pub(crate) fn remove_copr_repo_files_in(
             let Ok(c_name) = CString::new(name.as_bytes()) else {
                 continue;
             };
-            // Re-open with O_NOFOLLOW | O_NONBLOCK relative to the pinned
-            // directory fd so a symlink swap or FIFO cannot redirect unlink,
-            // block the process, or bypass section validation.
+            before_quarantine(path);
+            // Move the candidate atomically to a hidden non-`.repo` temp name
+            // in the same directory BEFORE opening & validating, eliminating
+            // the TOCTOU window between `still_safe` and `unlinkat(basename)`.
+            let c_tmp = match quarantine_repo_entry_in_dir(dirfd, &c_name) {
+                Ok(tmp) => tmp,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    errors.push(format!("quarantine {}: {err}", path.display()));
+                    continue;
+                }
+            };
             let fd = loop {
-                // SAFETY: `dir_file` is an open directory descriptor owned here
-                // and `c_name` is a valid NUL-terminated single filename.
+                // SAFETY: `dirfd` is an open directory descriptor owned by
+                // `dir_file` and `c_tmp` is a valid NUL-terminated basename.
                 let rc = unsafe {
                     libc::openat(
-                        dir_file.as_raw_fd(),
-                        c_name.as_ptr(),
+                        dirfd,
+                        c_tmp.as_ptr(),
                         libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
                     )
                 };
@@ -917,60 +1155,51 @@ pub(crate) fn remove_copr_repo_files_in(
                     break rc;
                 }
             };
-            if fd < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    errors.push(format!("{}: {err}", path.display()));
-                }
-                continue;
-            }
-            // SAFETY: `fd` is a newly opened descriptor returned by `openat`.
-            let file = unsafe { std::fs::File::from_raw_fd(fd) };
-            let still_safe = file
-                .metadata()
-                .ok()
-                .filter(|m| m.file_type().is_file() && m.len() <= MAX_REPO_FILE_BYTES)
-                .and_then(|_| {
-                    let mut text = String::new();
-                    file.take(MAX_REPO_FILE_BYTES + 1)
-                        .read_to_string(&mut text)
-                        .ok()?;
-                    if text.len() as u64 > MAX_REPO_FILE_BYTES {
-                        return None;
-                    }
-                    let sections = parse_repo_sections(&text);
-                    Some(
-                        sections.len() == 1
-                            && !sections[0].has_other_source
-                            && classify_repo_section(&sections[0]) == Some(channel),
-                    )
-                })
-                .unwrap_or(false);
-            if !still_safe {
-                errors.push(format!(
-                    "{} changed or is not a single-section irlume Copr file; left untouched",
-                    path.display()
-                ));
-                continue;
-            }
-            let rc = loop {
-                // SAFETY: `dir_file` is an open directory descriptor owned here
-                // and `c_name` is a valid NUL-terminated basename.
-                let rc = unsafe { libc::unlinkat(dir_file.as_raw_fd(), c_name.as_ptr(), 0) };
-                if rc == 0 {
-                    break 0;
-                }
-                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                    break rc;
-                }
-            };
-            if rc == 0 {
-                removed.push(path.clone());
+            let still_safe = if fd >= 0 {
+                // SAFETY: `fd` is a newly opened descriptor returned by `openat`.
+                let file = unsafe { std::fs::File::from_raw_fd(fd) };
+                file.metadata()
+                    .ok()
+                    .filter(|m| m.file_type().is_file() && m.len() <= MAX_REPO_FILE_BYTES)
+                    .and_then(|_| {
+                        let mut text = String::new();
+                        file.take(MAX_REPO_FILE_BYTES + 1)
+                            .read_to_string(&mut text)
+                            .ok()?;
+                        if text.len() as u64 > MAX_REPO_FILE_BYTES {
+                            return None;
+                        }
+                        let sections = parse_repo_sections(&text);
+                        Some(
+                            sections.len() == 1
+                                && !sections[0].has_other_source
+                                && classify_repo_section(&sections[0]) == Some(channel),
+                        )
+                    })
+                    .unwrap_or(false)
             } else {
-                let err = std::io::Error::last_os_error();
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    errors.push(format!("unlink {}: {err}", path.display()));
+                false
+            };
+            if !still_safe {
+                match restore_quarantined_repo_entry_in_dir(dirfd, &c_tmp, &c_name) {
+                    Ok(()) => errors.push(format!(
+                        "{} changed or is not a single-section irlume Copr file; left untouched",
+                        path.display()
+                    )),
+                    Err(err) => errors.push(format!(
+                        "{} changed during removal and could not be restored from {} ({err})",
+                        path.display(),
+                        c_tmp.to_string_lossy()
+                    )),
                 }
+                continue;
+            }
+            match unlinkat_in_dir(dirfd, &c_tmp) {
+                Ok(()) => removed.push(path.clone()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    removed.push(path.clone());
+                }
+                Err(err) => errors.push(format!("unlink {}: {err}", path.display())),
             }
         }
     }
@@ -1636,6 +1865,58 @@ enabled=1
         let removed = remove_copr_repo_files_in(&dir, CoprChannel::Stable).unwrap();
         assert_eq!(removed, vec![repo_file.clone()]);
         assert!(!repo_file.exists());
+
+        // 4. TOCTOU race: concurrent rewrite to multi-section or symlink right
+        // before quarantine is caught after atomic rename, restored cleanly,
+        // and leaves zero hidden `.irlume-copr-remove-*.tmp` files behind.
+        let swapped_multi =
+            format!("{stable_body}\n[extra]\nbaseurl=https://example.org/rpm/\nenabled=1\n");
+        std::fs::write(&repo_file, stable_body).unwrap();
+        let res = remove_copr_repo_files_in_with_hook(&dir, CoprChannel::Stable, |p| {
+            std::fs::write(p, &swapped_multi).unwrap();
+        });
+        assert!(
+            res.is_err(),
+            "concurrently rewritten multi-section repo must not be deleted"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&repo_file).unwrap(),
+            swapped_multi,
+            "swapped multi-section repo must be restored verbatim"
+        );
+        assert!(
+            !std::fs::read_dir(&dir).unwrap().flatten().any(|e| e
+                .file_name()
+                .to_string_lossy()
+                .contains(".irlume-copr-remove-")),
+            "no quarantine temp files may remain"
+        );
+
+        std::fs::write(&repo_file, stable_body).unwrap();
+        let res = remove_copr_repo_files_in_with_hook(&dir, CoprChannel::Stable, |p| {
+            std::fs::remove_file(p).unwrap();
+            symlink(&target, p).unwrap();
+        });
+        assert!(
+            res.is_err(),
+            "concurrently swapped symlink must not be deleted"
+        );
+        assert!(
+            repo_file
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "swapped symlink must be restored intact"
+        );
+        assert!(target.exists(), "symlink target must remain intact");
+        assert!(
+            !std::fs::read_dir(&dir).unwrap().flatten().any(|e| e
+                .file_name()
+                .to_string_lossy()
+                .contains(".irlume-copr-remove-")),
+            "no quarantine temp files may remain after symlink restore"
+        );
     }
 
     #[test]
@@ -2067,6 +2348,34 @@ enabled=1
         assert!(parsed.has_layered_base_irlume());
         assert!(parsed.pending_reboot_for_irlume);
         assert_eq!(parsed.uninstall_plan(), OstreeUninstallPlan::AlreadyStaged);
+
+        // 5. `irlume-bitwarden-polkit` (plain, arch-qualified, or local RPM
+        // NEVRA) MUST be excluded from `uninstall_plan()` (audit F6) while
+        // `irlume` and `irlume-kcm` ARE uninstalled and `layered_irlume_packages`
+        // / `pending_reboot_for_irlume` still track `irlume-bitwarden-polkit`.
+        let with_bw = r#"{
+            "deployments": [
+                {
+                    "booted": true,
+                    "staged": false,
+                    "checksum": "bw1",
+                    "requested-packages": [
+                        "irlume",
+                        "irlume-kcm",
+                        "irlume-bitwarden-polkit",
+                        "irlume-bitwarden-polkit.noarch"
+                    ],
+                    "requested-local-packages": ["irlume-bitwarden-polkit-0.22.0-1.fc44.noarch"],
+                    "packages": ["irlume", "irlume-kcm", "irlume-bitwarden-polkit"]
+                }
+            ]
+        }"#;
+        let parsed = parse_rpm_ostree_status_json(with_bw).unwrap();
+        assert!(parsed.has_layered_base_irlume());
+        assert_eq!(
+            parsed.uninstall_plan(),
+            OstreeUninstallPlan::Uninstall(vec!["irlume".to_owned(), "irlume-kcm".to_owned()])
+        );
     }
 
     #[test]

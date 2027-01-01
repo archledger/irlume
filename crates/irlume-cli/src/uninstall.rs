@@ -151,6 +151,27 @@ fn immutable_uninstall_refusal(
                  manually if desired. Nothing was changed."
             ))
         }
+        (InstallOrigin::Source, Some(ImmutableKind::Ostree)) => Some(
+            "[uninstall] refusing: this ostree/bootc immutable host mounts /usr read-only, so \
+             source-built files cannot be removed directly.\n\
+             [uninstall] disable PAM wiring first: sudo irlume login disable --apply\n\
+             [uninstall] if irlume was layered via rpm-ostree, reboot or run \
+             `sudo rpm-ostree uninstall irlume`; if installed under `/usr/local` or via a \
+             systemd-sysext extension (`/run/extensions/irlume*` or `/var/lib/extensions/irlume*`), \
+             remove those files manually and run `sudo systemd-sysext refresh` if applicable. \
+             Nothing was changed."
+                .to_owned(),
+        ),
+        (InstallOrigin::Source, Some(ImmutableKind::TransactionalUpdate)) => Some(
+            "[uninstall] refusing: this openSUSE transactional-update host mounts /usr read-only \
+             on the live root, so source-built files cannot be removed directly.\n\
+             [uninstall] disable PAM wiring first: sudo irlume login disable --apply\n\
+             [uninstall] remove source-installed files inside a \
+             `sudo transactional-update shell` transaction and reboot (or remove any \
+             `/run/extensions/irlume*` or `/var/lib/extensions/irlume*` sysext image and run \
+             `sudo systemd-sysext refresh`). Nothing was changed."
+                .to_owned(),
+        ),
         (InstallOrigin::Source, Some(ImmutableKind::SteamOs)) => Some(
             "[uninstall] refusing: SteamOS uses an A/B immutable root filesystem, so direct file \
              removal under /usr is not supported.\n\
@@ -591,13 +612,18 @@ fn ostree_uninstall_plan_for(origin: &InstallOrigin) -> crate::immutable::Ostree
 
 /// The `rpm-ostree` removal arguments for layered `irlume*` packages, pure so
 /// tests pin multi-package uninstall (`irlume`, `irlume-kcm`,
-/// `irlume-bitwarden-polkit`, `irlume-selinux`) and fallback to `irlume`.
+/// `irlume-selinux`), exclusion of `irlume-bitwarden-polkit` (audit F6), and
+/// fallback to `irlume`.
 fn ostree_remove_args(packages: &[String]) -> Vec<String> {
     let mut args = vec!["uninstall".to_owned()];
-    if packages.is_empty() {
+    let filtered: Vec<&String> = packages
+        .iter()
+        .filter(|pkg| !crate::immutable::is_bitwarden_polkit_pkg(pkg))
+        .collect();
+    if filtered.is_empty() {
         args.push("irlume".to_owned());
     } else {
-        args.extend(packages.iter().cloned());
+        args.extend(filtered.into_iter().cloned());
     }
     args
 }
@@ -7591,8 +7617,10 @@ mod tests {
             "sudo rm -rf /run/extensions/irlume && sudo systemd-sysext refresh"
         );
 
-        // 3. SteamOS, AbRoot, ReadOnlyUsr with Source refuse cleanly before touching /usr.
+        // 3. Every immutable host with Source refuses cleanly before touching /usr.
         for (kind, needle) in [
+            (ImmutableKind::Ostree, "ostree/bootc"),
+            (ImmutableKind::TransactionalUpdate, "transactional-update"),
             (ImmutableKind::SteamOs, "steamos-readonly"),
             (ImmutableKind::AbRoot, "abroot"),
             (ImmutableKind::ReadOnlyUsr, "EROFS"),
@@ -7600,6 +7628,10 @@ mod tests {
             let msg = immutable_uninstall_refusal(&InstallOrigin::Source, Some(kind))
                 .expect("read-only immutable Source must refuse");
             assert!(msg.contains(needle), "{kind:?}: {msg}");
+            assert!(
+                msg.contains("sudo irlume login disable --apply"),
+                "{kind:?}: {msg}"
+            );
             assert!(msg.contains("Nothing was changed."), "{kind:?}: {msg}");
         }
 
@@ -7631,19 +7663,22 @@ mod tests {
         assert!(removal_hint(&InstallOrigin::TransactionalRpm, &[])
             .contains("transactional-update --non-interactive pkg rm irlume"));
 
-        // 5. Layered rpm-ostree uninstall args include all layered irlume* packages
-        // (including arch-qualified requested package names like `irlume.x86_64`).
+        // 5. Layered rpm-ostree uninstall args include layered irlume* packages
+        // (including arch-qualified requested package names like `irlume.x86_64`)
+        // while excluding `irlume-bitwarden-polkit` (audit F6).
         assert_eq!(
             ostree_remove_args(&[
                 "irlume.x86_64".into(),
                 "irlume-kcm.x86_64".into(),
+                "irlume-selinux".into(),
                 "irlume-bitwarden-polkit".into(),
+                "irlume-bitwarden-polkit-0.22.0-1.fc44.noarch".into(),
             ]),
             vec![
                 "uninstall",
                 "irlume.x86_64",
                 "irlume-kcm.x86_64",
-                "irlume-bitwarden-polkit",
+                "irlume-selinux",
             ]
         );
         assert_eq!(ostree_remove_args(&[]), vec!["uninstall", "irlume"]);

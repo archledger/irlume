@@ -253,12 +253,18 @@ fn publish_to_writes_private_destination_without_overwriting_and_cleans_staging(
     // Existing file or symlink destination must be refused without overwriting.
     let existing = fixture.0.join("existing.json");
     fs::write(&existing, "keep").unwrap();
-    assert!(artifact.publish_to(&existing).is_err());
+    assert!(matches!(
+        artifact.publish_to(&existing),
+        Err(PublishError::DestinationFailed(_))
+    ));
     assert_eq!(fs::read_to_string(&existing).unwrap(), "keep");
 
     let dangling = fixture.0.join("dangling.json");
     symlink("absent", &dangling).unwrap();
-    assert!(artifact.publish_to(&dangling).is_err());
+    assert!(matches!(
+        artifact.publish_to(&dangling),
+        Err(PublishError::DestinationFailed(_))
+    ));
     assert!(fs::symlink_metadata(&dangling)
         .unwrap()
         .file_type()
@@ -272,4 +278,37 @@ fn publish_to_writes_private_destination_without_overwriting_and_cleans_staging(
     assert_eq!(fs::symlink_metadata(&dest).unwrap().mode() & 0o777, 0o600);
     artifact.finish().unwrap();
     assert!(!fixture.0.join("output").exists());
+}
+
+#[test]
+fn retain_preserves_validated_staged_artifact_across_drop() {
+    let fixture = Fixture::new();
+    let mut artifact = fixture.artifact();
+    write_private(&artifact.path);
+    let expected = fs::read_to_string(&artifact.path).unwrap();
+    let existing = fixture.0.join("existing.json");
+    fs::write(&existing, "keep").unwrap();
+    assert!(matches!(
+        artifact.publish_to(&existing),
+        Err(PublishError::DestinationFailed(_))
+    ));
+    let retained = artifact.retain();
+    assert!(retained.exists(), "retained artifact must survive drop");
+    assert_eq!(fs::read_to_string(&retained).unwrap(), expected);
+    assert_eq!(fs::read_to_string(&existing).unwrap(), "keep");
+}
+
+#[test]
+fn output_path_rejects_unwritable_parent_directory() {
+    if owner() == 0 {
+        return;
+    }
+    let fixture = Fixture::new();
+    let ro_dir = fixture.0.join("readonly");
+    fs::DirBuilder::new().mode(0o700).create(&ro_dir).unwrap();
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let candidate = ro_dir.join("out.json");
+    let err = output_path(candidate.to_str().unwrap()).unwrap_err();
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(err.contains("not writable"), "unexpected error: {err}");
 }

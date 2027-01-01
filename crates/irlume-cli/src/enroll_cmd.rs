@@ -1981,26 +1981,50 @@ pub(crate) fn camera_tune(args: &[String]) -> std::process::ExitCode {
         );
     let mut result = report_ok_response("camera-tune", response);
     if evidence_published {
-        if let (CameraTuneRecordMode::Emit(raw), Some(dest), Some(output)) = (
-            &parsed.record_mode,
-            emit_record_path.as_deref(),
-            fresh.as_mut(),
-        ) {
-            match output.publish_to(std::path::Path::new(dest)) {
-                Ok(warning) => {
-                    if let Some(warning) = warning {
-                        eprintln!("[camera-tune] {warning}");
+        if let (CameraTuneRecordMode::Emit(raw), Some(dest)) =
+            (&parsed.record_mode, emit_record_path.as_deref())
+        {
+            if let Some(output) = fresh.as_mut() {
+                match output.publish_to(std::path::Path::new(dest)) {
+                    Ok(warning) => {
+                        if let Some(warning) = warning {
+                            eprintln!("[camera-tune] {warning}");
+                        }
+                        eprintln!(
+                            "[camera-tune] {raw} is MEASUREMENT EVIDENCE, not a camera profile; \
+                             attach it to the PR that contributes this camera's tuning"
+                        );
                     }
-                    eprintln!(
-                        "[camera-tune] {raw} is MEASUREMENT EVIDENCE, not a camera profile; \
-                         attach it to the PR that contributes this camera's tuning"
-                    );
-                }
-                Err(error) => {
-                    eprintln!(
-                        "[camera-tune] cannot publish measurement evidence to {raw}: {error}"
-                    );
-                    result = std::process::ExitCode::FAILURE;
+                    Err(measurement_records::PublishError::DestinationFailed(error)) => {
+                        eprintln!(
+                            "[camera-tune] cannot publish measurement evidence to {raw}: {error}"
+                        );
+                        if let Some(staged) = fresh.take() {
+                            let retained = staged.retain();
+                            if success {
+                                eprintln!(
+                                    "[camera-tune] tuning succeeded; retained validated \
+                                     measurement evidence at {} (copy it to a new destination \
+                                     without re-running camera-tune)",
+                                    retained.display()
+                                );
+                            } else {
+                                eprintln!(
+                                    "[camera-tune] capture qualification was not saved; retained \
+                                     validated measurement evidence at {} (copy it to a new \
+                                     destination without re-running camera-tune)",
+                                    retained.display()
+                                );
+                            }
+                        }
+                        result = std::process::ExitCode::FAILURE;
+                    }
+                    Err(measurement_records::PublishError::StagedInvalid(error)) => {
+                        eprintln!(
+                            "[camera-tune] cannot publish measurement evidence to {raw}: {error}"
+                        );
+                        result = std::process::ExitCode::FAILURE;
+                    }
                 }
             }
         }

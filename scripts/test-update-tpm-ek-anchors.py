@@ -108,6 +108,47 @@ class SelfSignature(unittest.TestCase):
             broken[-5] ^= 0x01
             self.assertFalse(ANCHORS.self_signed(bytes(broken)))
 
+    def test_verify_ignores_system_ca_stores_and_rejects_unrelated_ca(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pki = Pki(tmp)
+            root, root_key = pki.root("Test Root")
+            child = pki.intermediate("Test CA", root, root_key)
+            unrelated_root, unrelated_key = pki.root("Unrelated Ambient Root")
+            unrelated_child = pki.intermediate("Unrelated CA", unrelated_root, unrelated_key)
+
+            # Place the unrelated CA in an ambient SSL_CERT_DIR store with its
+            # subject-hash link name; without -no-CApath OpenSSL would accept
+            # unrelated_child via SSL_CERT_DIR in both self_signed and signed_by.
+            ca_dir = Path(tmp) / "ambient-ca"
+            ca_dir.mkdir()
+            sub_hash = openssl(
+                "x509", "-inform", "DER", "-noout", "-subject_hash", data=unrelated_root
+            ).decode().strip()
+            (ca_dir / f"{sub_hash}.0").write_bytes(
+                openssl("x509", "-inform", "DER", data=unrelated_root)
+            )
+
+            verify_cmds = []
+            real_run = subprocess.run
+
+            def spy_run(cmd, *args, **kwargs):
+                if len(cmd) >= 2 and cmd[0] == "openssl" and cmd[1] == "verify":
+                    verify_cmds.append(list(cmd))
+                return real_run(cmd, *args, **kwargs)
+
+            with patch.dict(os.environ, {"SSL_CERT_DIR": str(ca_dir)}), patch.object(
+                ANCHORS.subprocess, "run", side_effect=spy_run
+            ):
+                self.assertTrue(ANCHORS.self_signed(root))
+                self.assertTrue(ANCHORS.signed_by(child, root))
+                self.assertFalse(ANCHORS.self_signed(unrelated_child))
+                self.assertFalse(ANCHORS.signed_by(unrelated_child, root))
+
+            self.assertEqual(len(verify_cmds), 4)
+            for cmd in verify_cmds:
+                self.assertIn("-no-CApath", cmd)
+                self.assertIn("-no-CAstore", cmd)
+
 
 class Refresh(unittest.TestCase):
     """A refresh against a temporary anchors directory."""

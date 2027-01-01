@@ -319,6 +319,70 @@ fn tpm_new_seals_go_under_the_da_exempt_key_once_it_is_persisted() {
     );
 }
 
+/// When `evict_control` fails in `load_or_create_srk` (here provoked by
+/// targeting a platform-hierarchy persistent handle `0x81800000` with
+/// `Provision::Owner`), the freshly derived transient SRK must be flushed
+/// before propagating the error so no transient handle slot leaks.
+#[test]
+#[ignore = "needs swtpm; scripts/with-swtpm.sh runs it anywhere"]
+fn tpm_load_or_create_srk_flushes_transient_when_evict_control_fails() {
+    let _g = crate::testenv::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    require_swtpm();
+
+    let dir = std::path::PathBuf::from(crate::test_tmp_dir("srk-evict-fail-flush"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let prev_handle = std::env::var_os("IRLUME_SRK_HANDLE");
+    let prev_state = std::env::var_os("IRLUME_STATE_DIR");
+    std::env::set_var("IRLUME_SRK_HANDLE", "0x81800000");
+    std::env::set_var("IRLUME_STATE_DIR", &dir);
+
+    let outcome = std::panic::catch_unwind(|| {
+        let mut ctx = open_context().expect("open swtpm context");
+        let before = loaded_handles(&mut ctx, TPM2_HR_TRANSIENT).expect("transient handles before");
+        let res = load_or_create_srk(&mut ctx, SrkMode::Initialize);
+        match res {
+            Err(Error::Tpm(ref msg)) => {
+                // `Esys_EvictControl` rejects a platform-range persistent handle
+                // (`0x81800000`) under the owner hierarchy with `TPM_RC_VALUE |
+                // TPM_RC_1` ("value was out of allowed range") or
+                // `TPM_RC_HIERARCHY` depending on TPM/TSS revision. Either way,
+                // the error originates from the TPM after `create_srk()` rather
+                // than from `persistent_srk_handle()` (`Error::Policy`).
+                let lower = msg.to_ascii_lowercase();
+                assert!(
+                    lower.contains("out of allowed range") || lower.contains("hierarchy"),
+                    "expected TPM refusal from evict_control, got: {msg}"
+                );
+            }
+            other => panic!(
+                "evict_control into platform persistent handle range must return TPM error, got: {other:?}"
+            ),
+        }
+        let after = loaded_handles(&mut ctx, TPM2_HR_TRANSIENT).expect("transient handles after");
+        assert_eq!(
+            after, before,
+            "failed evict_control must flush transient SRK instead of leaking a handle"
+        );
+    });
+
+    match prev_handle {
+        Some(v) => std::env::set_var("IRLUME_SRK_HANDLE", v),
+        None => std::env::remove_var("IRLUME_SRK_HANDLE"),
+    }
+    match prev_state {
+        Some(v) => std::env::set_var("IRLUME_STATE_DIR", v),
+        None => std::env::remove_var("IRLUME_STATE_DIR"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
+    }
+}
+
 /// ADR-0034 §3.3 on swtpm: a template key, a login password and a GNOME
 /// keyring token sealed before irlumed persisted the DA-exempt key move
 /// onto it at their move points (irlumed's start for the template key, a

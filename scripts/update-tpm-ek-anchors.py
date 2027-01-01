@@ -166,7 +166,7 @@ def self_signed(der):
         proc = subprocess.run(
             [
                 "openssl", "verify", "-auth_level", "0", "-no_check_time",
-                "-check_ss_sig", "-CAfile", path, path,
+                "-check_ss_sig", "-no-CApath", "-no-CAstore", "-CAfile", path, path,
             ],
             capture_output=True,
         )
@@ -193,7 +193,8 @@ def signed_by(child_der, parent_der):
         proc = subprocess.run(
             [
                 "openssl", "verify", "-auth_level", "0", "-no_check_time",
-                "-partial_chain", "-check_ss_sig", "-CAfile", parent, child,
+                "-partial_chain", "-check_ss_sig", "-no-CApath", "-no-CAstore",
+                "-CAfile", parent, child,
             ],
             capture_output=True,
         )

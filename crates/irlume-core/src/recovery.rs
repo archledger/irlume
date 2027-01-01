@@ -27,7 +27,7 @@
 //! ```
 
 use crate::crypto;
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use irlume_common::{Error, Result};
 use rand::Rng;
@@ -129,11 +129,16 @@ fn derive_key(
     require_supported_costs(m, t, p)?;
     let params = Params::new(m, t, p, Some(crypto::KEY_LEN))
         .map_err(|e| Error::Policy(format!("argon2 params: {e}")))?;
+    let block_count = params.block_count();
     let a2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut out = Zeroizing::new(vec![0u8; crypto::KEY_LEN]);
-    a2.hash_password_into(passphrase, salt, &mut out)
-        .map_err(|e| Error::Policy(format!("argon2 derive: {e}")))?;
+    // Protect the output allocation before Argon2 writes the derived key into it.
     irlume_common::memlock::lock_slice(&out);
+    // Supply a Zeroizing working matrix so Argon2's 19 MiB state is scrubbed on
+    // drop instead of returned unzeroized to the allocator.
+    let mut blocks = Zeroizing::new(vec![Block::new(); block_count]);
+    a2.hash_password_into_with_memory(passphrase, salt, &mut out, blocks.as_mut_slice())
+        .map_err(|e| Error::Policy(format!("argon2 derive: {e}")))?;
     Ok(out)
 }
 
@@ -329,5 +334,28 @@ mod tests {
                 Err(Error::Protocol(message)) if message.contains("unsupported recovery envelope version")
             ));
         }
+    }
+
+    #[test]
+    fn derive_key_matches_argon2_reference_and_blocks_zeroize() {
+        use zeroize::Zeroize as _;
+
+        let passphrase = b"correct horse battery staple";
+        let salt = b"0123456789abcdef";
+        let got = derive_key(passphrase, salt, M_COST, T_COST, P_COST).unwrap();
+
+        let params = Params::new(M_COST, T_COST, P_COST, Some(crypto::KEY_LEN)).unwrap();
+        let reference = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+        let mut expected = [0u8; crypto::KEY_LEN];
+        reference
+            .hash_password_into(passphrase, salt, &mut expected)
+            .unwrap();
+        assert_eq!(&*got, &expected);
+
+        let mut block = Block::new();
+        block.as_mut().fill(0xA5A5_5A5A_DEAD_BEEF);
+        assert!(block.as_ref().iter().all(|&w| w != 0));
+        block.zeroize();
+        assert!(block.as_ref().iter().all(|&w| w == 0));
     }
 }

@@ -1320,10 +1320,10 @@ fn seal_unseal_signed_pcr_roundtrip_real_hardware() {
     assert_eq!(&*unseal(&ladder).expect("unseal the ladder seal"), secret);
 }
 
-/// #1077: a prediction no policy session can replay (here PCR 18, which
-/// no selection carries, beside a firmware PCR) cannot seal, so the
-/// preflight must not exempt it. That is decided from the file, before
-/// any TPM is opened.
+/// #1077: a prediction referencing an unsupported DRTM PCR (17 to 22, which
+/// `pcr_slot` refuses, even beside firmware PCR 7) cannot seal and must not
+/// report as usable from `PcrlockJson::binding()`, `pcrlock_for_sealing()`,
+/// or `pcrlock_seals_here()`. Decided from the file before any TPM is opened.
 #[test]
 fn a_pcrlock_prediction_no_session_can_replay_does_not_seal() {
     let _g = crate::testenv::ENV_LOCK
@@ -1335,24 +1335,177 @@ fn a_pcrlock_prediction_no_session_can_replay_does_not_seal() {
     std::fs::create_dir_all(&dir).unwrap();
     let json = dir.join("pcrlock.json");
     let value = "ab".repeat(32);
-    std::fs::write(
-        &json,
-        format!(
-            r#"{{"pcrBank":"sha256","pcrValues":[{{"pcr":7,"values":["{value}"]}},{{"pcr":18,"values":["{value}"]}}],"nvIndex":27981881}}"#
-        ),
-    )
-    .unwrap();
     let previous = std::env::var_os("IRLUME_PCRLOCK_JSON");
     std::env::set_var("IRLUME_PCRLOCK_JSON", &json);
-    let usable = pcrlock_for_sealing();
-    let seals = pcrlock_seals_here();
+
+    let outcome = std::panic::catch_unwind(|| {
+        for drtm_pcr in 17u32..=22 {
+            std::fs::write(
+                &json,
+                format!(
+                    r#"{{"pcrBank":"sha256","pcrValues":[{{"pcr":7,"values":["{value}"]}},{{"pcr":{drtm_pcr},"values":["{value}"]}}],"nvIndex":27981881}}"#
+                ),
+            )
+            .unwrap();
+            let (usable, opened_for_sealing) = contexts_opened_during(pcrlock_for_sealing);
+            let (seals, opened_seals_here) = contexts_opened_during(pcrlock_seals_here);
+            assert_eq!(opened_for_sealing, 0, "PCR {drtm_pcr}");
+            assert_eq!(opened_seals_here, 0, "PCR {drtm_pcr}");
+            assert!(
+                usable.is_none(),
+                "unsupported DRTM PCR {drtm_pcr} must not report as usable for sealing"
+            );
+            assert!(
+                !seals.expect("decided without a TPM"),
+                "unsupported DRTM PCR {drtm_pcr} must not report pcrlock_seals_here"
+            );
+        }
+    });
+
     match previous {
         Some(value) => std::env::set_var("IRLUME_PCRLOCK_JSON", value),
         None => std::env::remove_var("IRLUME_PCRLOCK_JSON"),
     }
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(usable.is_some(), "the file reads as a firmware policy");
-    assert!(!seals.expect("decided without a TPM"));
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+/// `read_pcrlock_json()` reads through `envelope::read_bounded`: a FIFO with
+/// no writer fails immediately without blocking, a symlink is not followed,
+/// and a file larger than `MAX_PCRLOCK_JSON_BYTES` is refused before parsing.
+#[test]
+fn read_pcrlock_json_refuses_fifo_symlink_and_oversize_without_blocking() {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::time::Duration;
+
+    let _g = crate::testenv::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = std::path::PathBuf::from(crate::test_tmp_dir("pcrlock-bounded"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let previous = std::env::var_os("IRLUME_PCRLOCK_JSON");
+
+    let outcome = std::panic::catch_unwind(|| {
+        let valid = dir.join("valid.json");
+        let value = "ab".repeat(32);
+        std::fs::write(
+            &valid,
+            format!(
+                r#"{{"pcrBank":"sha256","pcrValues":[{{"pcr":7,"values":["{value}"]}}],"nvIndex":27981881}}"#
+            ),
+        )
+        .unwrap();
+
+        // Symlink to a valid prediction is refused (O_NOFOLLOW).
+        let link = dir.join("pcrlock-link.json");
+        std::os::unix::fs::symlink(&valid, &link).unwrap();
+        std::env::set_var("IRLUME_PCRLOCK_JSON", &link);
+        match read_pcrlock_json().map(|_| ()) {
+            Err(Error::Policy(msg)) => assert!(msg.contains("symbolic link"), "{msg}"),
+            other => panic!("expected Policy(symbolic link), got {other:?}"),
+        }
+
+        // File above MAX_PCRLOCK_JSON_BYTES is refused without allocating/parsing it.
+        let oversize = dir.join("oversize.json");
+        let file = std::fs::File::create(&oversize).unwrap();
+        file.set_len(MAX_PCRLOCK_JSON_BYTES + 1).unwrap();
+        drop(file);
+        std::env::set_var("IRLUME_PCRLOCK_JSON", &oversize);
+        match read_pcrlock_json().map(|_| ()) {
+            Err(Error::Policy(msg)) => assert!(msg.contains("larger than"), "{msg}"),
+            other => panic!("expected Policy(larger than), got {other:?}"),
+        }
+
+        // FIFO with no writer is refused immediately without blocking.
+        let fifo = dir.join("pcrlock.fifo");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path live across the call.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        std::env::set_var("IRLUME_PCRLOCK_JSON", &fifo);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(read_pcrlock_json().map(|_| ()));
+        });
+        let res = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("pcrlock FIFO read must not block");
+        handle
+            .join()
+            .expect("pcrlock reader thread must exit cleanly");
+        match res {
+            Err(Error::Policy(msg)) => assert!(msg.contains("not a regular file"), "{msg}"),
+            other => panic!("expected Policy(not a regular file), got {other:?}"),
+        }
+    });
+
+    match previous {
+        Some(value) => std::env::set_var("IRLUME_PCRLOCK_JSON", value),
+        None => std::env::remove_var("IRLUME_PCRLOCK_JSON"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+/// `unseal_authorized()` must load `tpm2-pcr-signature.json` before calling
+/// `open_context()`, so `/dev/tpm0` is never held across filesystem I/O.
+#[test]
+fn unseal_authorized_loads_signatures_before_opening_tpm() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let _g = crate::testenv::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _tpm = crate::testenv::NoTpm::set();
+    let dir = std::path::PathBuf::from(crate::test_tmp_dir("unseal-auth-preopen"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let previous = std::env::var_os("IRLUME_PCR_SIGNATURE");
+
+    let env: SealedEnvelope = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "policy": {"kind": "Authorized", "pubkey_pem": "", "policy_ref": ""},
+        "pcrs": [11],
+        "public": "",
+        "private": ""
+    }))
+    .expect("authorized envelope fixture");
+
+    let outcome = std::panic::catch_unwind(|| {
+        // Absent signature file fails before opening a TPM context.
+        std::env::set_var("IRLUME_PCR_SIGNATURE", dir.join("missing.json"));
+        let (res, opened) =
+            contexts_opened_during(|| unseal_authorized(&env, "", &[], SrkMode::ReadOnly));
+        assert_eq!(opened, 0, "TPM must not be opened before signature load");
+        assert!(matches!(res, Err(Error::Policy(_))), "got {res:?}");
+
+        // FIFO signature path fails immediately before opening a TPM context.
+        let fifo = dir.join("sig.fifo");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path live across the call.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        std::env::set_var("IRLUME_PCR_SIGNATURE", &fifo);
+        let (res, opened) =
+            contexts_opened_during(|| unseal_authorized(&env, "", &[], SrkMode::ReadOnly));
+        assert_eq!(opened, 0, "TPM must not be opened before signature load");
+        match res {
+            Err(Error::Io(msg)) => assert!(msg.contains("not a regular file"), "{msg}"),
+            other => panic!("expected Io(not a regular file), got {other:?}"),
+        }
+    });
+
+    match previous {
+        Some(value) => std::env::set_var("IRLUME_PCR_SIGNATURE", value),
+        None => std::env::remove_var("IRLUME_PCR_SIGNATURE"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
+    }
 }
 
 /// Only a pcrlock policy covering a firmware-measured PCR is sealed under

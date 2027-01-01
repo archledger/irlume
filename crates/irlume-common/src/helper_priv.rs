@@ -55,9 +55,11 @@ pub fn classify_enter_user(
 /// Keep secrets out of core dumps and out of reach of same-uid `ptrace` or
 /// `/proc/<pid>/mem` readers, whatever `fs.suid_dumpable` says.
 ///
-/// Call this at the top of `main` before reading secrets from stdin, and again
-/// immediately after [`enter_user`] in case the credential transition resets
-/// the dumpable flag under `fs.suid_dumpable`.
+/// Call this at the top of `main` before reading secrets from stdin.
+/// [`enter_user`] also calls it immediately after dropping privileges so the
+/// dumpable flag cannot remain reset across capability clearing or NSS lookups
+/// under `fs.suid_dumpable`; calling it again after [`enter_user`] is safe and
+/// idempotent.
 ///
 /// # Errors
 /// Returns an error if `prctl(PR_SET_DUMPABLE)` or `setrlimit(RLIMIT_CORE)`
@@ -173,7 +175,8 @@ pub fn lookup_user(user: &str, uid0_refusal: &str) -> Result<User, String> {
     })
 }
 
-/// Become the target user permanently, clear all Linux capability sets, and
+/// Become the target user permanently, immediately disable dumpability and
+/// core dumps via [`harden_process`], clear all Linux capability sets, and
 /// verify real/effective/saved/filesystem IDs, supplementary groups, and
 /// capabilities.
 ///
@@ -187,8 +190,9 @@ pub fn lookup_user(user: &str, uid0_refusal: &str) -> Result<User, String> {
 ///
 /// # Errors
 /// Returns an error if credentials are mixed or mismatched, dropping
-/// privileges fails, clearing capabilities fails, or post-drop verification
-/// detects any retained privilege or forbidden supplementary group.
+/// privileges fails, [`harden_process`] fails, clearing capabilities fails, or
+/// post-drop verification detects any retained privilege or forbidden
+/// supplementary group.
 pub fn enter_user(pw: &User) -> Result<(), String> {
     // SAFETY: `getuid`, `geteuid`, `getgid`, and `getegid` take no arguments,
     // read only this process's own IDs, and always succeed.
@@ -201,16 +205,45 @@ pub fn enter_user(pw: &User) -> Result<(), String> {
         )
     };
     let action = classify_enter_user(ruid, euid, rgid, egid, pw.uid, pw.gid);
+    enter_user_steps(
+        action,
+        || drop_privileges(pw),
+        harden_process,
+        clear_capabilities,
+        |group_check| verify_credentials_with_groups(pw, group_check),
+    )
+}
+
+fn enter_user_steps<DropFn, HardenFn, ClearCapsFn, VerifyFn>(
+    action: EnterUserAction,
+    drop_privs: DropFn,
+    harden: HardenFn,
+    clear_caps: ClearCapsFn,
+    verify_creds: VerifyFn,
+) -> Result<(), String>
+where
+    DropFn: FnOnce() -> Result<(), String>,
+    HardenFn: FnOnce() -> Result<(), String>,
+    ClearCapsFn: FnOnce() -> Result<(), String>,
+    VerifyFn: FnOnce(GroupCheck) -> Result<(), String>,
+{
     let group_check = match action {
         EnterUserAction::DropPrivileges => {
-            drop_privileges(pw)?;
+            drop_privs()?;
+            // Disable dumpability immediately after setuid/setgid, before
+            // clearing capabilities or running NSS `getgrouplist()`, closing
+            // the `fs.suid_dumpable=1` exposure window across NSS lookup.
+            harden()?;
             GroupCheck::ExactNss
         }
-        EnterUserAction::AlreadyTarget => GroupCheck::NoUnexpectedRootGroup,
+        EnterUserAction::AlreadyTarget => {
+            harden()?;
+            GroupCheck::NoUnexpectedRootGroup
+        }
         EnterUserAction::Reject => return Err("mixed or wrong credentials".into()),
     };
-    clear_capabilities()?;
-    verify_credentials_with_groups(pw, group_check)
+    clear_caps()?;
+    verify_creds(group_check)
 }
 
 /// Become the target user permanently: supplementary groups and gid before uid.
@@ -1212,5 +1245,249 @@ mod tests {
         let err = check_group_lists(&[1000, 0], &[1000, 44], GroupCheck::NoUnexpectedRootGroup)
             .expect_err("unexpected gid 0 must be rejected");
         assert!(err.contains("root supplementary group"), "{err}");
+    }
+
+    #[test]
+    fn enter_user_steps_hardens_immediately_after_drop_before_caps_and_verify() {
+        use std::cell::RefCell;
+
+        let trace = RefCell::new(Vec::new());
+        enter_user_steps(
+            EnterUserAction::DropPrivileges,
+            || {
+                trace.borrow_mut().push("drop");
+                Ok(())
+            },
+            || {
+                trace.borrow_mut().push("harden");
+                Ok(())
+            },
+            || {
+                trace.borrow_mut().push("clear_caps");
+                Ok(())
+            },
+            |mode| {
+                assert_eq!(mode, GroupCheck::ExactNss);
+                trace.borrow_mut().push("verify");
+                Ok(())
+            },
+        )
+        .expect("drop sequence succeeds");
+        assert_eq!(
+            trace.into_inner(),
+            vec!["drop", "harden", "clear_caps", "verify"]
+        );
+
+        // Failure in harden_process stops before capability clearing and NSS verification.
+        let halted = RefCell::new(Vec::new());
+        let err = enter_user_steps(
+            EnterUserAction::DropPrivileges,
+            || {
+                halted.borrow_mut().push("drop");
+                Ok(())
+            },
+            || {
+                halted.borrow_mut().push("harden");
+                Err("prctl failed".into())
+            },
+            || {
+                halted.borrow_mut().push("clear_caps");
+                Ok(())
+            },
+            |_| {
+                halted.borrow_mut().push("verify");
+                Ok(())
+            },
+        )
+        .expect_err("harden failure must propagate");
+        assert_eq!(err, "prctl failed");
+        assert_eq!(halted.into_inner(), vec!["drop", "harden"]);
+
+        // Self-mode also hardens before clearing capabilities and verifying credentials.
+        let self_trace = RefCell::new(Vec::new());
+        enter_user_steps(
+            EnterUserAction::AlreadyTarget,
+            || {
+                self_trace.borrow_mut().push("drop");
+                Ok(())
+            },
+            || {
+                self_trace.borrow_mut().push("harden");
+                Ok(())
+            },
+            || {
+                self_trace.borrow_mut().push("clear_caps");
+                Ok(())
+            },
+            |mode| {
+                assert_eq!(mode, GroupCheck::NoUnexpectedRootGroup);
+                self_trace.borrow_mut().push("verify");
+                Ok(())
+            },
+        )
+        .expect("already-target sequence succeeds");
+        assert_eq!(
+            self_trace.into_inner(),
+            vec!["harden", "clear_caps", "verify"]
+        );
+
+        // Reject stops before running any step.
+        let rejected_trace = RefCell::new(Vec::new());
+        assert!(enter_user_steps(
+            EnterUserAction::Reject,
+            || {
+                rejected_trace.borrow_mut().push("drop");
+                Ok(())
+            },
+            || {
+                rejected_trace.borrow_mut().push("harden");
+                Ok(())
+            },
+            || {
+                rejected_trace.borrow_mut().push("clear_caps");
+                Ok(())
+            },
+            |_| {
+                rejected_trace.borrow_mut().push("verify");
+                Ok(())
+            },
+        )
+        .is_err());
+        assert!(rejected_trace.into_inner().is_empty());
+    }
+
+    #[test]
+    fn enter_user_disables_dumpable_in_child() {
+        const ENV_KEY: &str = "IRLUME_TEST_HELPER_PRIV_ENTER_USER_DUMPABLE";
+        if std::env::var_os(ENV_KEY).is_some() {
+            // SAFETY: `getuid` reads only this process's own uid.
+            let uid = unsafe { libc::getuid() };
+            if uid == 0 {
+                println!("helper-priv-enter-user-skipped-root");
+                return;
+            }
+            // Resolve the current user via getpwuid_r.
+            // SAFETY: `libc::passwd` is C POD initialized by `getpwuid_r`.
+            let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+            let mut result: *mut libc::passwd = std::ptr::null_mut();
+            let mut buf = vec![0u8; 4096];
+            loop {
+                // SAFETY: `pwd`, `result`, and `buf` are valid writable buffers.
+                let rc = unsafe {
+                    libc::getpwuid_r(
+                        uid,
+                        &mut pwd,
+                        buf.as_mut_ptr().cast::<libc::c_char>(),
+                        buf.len(),
+                        &mut result,
+                    )
+                };
+                if rc == libc::EINTR {
+                    continue;
+                }
+                if rc == libc::ERANGE {
+                    assert!(
+                        buf.len() < 1024 * 1024,
+                        "getpwuid_r ERANGE buffer exceeded 1 MiB cap"
+                    );
+                    buf.resize(buf.len() * 2, 0);
+                    continue;
+                }
+                assert_eq!(rc, 0, "getpwuid_r failed: {rc}");
+                assert!(!result.is_null(), "current uid {uid} not found");
+                assert!(!pwd.pw_name.is_null(), "current uid {uid} has null pw_name");
+                break;
+            }
+            // SAFETY: `pwd.pw_name` is NUL-terminated inside `buf`.
+            let name = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }
+                .to_str()
+                .expect("UTF-8 username")
+                .to_owned();
+            let current = lookup_user(&name, "uid 0").expect("lookup current user");
+
+            // Start with dumpable=1 to verify `enter_user` explicitly clears it.
+            // SAFETY: `PR_SET_DUMPABLE` takes scalar arguments for this process.
+            let set_rc = unsafe {
+                libc::prctl(
+                    libc::PR_SET_DUMPABLE,
+                    1 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                )
+            };
+            assert_eq!(set_rc, 0);
+            // SAFETY: `PR_GET_DUMPABLE` reads only this process's own flag.
+            let before = unsafe {
+                libc::prctl(
+                    libc::PR_GET_DUMPABLE,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                )
+            };
+            assert_eq!(before, 1);
+
+            enter_user(&current).expect("enter_user");
+
+            // SAFETY: `PR_GET_DUMPABLE` reads only this process's own flag.
+            let dumpable = unsafe {
+                libc::prctl(
+                    libc::PR_GET_DUMPABLE,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                )
+            };
+            assert_eq!(dumpable, 0, "enter_user must disable PR_GET_DUMPABLE");
+            let mut rlim = libc::rlimit {
+                rlim_cur: 1,
+                rlim_max: 1,
+            };
+            // SAFETY: `rlim` is a valid writable `libc::rlimit` struct.
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut rlim) }, 0);
+            assert_eq!(rlim.rlim_cur, 0, "enter_user must zero RLIMIT_CORE soft");
+            assert_eq!(rlim.rlim_max, 0, "enter_user must zero RLIMIT_CORE hard");
+
+            // A follow-up `harden_process()` (as callers keep) must remain idempotent.
+            harden_process().expect("follow-up harden_process");
+            // SAFETY: `PR_GET_DUMPABLE` reads only this process's own flag.
+            let dumpable_after = unsafe {
+                libc::prctl(
+                    libc::PR_GET_DUMPABLE,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                )
+            };
+            assert_eq!(dumpable_after, 0);
+            println!("helper-priv-enter-user-passed");
+            return;
+        }
+        let exe = std::env::current_exe().expect("current test binary");
+        let out = std::process::Command::new(&exe)
+            .args([
+                "helper_priv::tests::enter_user_disables_dumpable_in_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(ENV_KEY, "1")
+            .output()
+            .expect("spawn child test");
+        assert!(
+            out.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("helper-priv-enter-user-passed")
+                || stdout.contains("helper-priv-enter-user-skipped-root"),
+            "unexpected child output: {stdout}"
+        );
     }
 }

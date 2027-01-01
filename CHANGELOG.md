@@ -182,6 +182,22 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden TPM, keyring helper, and recovery-crypto internals: enable the
+  `zeroize` feature on `sha2`, `aes`, `cfb-mode`, `hmac`, `aes-gcm`, and `argon2`, lock
+  key buffers with `memlock::lock_slice` before writing secret bytes in
+  `crypto::generate_key` and `recovery::derive_key`, and pass a
+  `Zeroizing<Vec<argon2::Block>>` working buffer to
+  `Argon2::hash_password_into_with_memory`; call `harden_process()` inside
+  `helper_priv::enter_user()` immediately after `drop_privileges()` before
+  capability clearing and NSS `getgrouplist()` verification; flush the
+  transient SRK unconditionally when `evict_control` fails in
+  `load_or_create_srk`; pass `-no-CApath` and `-no-CAstore` to `openssl verify`
+  in `scripts/update-tpm-ek-anchors.py`; read `pcrlock.json` through
+  `envelope::read_bounded` (16 MiB cap) and `tpm2-pcr-signature.json` via a
+  bounded non-blocking regular-file reader (1 MiB cap, preserving symlinks),
+  and load signatures before `open_context()` in `unseal_authorized()`; and
+  reject unsupported DRTM PCRs 17 to 22 in `PcrlockJson::binding()`.
+
 - Harden PAM helper hand-off, secret IPC serialization, and daemon keyring/retry
   account pinning: replace `Stdio::piped()` stdin in `pam_irlume`'s GNOME
   keyring and KDE wallet helper launchers with `UnixStream::pair()` written via

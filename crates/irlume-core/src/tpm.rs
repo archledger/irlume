@@ -2196,16 +2196,15 @@ fn load_or_create_srk(ctx: &mut Context, mode: SrkMode) -> Result<(KeyHandle, bo
          storage root key (a few seconds on slow TPMs)"
         );
         let transient = create_srk(ctx)?;
-        let persisted = ctx
-            .execute_with_nullauth_session(|ctx| {
-                ctx.evict_control(
-                    Provision::Owner,
-                    transient.into(),
-                    Persistent::Persistent(persistent),
-                )
-            })
-            .map_err(tpm_err)?;
+        let persisted = ctx.execute_with_nullauth_session(|ctx| {
+            ctx.evict_control(
+                Provision::Owner,
+                transient.into(),
+                Persistent::Persistent(persistent),
+            )
+        });
         let _ = ctx.flush_context(transient.into());
+        let persisted = persisted.map_err(tpm_err)?;
         ctx.tr_set_auth(persisted, Auth::default())
             .map_err(tpm_err)?;
         Ok((KeyHandle::from(ESYS_TR::from(persisted)), true))
@@ -2972,6 +2971,10 @@ fn unseal_authorized(
     policy_ref: &[u8],
     mode: SrkMode,
 ) -> Result<Zeroizing<Vec<u8>>> {
+    // Load and parse signed-PCR policy artifacts before opening the TPM so
+    // `/dev/tpm0` is never held across filesystem I/O (matching
+    // `unseal_pcrlock` and `diagnose_pcrs`).
+    let sigs = crate::pcrsig::load_signatures(crate::pcrsig::DEFAULT_BANK)?;
     let mut ctx = open_context()?;
 
     with_envelope_parent(&mut ctx, env, mode, |ctx, srk| {
@@ -2986,7 +2989,6 @@ fn unseal_authorized(
             let approved = ctx.policy_get_digest(policy_session).map_err(tpm_err)?;
 
             // 2. Find candidate signatures for exactly this PCR set + policy digest.
-            let sigs = crate::pcrsig::load_signatures(crate::pcrsig::DEFAULT_BANK)?;
             let candidates: Vec<_> =
                 crate::pcrsig::all_for_policy(&sigs, &env.pcrs, approved.value()).collect();
             if candidates.is_empty() {
@@ -3269,6 +3271,11 @@ fn verify_authorized_signature(key: &rsa::PublicKey, digest: &Digest, sig: &[u8]
 /// systemd's pcrlock prediction, read from `/var/lib/systemd/pcrlock.json`.
 const PCRLOCK_JSON: &str = "/var/lib/systemd/pcrlock.json";
 
+/// Upper bound on `pcrlock.json` (16 MiB): covers 32,768-branch nested
+/// PolicyOR predictions while keeping FIFOs, devices, or oversized files from
+/// hanging or exhausting memory in `irlumed`.
+const MAX_PCRLOCK_JSON_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Maximum digests accepted by a single `TPM2_PolicyOR` command
 /// (`TPM2_POLICY_OR_MAX_BRANCHES` in systemd).
 const POLICY_OR_MAX_BRANCHES: usize = 8;
@@ -3436,6 +3443,7 @@ impl PcrlockJson {
         // describe a usable systemd super-PCR policy.
         let mut seen = [false; 24];
         for entry in &self.pcr_values {
+            pcr_slot(entry.pcr).ok()?;
             let selected = seen.get_mut(entry.pcr as usize)?;
             if *selected || !policy_or_branches_supported(entry.values.len()) {
                 return None;
@@ -3461,11 +3469,12 @@ fn read_pcrlock_json() -> Result<PcrlockJson> {
     // IRLUME_PCRLOCK_JSON redirects the prediction file, like the other
     // sandbox overrides; tests provision a TPM and point this at a fixture.
     let path = std::env::var("IRLUME_PCRLOCK_JSON").unwrap_or_else(|_| PCRLOCK_JSON.to_string());
-    let raw = std::fs::read(&path).map_err(|e| {
-        Error::Policy(format!(
-            "cannot read {path}: {e} (run `systemd-pcrlock make-policy` first)"
-        ))
-    })?;
+    let raw = crate::envelope::read_bounded(std::path::Path::new(&path), MAX_PCRLOCK_JSON_BYTES)
+        .map_err(|e| {
+            Error::Policy(format!(
+                "cannot read {path}: {e} (run `systemd-pcrlock make-policy` first)"
+            ))
+        })?;
     parse_pcrlock_json(&raw, &path)
 }
 

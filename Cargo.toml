@@ -72,7 +72,7 @@ zeroize    = { version = "1", features = ["derive"] }
 subtle     = "2.6"
 tss-esapi  = "7.5"      # TPM 2.0 seal/unseal of the keyring secret
 base64     = { version = "0.23", default-features = false, features = ["std"] }  # envelope blob encoding
-sha2       = "0.11"     # PolicyAuthorize digest math (signed-PCR path)
+sha2       = { version = "0.11", features = ["zeroize"] }     # PolicyAuthorize digest math (signed-PCR path)
 # Reads pacman's gzip-compressed per-package mtree, the record a shared PAM
 # stack is compared with (backend admission). The pure-Rust backend only.
 flate2     = { version = "1.1", default-features = false, features = ["rust_backend"] }
@@ -93,11 +93,11 @@ p521       = { version = "0.14", default-features = false, features = ["ecdsa", 
 # credential, HMAC-based KDFa. aes and hmac are already in the tree.
 # MSRV hold: aes 0.9.3 needs Rust 1.89 and resolver 2 picks the newest 0.9.x, so
 # cap it here as well as in .github/dependabot.yml. Drop both at MSRV 1.89.
-aes        = ">=0.9, <0.9.3"
-cfb-mode   = "0.9"
-hmac       = "0.13"
-aes-gcm    = "0.11"     # AES-256-GCM for template-at-rest encryption
-argon2     = "0.6"      # Argon2id KDF for the recovery passphrase
+aes        = { version = ">=0.9, <0.9.3", features = ["zeroize"] }
+cfb-mode   = { version = "0.9", features = ["zeroize"] }
+hmac       = { version = "0.13", features = ["zeroize"] }
+aes-gcm    = { version = "0.11", features = ["zeroize"] }     # AES-256-GCM for template-at-rest encryption
+argon2     = { version = "0.6", features = ["zeroize"] }      # Argon2id KDF for the recovery passphrase
 pbkdf2     = { version = "0.13", default-features = false, features = ["hmac"] }  # PBKDF2-HMAC-SHA512: the KDE wallet key ksecretd expects
 rand       = "0.10"      # CSPRNG for template keys, nonces, recovery salts
 libc       = "0.2"      # mlock/madvise (memlock), NSS getpwnam_r, SO_PEERCRED

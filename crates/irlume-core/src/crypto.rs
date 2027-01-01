@@ -25,8 +25,10 @@ const TAG_LEN: usize = 16;
 /// A fresh random 256-bit key, zeroized on drop.
 pub fn generate_key() -> Zeroizing<Vec<u8>> {
     let mut key = Zeroizing::new(vec![0u8; KEY_LEN]);
-    rand::rng().fill_bytes(&mut key);
+    // Protect the allocation before writing random key material into it;
+    // locking only afterwards would leave the key pages unprotected during fill.
     irlume_common::memlock::lock_slice(&key);
+    rand::rng().fill_bytes(&mut key);
     key
 }
 
@@ -168,5 +170,22 @@ mod tests {
         let key = generate_key();
         let enc = encrypt(&key, b"x").unwrap();
         assert_eq!(enc.len(), NONCE_LEN + 1 + TAG_LEN);
+    }
+
+    #[test]
+    fn crypto_crates_enable_zeroize_on_drop() {
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        fn assert_zeroize<T: zeroize::Zeroize>() {}
+
+        assert_zeroize_on_drop::<aes::Aes128>();
+        assert_zeroize_on_drop::<aes::Aes256>();
+        assert_zeroize_on_drop::<Aes256Gcm>();
+        assert_zeroize_on_drop::<cfb_mode::Encryptor<aes::Aes128>>();
+        assert_zeroize_on_drop::<cfb_mode::Encryptor<aes::Aes256>>();
+        assert_zeroize_on_drop::<sha2::Sha256>();
+        assert_zeroize_on_drop::<sha2::Sha384>();
+        assert_zeroize_on_drop::<sha2::Sha512>();
+        assert_zeroize_on_drop::<hmac::digest::CtOutput<hmac::Hmac<sha2::Sha256>>>();
+        assert_zeroize::<argon2::Block>();
     }
 }

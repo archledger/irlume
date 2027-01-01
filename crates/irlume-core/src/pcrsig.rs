@@ -41,6 +41,11 @@ const SEARCH_DIRS: [&str; 3] = ["/etc/systemd", "/run/systemd", "/usr/lib/system
 const SIGNATURE_FILE: &str = "tpm2-pcr-signature.json";
 const PUBKEY_FILE: &str = "tpm2-pcr-public-key.pem";
 
+/// Upper bound on `tpm2-pcr-signature.json` (1 MiB): covers UKI boot-phase
+/// signatures with wide headroom while preventing a FIFO, special file, or
+/// oversized file from hanging or exhausting memory in `irlumed`.
+const MAX_SIGNATURE_FILE_BYTES: u64 = 1024 * 1024;
+
 /// One authorized PCR policy + its signature, for a single PCR-state/phase.
 #[derive(Debug, Clone)]
 pub struct PcrSignature {
@@ -102,12 +107,44 @@ pub fn load_pubkey_pem() -> Result<String> {
     std::fs::read_to_string(&path).map_err(|e| Error::Io(e.to_string()))
 }
 
+/// Read a regular file (following legitimate symlinks such as NixOS `/etc`
+/// links into `/nix/store`) without blocking on FIFOs or device nodes and
+/// capped at `max` bytes.
+fn read_bounded_regular_file(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error as IoError, ErrorKind, Read as _};
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let too_large = || IoError::new(ErrorKind::FileTooLarge, format!("larger than {max} bytes"));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(IoError::new(ErrorKind::InvalidInput, "not a regular file"));
+    }
+    if meta.len() > max {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    // Enforce the cap even if the file grows after `fstat` or reports size 0.
+    (&file)
+        .take(max.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
 /// Parse all signatures for `bank` from the discovered signature file.
 #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
 pub fn load_signatures(bank: &str) -> Result<Vec<PcrSignature>> {
     let path = discover_signature_path()
         .ok_or_else(|| Error::Policy("no TPM2 PCR signature file found".into()))?;
-    let text = std::fs::read_to_string(&path).map_err(|e| Error::Io(e.to_string()))?;
+    let bytes = read_bounded_regular_file(&path, MAX_SIGNATURE_FILE_BYTES)
+        .map_err(|e| Error::Io(e.to_string()))?;
+    let text = String::from_utf8(bytes).map_err(|e| Error::Io(e.to_string()))?;
     parse_signatures(&text, bank)
 }
 
@@ -417,5 +454,82 @@ mod tests {
 
         clear_pcr_env();
         let _ = std::fs::remove_file(&sig);
+    }
+
+    #[test]
+    fn load_signatures_follows_symlink_and_refuses_fifo_dir_and_oversize() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::time::Duration;
+
+        let _g = crate::testenv::ENV_LOCK.lock().unwrap();
+        clear_pcr_env();
+        let dir = unique_tmp("bounded-sig-dir");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Legitimate symlink to a regular file (e.g. NixOS `/etc` -> `/nix/store`) works.
+        let target = dir.join("real-sig.json");
+        std::fs::write(&target, FIXTURE).unwrap();
+        let link = dir.join("symlink-sig.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        std::env::set_var("IRLUME_PCR_SIGNATURE", &link);
+        let sigs = load_signatures("sha256").expect("symlink to regular file must load");
+        assert_eq!(sigs.len(), 2);
+
+        // A directory is refused as not a regular file.
+        std::env::set_var("IRLUME_PCR_SIGNATURE", &dir);
+        match load_signatures("sha256") {
+            Err(Error::Io(msg)) => assert!(msg.contains("not a regular file"), "{msg}"),
+            other => panic!("expected Io(not a regular file) for dir, got {other:?}"),
+        }
+
+        // Exact boundary check on read_bounded_regular_file (accepts max, refuses max + 1).
+        let exact = dir.join("exact.json");
+        std::fs::write(&exact, b"0123456789abcdef").unwrap();
+        assert_eq!(read_bounded_regular_file(&exact, 16).unwrap().len(), 16);
+        let err = read_bounded_regular_file(&exact, 15).unwrap_err();
+        assert!(err.to_string().contains("larger than"), "{err}");
+
+        // A signature file exceeding MAX_SIGNATURE_FILE_BYTES is refused without OOM.
+        let oversize = dir.join("oversize.json");
+        let file = std::fs::File::create(&oversize).unwrap();
+        file.set_len(MAX_SIGNATURE_FILE_BYTES + 1).unwrap();
+        drop(file);
+        std::env::set_var("IRLUME_PCR_SIGNATURE", &oversize);
+        match load_signatures("sha256") {
+            Err(Error::Io(msg)) => assert!(msg.contains("larger than"), "{msg}"),
+            other => panic!("expected Io(larger than) for oversize file, got {other:?}"),
+        }
+
+        // A FIFO with no writer (directly or via symlink) is refused without blocking.
+        let fifo = dir.join("sig.fifo");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path live across the call.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let fifo_link = dir.join("sig-fifo-link.json");
+        std::os::unix::fs::symlink(&fifo, &fifo_link).unwrap();
+
+        for probe in [&fifo, &fifo_link] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let path = probe.clone();
+            let handle = std::thread::spawn(move || {
+                let _ = tx.send(read_bounded_regular_file(&path, MAX_SIGNATURE_FILE_BYTES));
+            });
+            let res = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("FIFO read must not block");
+            handle.join().expect("reader thread must exit cleanly");
+            let err = res.expect_err("FIFO must be refused");
+            assert!(err.to_string().contains("not a regular file"), "{err}");
+        }
+
+        std::env::set_var("IRLUME_PCR_SIGNATURE", &fifo);
+        match load_signatures("sha256") {
+            Err(Error::Io(msg)) => assert!(msg.contains("not a regular file"), "{msg}"),
+            other => panic!("expected Io(not a regular file) for FIFO, got {other:?}"),
+        }
+
+        clear_pcr_env();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

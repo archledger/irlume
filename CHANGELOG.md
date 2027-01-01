@@ -170,8 +170,10 @@ All notable changes to irlume are documented here. This project adheres to
 
 - Harden runtime greeter and lock-screen authentication paths: check calling
   process logind session locality for `ServiceKind::ScreenUnlock` in
-  `pam_irlume::is_remote_session` so remote graphical sessions cannot be
-  unlocked by the physical camera; replace unbounded `loginctl` subprocesses
+  `pam_irlume::is_remote_session` so logind-remote graphical sessions cannot be
+  unlocked by the physical camera (remote control attached to the physical
+  desktop session remains indistinguishable from local input; see
+  `docs/security/THREAT_MODEL.md`); replace unbounded `loginctl` subprocesses
   and `/run/user/<uid>` fallback in `user_has_live_session` with a shared,
   zero-subprocess, `O_NOFOLLOW`-hardened `/run/systemd/sessions` regular-file
   reader shared with `irlume-daemon`, carry an optional daemon-resolved
@@ -185,8 +187,9 @@ All notable changes to irlume are documented here. This project adheres to
   before worker/TPM prep and keeping prep errors or cancellations charged) and
   explicitly releasing only that pending reservation via
   `FaceAttempt::release_reservation()` on automatic-camera pre-camera
-  route/policy admission refusals so unthrottled refusals never burn retry
-  budget or break `unseal -> verify` fallback; allow non-root `Class::Auth`
+  route/policy admission refusals so unthrottled refusals do not burn retry
+  budget or break `unseal -> verify` fallback when release succeeds (if
+  pre-publish release fails, the recorded charge remains); allow non-root `Class::Auth`
   lock screens to preempt `ActiveWork::Background` camera classification in
   `arbiter`; and add backward-compatible opt-in `structured_errors`
   (`Response::UnsealDenied`) so armed greeters display numbers-free usability

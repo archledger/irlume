@@ -162,11 +162,16 @@ asked about.
   "enrollment": { "known": true, "profiles": 1, "scans": 10 },
   "templates": "encrypted",
   "keyring": { "known": true, "armed": true, "policy": "…" },
-  "recovery": { "known": true, "passphrase_set": true, "key_present": true },
-  "camera": { "known": true, "rgb": true, "ir": true },
+  "recovery": {
+    "known": true,
+    "passphrase_set": true,
+    "key_present": true,
+    "tpm_present": true,
+    "recovery_setup_available": true
+  },
+  "camera": { "known": true, "capture_blocked": false, "rgb": true, "ir": true },
   "fingerprint": false,
-  "fingerprint_known": true,
-  "recognizer": { "known": true, "device": "cpu", "reason": "…", "selection": "auto" }
+  "fingerprint_known": true
 }
 ```
 

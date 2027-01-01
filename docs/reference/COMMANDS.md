@@ -4,7 +4,7 @@ Every irlume command on one page. `irlume help` prints the short synopsis in the
 
 ## Global conventions
 
-- **Account scope:** Commands act on the current user by default. `--user U` targets another account (requires root).
+- **Account scope:** Commands act on the current user by default (under `sudo`, the invoking `$SUDO_USER` is preferred over `root`). `--user U` targets another account (requires root).
 - **Short flags:** `-h` = `--help`; `update -n` = `--check`; `uninstall -y` = `--yes`.
 - **Exit codes & confirmations:** `irlume doctor --check` returns `1` for warnings or `2` for failures. `irlume fingerprint reset --yes` skips the reset confirmation.
 - **Privileges:** Commands modifying PAM wiring, SELinux, camera config, or daemon settings require `sudo` (marked in the tables below).
@@ -115,21 +115,25 @@ Coverage lines printed by `irlume enroll`, `irlume enroll --improve`, `irlume pr
 
 | Command | Sudo | What it does |
 |---|---|---|
-| `irlume login <status\|enable\|disable\|reconcile> [--with-sudo] [--with-polkit] [--apply] [--force] [--adjust-jumps]` | yes | Manage PAM wiring for greeter and lock screen (`--with-sudo` adds `sudo`, `--with-polkit` adds `polkit-1`; see [APP-INTEGRATION.md](../user/APP-INTEGRATION.md)). Dry-run by default without `--apply`. `reconcile` reapplies wiring after distro PAM updates. `--force` rebuilds admin-edited vendor copies (preview lists them; backs up to `<file>.pre-irlume` and refuses if a differing `.pre-irlume` already exists) or bypasses the GNOME token disable guard. `--adjust-jumps` safely recalculates custom bracketed PAM jumps on `enable`/`disable`. Exits `1` if requested opt-in services cannot wire or if a file is kept due to unsupported PAM syntax or unsafe jumps. Keeps face/fingerprint off LightDM while XDMCP/VNC is active (leaving only the keyring hand-off). `login status --json` uses [Machine API](MACHINE-API.md). Refuses `enable`/`disable` on NixOS (see [PAM-WIRING.md](PAM-WIRING.md), [NIXOS.md](../user/NIXOS.md)). |
+| `irlume login status [--json]` | no | Show detected login manager, SELinux module state, and PAM wiring/trigger status for every known surface (unreadable or non-UTF-8 files are reported explicitly; works on NixOS to report module-managed status). `--json` uses [Machine API](MACHINE-API.md). |
+| `irlume login <enable\|disable> [--with-sudo] [--with-polkit] [--force] [--adjust-jumps]` | no (sudo if PAM files are unreadable) | Dry-run preview of greeter and lock-screen PAM changes (`--with-sudo` adds `sudo`, `--with-polkit` adds `polkit-1`; see [APP-INTEGRATION.md](../user/APP-INTEGRATION.md)); writes nothing and takes no PAM lock. Lists admin-edited vendor copies that `--force` would rebuild, previews `--adjust-jumps` numeric-jump recalculations, and keeps face/fingerprint off LightDM while XDMCP/VNC is active (leaving only the keyring hand-off). Refuses on NixOS (exit `1`; see [NIXOS.md](../user/NIXOS.md)). |
+| `sudo irlume login <enable\|disable> --apply [--with-sudo] [--with-polkit] [--force] [--adjust-jumps]` | yes | Apply PAM wiring or removal under the PAM lock (`--force` rebuilds admin-edited vendor copies with `<file>.pre-irlume` backups, refusing if a differing `.pre-irlume` exists, or bypasses the GNOME token disable guard; `--adjust-jumps` safely recalculates custom bracketed PAM jumps). Exits `1` if requested opt-in services cannot wire or if a file is kept due to unsupported PAM syntax or unsafe jumps. Refuses on NixOS (exit `1`; see [PAM-WIRING.md](PAM-WIRING.md), [NIXOS.md](../user/NIXOS.md)). |
+| `sudo irlume login reconcile` | yes | Apply PAM maintenance immediately (no `--apply` flag; not a dry run) under the PAM lock, as invoked by `irlume-reconcile.service`: removes blocked LightDM remote-seat auth lines first, then adopts or reapplies recorded wiring and maintains vendor overrides after distro PAM updates. On NixOS, prints a notice and exits `0` without changing PAM ([PAM-WIRING.md](PAM-WIRING.md#reconcile-units), [NIXOS.md](../user/NIXOS.md)). |
 | `irlume logs [-f] [--since T]` | sometimes | Unified face-auth journal view (daemon, PAM, keyring); `-f` follows live, `--since "10 min ago"` widens the window. |
 | `irlume support-report [--output FILE.txt] [--since 10m] [--probe] [--json]` | only for `--probe` | Write a mode-`0600`, no-replace, share-safe diagnostic report (read-only by default; `--probe` performs one bounded capture). Prints the path (`~/...` inside home when non-root) and reporting instructions. `--json` (accepting `--since DURATION` or `--since=DURATION`, and `--contract 1`) emits the same object to stdout (`support-report-json` capability; redirect to a new file under `umask 077` if saving; cannot combine with `--output` or `--probe`). |
-| `sudo irlume trace [record] [--duration 60s] [--output FILE.jsonl]` | yes | Record one root-authorized, non-persistent typed diagnostic stream (default `60s`; cap `5m`, 50,000 events, 16 MiB; one subscriber; no frames, embeddings, credentials, identities, or raw emitter payloads; publishes final file only on clean terminal record). |
-| `irlume trace summary FILE.jsonl [--output FILE.txt]` | no | Validate a complete trace offline (schemas 1 through 8) and render a structurally share-safe per-operation summary: capture schedule, stream contracts, rate establishment (including parked startup buffers), segmented delivered rates and drops, per-stage timings (including ADR-0048 Face-AE ROI settle), emitter outcomes, IR Face-AE ROI outcomes, detection counts, refusal categories, and fixed categorical IR washout prose, with zero decision scores, thresholds, metric names, verdicts, or raw operation IDs. |
-| `irlume trace explain FILE.jsonl [--output FILE.txt]` | no | Validate a complete trace offline and render its full privileged per-operation timeline (contains exact liveness and match scores; inspect locally and do not paste publicly). Malformed, oversized, sequence-gapped, or truncated traces are refused. |
-| `irlume trace analyze FILE.jsonl [--output FILE.txt]` | no | Validate a complete trace offline and render per-operation timing envelopes: stage interval union (nested stages never double-count), span, named residual gaps, sequential-capture envelope, and `Finalization` stage pairing (`#856`). |
-| `irlume logs debug <on\|off>` | yes | Legacy persistent journal tracing. Prefer bounded `irlume trace` so `irlumed` is not restarted and debug logging cannot stay enabled. |
+| `sudo irlume trace [record] [--duration 60s] [--output FILE.jsonl]` | yes | Record one root-authorized, non-persistent typed diagnostic stream at schema 9 (default `60s`; cap `5m`, 50,000 events, 16 MiB; one subscriber; no frames, embeddings, credentials, identities, or raw emitter payloads; publishes final file only on clean terminal record). Requires a matching daemon (`v0.21.0` daemons accept at most schema 8 and refuse schema 9 without retrying; see [TRACING.md](TRACING.md#trace-schema-versions-1-through-9)). |
+| `irlume trace summary FILE.jsonl [--output FILE.txt]` | no | Validate a complete trace offline (schemas 1 through 9) and render a structurally share-safe per-operation summary: capture schedule, stream contracts, rate establishment (including parked startup buffers), segmented delivered rates and drops, per-stage timings (including ADR-0048 Face-AE ROI settle), emitter outcomes, IR Face-AE ROI outcomes, speculative identity outcomes, detection counts, refusal categories, and fixed categorical IR washout prose, with zero decision scores, thresholds, metric names, verdicts, or raw operation IDs. |
+| `irlume trace explain FILE.jsonl [--output FILE.txt]` | no | Validate a complete trace offline (schemas 1 through 9) and render its full privileged per-operation timeline (contains exact liveness and match scores; inspect locally and do not paste publicly). Malformed, oversized, sequence-gapped, or truncated traces are refused. |
+| `irlume trace analyze FILE.jsonl [--output FILE.txt]` | no | Validate a complete trace offline (requires schema 5 or newer) and render per-operation timing envelopes: stage interval union (nested stages never double-count), span, named residual gaps, sequential-capture envelope, and `Finalization` stage pairing (`#856`). |
+| `irlume logs debug [status]` | no (sudo if drop-in unreadable) | Read-only check reporting both the managed debug drop-in and the running daemon's effective `IRLUME_LOG=debug` state. |
+| `irlume logs debug <on\|off>` | yes | Legacy persistent journal tracing (restarts an active daemon). Prefer bounded `irlume trace` so `irlumed` is not restarted and debug logging cannot stay enabled; after `off`, verify with `irlume logs debug status`. |
 | `irlume fingerprint <status\|add\|verify\|reset\|enable\|disable> [--fingerprint-only]` | for wiring | `fprintd` companion: `enable` allows face OR fingerprint; `--fingerprint-only` stands face down. |
 | `irlume bitwarden <status\|setup> [--apply]` | for setup | Install Bitwarden's biometric-unlock polkit action (flavor-aware for Flatpak/native/snap/ostree; see [APP-INTEGRATION.md](../user/APP-INTEGRATION.md)). |
 | `irlume selinux <status\|load>` | for load | Load the Fedora SELinux policy module for login greeters. |
 | `sudo irlume biopolicy <on\|off\|status>` | for on/off | Opt-in operation-class enforcement for IR verification (off by default). Independently, RGB-only cameras stay restricted to live-session screen unlock ([PLATFORMS.md](../user/PLATFORMS.md#v0140-behavior-and-support-boundaries)). |
 | `irlume ir-setup [--dry-run]` | yes | Configure an IR emitter (rarely needed; writes to the camera, read [CONFIGURATION.md](CONFIGURATION.md#ir-emitter-configuration) first). `--dry-run` lists extension units without writing. |
 | `irlume set-cameras <rgb> <ir>` | yes | Persist an explicit RGB+IR pair (for example `/dev/video0 /dev/video2`); the TUI camera picker runs this. |
-| `irlume camera-tune [--rounds N] [--emit-record FILE] [--verify-record FILE]` | yes | Qualify the daemon's exact RGB+IR pair, stream contracts, USB link, delivered rates, continuity, illumination provenance, and concurrent signal retention; clears generation-scoped runtime degradation on success. `--emit-record` writes share-safe measurement evidence ([ADR-0023](../architecture/adr/0023-camera-profile-layer.md)); `--verify-record` checks a record against the machine. |
+| `irlume camera-tune [--rounds N] [--emit-record FILE \| --verify-record FILE]` | yes | Qualify the daemon's exact RGB+IR pair, stream contracts, USB link, delivered rates, continuity, illumination provenance, and concurrent signal retention; clears generation-scoped runtime degradation on success. `--emit-record` writes share-safe measurement evidence ([ADR-0023](../architecture/adr/0023-camera-profile-layer.md)); `--verify-record` checks a record against the machine (mutually exclusive). |
 | `irlume camera-mode` | no | Query the daemon's active capture schedule (`qualified_concurrent`, `measured_sequential` + reason, no authority, changed/unreadable context, env override, or runtime degradation) and exact v2 stream/USB context. RGB-only hosts report `no_ir_pair` without opening IR; never reads legacy `capture_mode.*` keys or opens cameras directly. |
 | `irlume camera census [--json]` | no | Classify all camera-like nodes (UVC RGB/IR pairs, metadata-only, Y8-only, dummies, MIPI/IPU pipelines, unreadable nodes, driverless USB cameras) with classification evidence (`#575`). `--json` is used in hardware reports. |
 | `irlume camera diagnostics [--concurrent] [--rgb-format <auto\|yuyv\|nv12\|mjpg>] [--compare-formats] [--json]` | no | Delivered-rate, negotiated format/geometry, skew, and MS-XU illumination diagnostics for the configured pair (human summary by default, or Contract 1 JSON with `--json`). `--concurrent` streams RGB and IR simultaneously under one paired Diagnostics lease (refused on RGB-only or ADR-0032 split pairs); `--rgb-format` tests one explicit advertised decodable RGB format; `--compare-formats` measures every advertised decodable RGB format (`YUYV`, `NV12`, `MJPG`) in order without altering saved ADR-0007 qualifications or ADR-0021 amortization caches. Under-rate streams return a measured `fail` object ([MACHINE-API.md](MACHINE-API.md)). |
@@ -256,7 +260,7 @@ command-specific details that do not fit in terminal help.
 ```text
 irlume - local face authentication
 
-USAGE: irlume <command> [options]   (default user = $USER; override with --user U)
+USAGE: irlume <command> [options]   (default user = $SUDO_USER under sudo, else $USER; override with --user U)
 
 SETUP & STATUS
   tui [--user U] [--page P] [--new] [--high-contrast]
@@ -269,7 +273,8 @@ SETUP & STATUS
   setup                 scripted onboarding (enroll, keyring, recovery, wiring)
   status                health dashboard (daemon, enrollment, keyring, cameras)
   detect                script probe; exit 0=ready / 10=partial / 20=absent
-  doctor                platform / TPM / Secure Boot / camera / model checks
+  doctor [--check]      platform / TPM / Secure Boot / camera / model checks
+                        (--check exits 1 on warnings, 2 on failures)
   support-report [--output FILE.txt] [--since 10m] [--probe]
                         create a private 0600 report; default is read-only and
                         camera-free, while --probe is explicit and root-only
@@ -308,8 +313,9 @@ ENROLLMENT & AUTH
 KEYRING / TPM
   keyring <arm|status|forget>     TPM-sealed secret so a login opens your wallet
                         (GNOME token disarm is unavailable; --force does not erase tokens)
-  reseal                re-bind the sealed secret to current PCRs (after a
-                        firmware/kernel update); safe, re-enters the password
+  reseal                re-bind a password or KDE wallet-key seal to current
+                        PCRs (after a firmware/kernel update; prompts for
+                        password); GNOME tokens self-rebind on password login
   recovery <status|setup|restore|forget>   recovery passphrase + encryption
   retry <status|reset> [--user U]         inspect/reset face retry state
                         reset verifies your local password; root is an admin override
@@ -331,7 +337,8 @@ SYSTEM INTEGRATION
                         where irlume's lines come out and it landed on one: the
                         first line after them)
   logs [-f] [--since T]           the face-auth journal in one view (daemon, PAM, keyring)
-  logs debug <on|off>             per-stage pipeline tracing in the daemon (sudo)
+  logs debug [status]             check managed debug drop-in and running daemon state (read-only)
+  logs debug <on|off>             toggle legacy persistent journal debug logging (sudo)
   fingerprint <status|add|verify|reset|enable|disable> [--fingerprint-only]
                         fprintd companion; enable = face OR fingerprint (both),
                         --fingerprint-only replaces face with fingerprint
@@ -344,8 +351,11 @@ SYSTEM INTEGRATION
                         camera, so --dry-run first)
   set-cameras <rgb> <ir>          persist the RGB+IR camera pair (sudo; the TUI
                         camera picker runs this for you)
-  camera-tune [--rounds N]        measure whether this camera can stream RGB and
-                        IR at once without dimming, and store the answer (sudo)
+  camera-tune [--rounds N] [--emit-record FILE | --verify-record FILE]
+                        qualify concurrent vs sequential capture for this pair
+                        and store the result (sudo); --emit-record writes a
+                        share-safe measurement record, --verify-record checks
+                        a reference record against a fresh run (mutually exclusive)
   camera-mode                     report the capture mode in force for the
                         auto-selected pair, and where that verdict came from
   camera census [--json]          classify every camera-like device on the

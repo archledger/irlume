@@ -1,6 +1,6 @@
 irlume - local face authentication
 
-USAGE: irlume <command> [options]   (default user = $USER; override with --user U)
+USAGE: irlume <command> [options]   (default user = $SUDO_USER under sudo, else $USER; override with --user U)
 
 SETUP & STATUS
   tui [--user U] [--page P] [--new] [--high-contrast]
@@ -13,7 +13,8 @@ SETUP & STATUS
   setup                 scripted onboarding (enroll, keyring, recovery, wiring)
   status                health dashboard (daemon, enrollment, keyring, cameras)
   detect                script probe; exit 0=ready / 10=partial / 20=absent
-  doctor                platform / TPM / Secure Boot / camera / model checks
+  doctor [--check]      platform / TPM / Secure Boot / camera / model checks
+                        (--check exits 1 on warnings, 2 on failures)
   support-report [--output FILE.txt] [--since 10m] [--probe]
                         create a private 0600 report; default is read-only and
                         camera-free, while --probe is explicit and root-only
@@ -52,8 +53,9 @@ ENROLLMENT & AUTH
 KEYRING / TPM
   keyring <arm|status|forget>     TPM-sealed secret so a login opens your wallet
                         (GNOME token disarm is unavailable; --force does not erase tokens)
-  reseal                re-bind the sealed secret to current PCRs (after a
-                        firmware/kernel update); safe, re-enters the password
+  reseal                re-bind a password or KDE wallet-key seal to current
+                        PCRs (after a firmware/kernel update; prompts for
+                        password); GNOME tokens self-rebind on password login
   recovery <status|setup|restore|forget>   recovery passphrase + encryption
   retry <status|reset> [--user U]         inspect/reset face retry state
                         reset verifies your local password; root is an admin override
@@ -75,7 +77,8 @@ SYSTEM INTEGRATION
                         where irlume's lines come out and it landed on one: the
                         first line after them)
   logs [-f] [--since T]           the face-auth journal in one view (daemon, PAM, keyring)
-  logs debug <on|off>             per-stage pipeline tracing in the daemon (sudo)
+  logs debug [status]             check managed debug drop-in and running daemon state (read-only)
+  logs debug <on|off>             toggle legacy persistent journal debug logging (sudo)
   fingerprint <status|add|verify|reset|enable|disable> [--fingerprint-only]
                         fprintd companion; enable = face OR fingerprint (both),
                         --fingerprint-only replaces face with fingerprint
@@ -88,8 +91,11 @@ SYSTEM INTEGRATION
                         camera, so --dry-run first)
   set-cameras <rgb> <ir>          persist the RGB+IR camera pair (sudo; the TUI
                         camera picker runs this for you)
-  camera-tune [--rounds N]        measure whether this camera can stream RGB and
-                        IR at once without dimming, and store the answer (sudo)
+  camera-tune [--rounds N] [--emit-record FILE | --verify-record FILE]
+                        qualify concurrent vs sequential capture for this pair
+                        and store the result (sudo); --emit-record writes a
+                        share-safe measurement record, --verify-record checks
+                        a reference record against a fresh run (mutually exclusive)
   camera-mode                     report the capture mode in force for the
                         auto-selected pair, and where that verdict came from
   camera census [--json]          classify every camera-like device on the

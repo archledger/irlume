@@ -260,8 +260,14 @@ they are consumed only by the test runner, not by the CLI or daemon.
 
 ## Sandbox environment overrides
 
-Every path a privileged component touches can be redirected, so tests and a
-throwaway dev daemon never write to the real system:
+Most paths a privileged component touches can be redirected for tests and
+disposable sandboxes, with two fixed production exceptions: retry accounting
+(`crates/irlume-daemon/src/retry_throttle.rs`) always reads and writes
+`/var/lib/irlume/retry/<uid>.json` outside unit-test builds, and passive
+backend status (`crates/irlume-common/src/backend_status.rs`) always uses
+`/run/irlume-backend-status-v1.sock`. Run live integration exercises inside a
+disposable isolated root or VM rather than relying on environment exports alone
+on a host with irlume installed:
 
 | Variable | Redirects | Default |
 |---|---|---|

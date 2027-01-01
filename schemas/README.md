@@ -28,14 +28,16 @@ cannot turn into a green run that validated nothing.
 
 ## Fixtures
 
-`fixtures/v1/` holds documents captured from a real engine: eight command
-families (version, status - including one with the daemon unreachable -,
-doctor, profiles.list with and without IR scans, login.status, models.list,
-camera.census, and the auth.test NDJSON event stream) plus the three refusals
-(`daemon-unavailable`, `unsupported-contract`, `usage-error`). They exist so a
-consumer can build against documents irlume actually wrote rather than documents
-someone imagined, which is a mistake that has already reached a downstream
-project.
+`fixtures/v1/` currently holds documents captured from a real engine across
+eight historical command families (version, status - including one with the
+daemon unreachable -, doctor, profiles.list with and without IR scans,
+login.status, models.list, camera.census, and the auth.test NDJSON event
+stream) plus the three refusals (`daemon-unavailable`, `unsupported-contract`,
+`usage-error`), and `scripts/capture-machine-fixtures.py` extends release
+candidate captures with representative non-root `doctor`, `config.list`,
+`config.get`, and sanitized `support-report`. They exist so a consumer can
+build against documents irlume actually wrote rather than documents someone
+imagined, which is a mistake that has already reached a downstream project.
 
 The `status-observations-*.json` fixtures were captured with 0.12.0 and cover
 the additive `camera.known` and `fingerprint_known` fields. The older status
@@ -119,12 +121,36 @@ Three things are not verbatim, and all are deliberate:
   machine with the Copr package and an ordinary desktop user had on 0.16.0.
   Read them as shapes, not as expected values.
 
-Regenerate before a release, and read the diff:
+Regenerate before a release in an authorized disposable installation (never
+from a personal host with private history), retaining historical `-0.21.0`
+and earlier fixtures so contract checks continue validating both absence and
+presence of additive optional fields (`tpm_present`,
+`recovery_setup_available`, `requires_admin`, `event_query`, `readiness`,
+`environment`, `roles_sampled`, `capture_blocked`), and read the diff:
 
 ```sh
-scripts/capture-machine-fixtures.py --irlume ./target/release/irlume
-scripts/machine-api-conformance.py --irlume ./target/release/irlume --strict
+sudo scripts/capture-machine-fixtures.py \
+  --irlume /usr/bin/irlume \
+  --version-suffix X.Y.Z \
+  --non-root-user <disposable-user>
+scripts/machine-api-conformance.py --irlume /usr/bin/irlume --strict
 ```
+
+Run the capture command from a root shell (or with `sudo`) when passing
+`--non-root-user`; `--non-root-user` exits `2` when invoked unprivileged
+because an ordinary run already captures non-root `doctor` and user-scoped
+`support-report`. Use `--version-suffix X.Y.Z` so candidate captures (`status`, root and
+representative non-root `doctor`, `config-list`, `config-get`, and sanitized
+`support-report`) land beside the retained `-0.21.0` fixtures without
+overwriting them. Passing `--non-root-user` when capturing as root also
+produces a representative non-root `doctor` fixture exercising
+`reason: "requires_admin"` and captures `support-report --json` under that
+ordinary user (`effective_privilege: "user"`, `account_scope: "own_and_daemon"`).
+`--probe` is rejected by JSON mode and is never passed by the capture script;
+probe-only evidence stays synthetic in `scripts/test-machine-api-conformance.py`.
+Review every captured `support-report` fixture before committing to confirm it
+contains no private host history or account evidence; never hand-edit captured
+fixtures.
 
 A fixture that no longer validates is either a schema that fell behind or an
 output that changed without a contract decision. Both are worth stopping for.

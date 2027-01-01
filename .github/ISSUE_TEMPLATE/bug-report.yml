@@ -29,13 +29,19 @@ body:
         then attach it in the "What happened" box, since the log box takes
         text only. The file has no frames, templates, credentials, user
         names, camera serial numbers, raw device paths, journal text or
-        scores. It does list when your account recently used irlume (each
-        face or keyring attempt, and how it ended), your kernel version, and
-        how your cameras connect (USB IDs, ports, drivers). It lists every
-        account's attempts, not only yours, when it is made as root, with
-        irlume older than 0.15.0, or with a daemon still running from an
-        older version. A file is uploaded as soon as you attach it, and
-        anyone with its link can open it.
+        scores. It does list bounded recent retained face or keyring attempts
+        and how they ended (scoped to `--since`, the 30-minute / 256-event
+        in-memory cap, and the last daemon restart), daemon readiness
+        (versions, backend, PAD, cache), allowlisted environment summaries
+        (distro/kernel series, caller desktop and session type, login
+        manager, PAM surface roles/wiring/override drift, service units, and
+        AppArmor/SELinux confinement), your kernel version, and how your
+        cameras connect (USB IDs, ports, drivers). It lists every account's
+        attempts, not only yours, when it is made as root, with irlume older
+        than 0.15.0, or with a daemon still running from an older version.
+        Review the report's account scope, completeness or truncation notes,
+        and contents before uploading: a file is uploaded as soon as you
+        attach it, and anyone with its link can open it.
 
 
         Never paste or attach captures, embeddings, template files, raw
@@ -103,8 +109,8 @@ body:
         maintainer asks. They show your user and computer names, and can show
         face profile names and face-match scores: replace the names and
         delete the scores first. Paste no line from a time when debug logging
-        was on; `irlume logs debug` tells only whether it is on now, not
-        whether it was.
+        was on; `irlume logs debug status` tells only whether it is on now,
+        not whether it was.
       render: text
     validations:
       required: false

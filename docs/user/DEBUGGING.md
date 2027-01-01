@@ -79,18 +79,21 @@ If you see a denial naming `label="irlumed"` and a unique bus destination such a
 
 ### Genuine face flagged as a spoof by RGB PAD (liveness_vit)
 
-Enable temporary debug logging (`IRLUME_LOG=debug`), reproduce the refusal, and turn debug logging off immediately afterward (see [Persistent debug logging](../reference/TRACING.md#persistent-debug-logging-irlume-logs-debug)):
+Enable temporary debug logging (`IRLUME_LOG=debug`), reproduce the refusal, turn debug logging off immediately afterward, and verify that the running daemon returned to inactive tracing (see [Persistent debug logging](../reference/TRACING.md#persistent-debug-logging-irlume-logs-debug)):
 
 ```sh
 sudo irlume logs debug on
 irlume logs -f
-# reproduce the refusal, press Ctrl+C to stop following, then disable debug logging:
+# reproduce the refusal, press Ctrl+C to stop following, then disable and verify:
 sudo irlume logs debug off
+irlume logs debug status
 ```
+
+Confirm that `irlume logs debug status` prints `[logs] managed drop-in (...): absent` and `[logs] running daemon effective state: inactive` (or `daemon not running`). Exit code `0` means only that the drop-in was readable: if the runtime line still reads `active` or `unknown`, check `systemctl cat irlumed` (or run `sudo irlume logs debug status` if the drop-in is unreadable) before assuming debug logging is off. Earlier journal entries recorded while debug logging was on still hold exact measurements and remain non-shareable even after `off`. Exact scores and thresholds never appear in the TUI (`irlume tui` excludes and redacts them); use the temporary journal lines above, `irlume identify` in a terminal, or a local `irlume trace explain` file when inspecting measurements.
 
 Look for `pad-vit: p_spoof` (or `pad-vit(rgb-only): p_spoof`), `pad-vit: early 3-of-5 spoof majority >= 0.55; downgrading Live to Spoof`, `pad-vit: 5-frame median >= 0.55; downgrading Live to Spoof`, `liveness(cross-spectrum):` (`rgb_bright=`, `sharp=`, `contrast=`), `rgb controls (pre-tune):` (which includes read-only `sharpness=` when the camera advertises `V4L2_CID_SHARPNESS`), `backlight compensation` lines on the RGB node, and the `attempt:` line (`rgb_bright`, `ir_bright`, `face_frac`, `score`). When dim ambient light causes heavy webcam ISP denoising (`sharp < 50` even with `rgb_bright >= 55`), failed attempts report `attempt: soft lighting;` and prompt `"lighting is too dim or soft; add light on your face or use your password"` while still failing closed to your password. Inspect the RGB camera's idle controls with `v4l2-ctl -d /dev/videoX --list-ctrls` (using the RGB node from `irlume status` or `irlume camera census`).
 
-To test camera or cache overrides, test one override at a time: add a single `Environment=` line under `[Service]` in a systemd drop-in (`sudo systemctl edit irlumed`), run `sudo systemctl restart irlumed`, temporarily re-enable `sudo irlume logs debug on` during the comparison attempt so `pad-vit` and `attempt:` scores are logged (then run `sudo irlume logs debug off` afterward), and remove or revert that `Environment=` line and restart `irlumed` again before testing the next override (drop-ins persist across restarts):
+To test camera or cache overrides, test one override at a time: add a single `Environment=` line under `[Service]` in a systemd drop-in (`sudo systemctl edit irlumed`), run `sudo systemctl restart irlumed`, temporarily re-enable `sudo irlume logs debug on` during the comparison attempt so `pad-vit` and `attempt:` scores are logged (then run `sudo irlume logs debug off` and verify with `irlume logs debug status` afterward), and remove or revert that `Environment=` line and restart `irlumed` again before testing the next override (drop-ins persist across restarts):
 
 - **`IRLUME_RGB_BLC=0`, `IRLUME_RGB_BLC_POLICY`, and `IRLUME_PROFILE_RGB_BLC=0`:** Some UVC webcams (such as SunplusIT controllers with `backlight_compensation` `0..=2`, `default=1`) interpret values above default as a direct upward auto-exposure target shift, and may still over-expose front-lit faces at their factory `default=1`. By default (`rgb_blc_policy=auto`), Irlume boosts only cameras whose valid hardware `GET_DEF` is `0` and leaves `default >= 1` cameras untouched unless a shipped `cameras.d` schema v3 profile sets `[capture].preferred_rgb_blc`. Set `IRLUME_RGB_BLC=0` (`rgb_blc=0`) as a hard kill switch to force `keep` (zero V4L2 BLC ioctls during RGB sessions, even with debug logging enabled, overriding `rgb_blc_policy` and shipped profiles; explicit `irlume camera diagnostics` still reads all RGB controls read-only), set `IRLUME_RGB_BLC_POLICY` (`rgb_blc_policy`) to `auto`, `boost`, `keep`, or `zero` (`off` is intentionally rejected so it cannot invert `rgb_blc=off`), or set `IRLUME_PROFILE_RGB_BLC=0` (`profile_rgb_blc=ignore`) to suppress shipped `cameras.d` v3 `preferred_rgb_blc` overrides and fall back to compiled `auto` only when no higher-priority `rgb_blc_policy` or `rgb_blc=0` kill switch applies (a saved `settings.conf` `rgb_blc_policy=zero` remains active; `irlume doctor` shows active vs suppressed profile BLC sources). Testing `IRLUME_RGB_BLC_POLICY=zero` temporarily writes hardware `backlight_compensation=0` (when `minimum == 0`), runs mutation-gated closed-loop RGB settling, and restores the displaced hardware value on session close on a best-effort basis (verify with `v4l2-ctl -d /dev/videoX --get-ctrl=backlight_compensation` after testing); before adopting `zero` as a permanent override, verify both genuine lighting and presentation attacks (printed photo and phone replay) so print APCER does not regress.
 - **`IRLUME_RGB_FIXED_FRAMERATE=0`:** In dim indoor rooms, locking a fixed frame rate (typically 30 fps via `V4L2_CID_EXPOSURE_AUTO_PRIORITY=0`) can force shorter exposure times and higher sensor gain or grain, which shifts ViT `p_spoof` scores upward. Test `IRLUME_RGB_FIXED_FRAMERATE=0` when dim-room frames are grainy.
@@ -154,13 +157,13 @@ Two related pitfalls `irlume doctor` checks:
 
 ## Filing a bug report
 
-Generate a share-safe, mode-`0600` support report and inspect it before attaching to an issue:
+Generate a share-safe, mode-`0600` support report as your own user (not root) and inspect it before attaching to an issue:
 
 ```sh
 irlume support-report
 ```
 
-The default command is read-only and never opens a camera. Pass `--probe` (root-only) only when asked to include one bounded live camera check. If you need machine-readable JSON instead of a text file, run `(umask 077; irlume support-report --json --since=10m > report.json)` (it writes to stdout rather than taking `--output`). Remove any existing `report.json` first: shell redirection preserves an existing file's permissions, so a permissive file would stay readable by other local users.
+The default command is read-only and never opens a camera. Along with kernel and camera connection facts, the report includes daemon readiness (CLI/daemon versions, backend, PAD, model cache), allowlisted host and integration summaries (distro/kernel series, caller desktop and session type, login manager, PAM surface roles/wiring/override drift, service unit states, and AppArmor/SELinux confinement), and bounded in-memory recent attempt history (scoped to `--since`, the 30-minute / 256-event retention cap, and the last daemon restart, with explicit truncation or incompleteness notices). Review the report's account scope, completeness notes, and contents before uploading; running as root (or against an older daemon) includes all accounts' events. Pass `--probe` (root-only) only when asked to include one bounded live camera check. If you need machine-readable JSON instead of a text file, run `(umask 077; irlume support-report --json --since=10m > report.json)` (it writes to stdout rather than taking `--output`). Remove any existing `report.json` first: shell redirection preserves an existing file's permissions, so a permissive file would stay readable by other local users. Security problems belong in the private reporting path in [SECURITY.md](../../.github/SECURITY.md), never in a public issue.
 
 If a maintainer asks for a bounded diagnostic trace, record it as root and paste only the share-safe summary (never attach the raw `.jsonl` file or `irlume trace explain` output):
 
@@ -174,6 +177,6 @@ sudo irlume trace summary ./irlume-trace.jsonl
 When the checks above are not enough, see [Logs, pipeline tracing, and deep diagnostics](../reference/TRACING.md) for:
 
 - Complete `irlumed` and `irlume-gkr-unlock` journal catalogs
-- Bounded per-stage tracing (`sudo irlume trace --duration 60s`, share-safe `irlume trace summary`, privileged `irlume trace explain`, and `irlume trace analyze`) and Schema 4/5/6 fields
-- Temporary persistent debug logging (`sudo irlume logs debug on` / `off`)
+- Bounded per-stage tracing (`sudo irlume trace --duration 60s`, share-safe `irlume trace summary` across schemas 1 through 9, privileged `irlume trace explain`, and `irlume trace analyze` requiring schema 5+) and mixed-version recording rules across schemas 1 through 9
+- Temporary persistent debug logging (`sudo irlume logs debug on` / `off` and `irlume logs debug status`)
 - Local PAM testing (`pamtester`), Fedora SELinux audit correlation, YUYV-as-RGB descriptor checks, cue tuning variables, and kernel stream errors (`EINVAL`/`EIO`/`ENOSPC`)

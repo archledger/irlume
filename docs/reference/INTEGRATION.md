@@ -203,8 +203,9 @@ daemon-unreachable and refusal cases. Build your rendering and error paths
 against those: they are what irlume writes, which hand-written fixtures reliably
 are not.
 
-For a live engine without touching the real installation, run your own daemon on
-your own socket. Every privileged path is redirectable, and the full table is in
+Environment overrides redirect the daemon socket and enrollment, keyring,
+recovery, and template-key stores, not every privileged path. The full override
+table is in
 [DEVELOPMENT.md](https://github.com/archledger/irlume/blob/main/docs/architecture/DEVELOPMENT.md#sandbox-environment-overrides):
 
 ```sh
@@ -215,16 +216,32 @@ export IRLUME_RECOVERY_DIR=$PWD/dev/recovery
 export IRLUME_TEMPLATE_KEY_DIR=$PWD/dev/template-keys
 ```
 
-Cameras can be v4l2loopback devices fed by ffmpeg, and the TPM can be swtpm via
-`IRLUME_TCTI`; DEVELOPMENT.md carries both recipes, and irlume's own CI runs that
-way.
+**These overrides alone do not isolate a live daemon on a host that already has
+irlume installed.** Two production paths stay fixed regardless of environment
+variables:
 
-**Point these at your own daemon instance only.** The camera-substitution knobs
-are safe because the production daemon's environment is set by its systemd unit,
-which an unprivileged user cannot change, and every use is logged loudly. Setting
-them for a process that authenticates real logins removes that property. A
-sandbox daemon on a socket of your own is the supported shape; a test knob aimed
-at `/run/irlume.sock` is not.
+- **Retry accounting (`crates/irlume-daemon/src/retry_throttle.rs`):**
+  production builds always read and write `/var/lib/irlume/retry/<uid>.json`
+  under `/var/lib/irlume` (only unit-test builds honor `IRLUME_STATE_DIR`; see
+  [RETRY-ACCOUNTING.md](RETRY-ACCOUNTING.md#persistent-retry-records)).
+- **Passive backend status (`crates/irlume-common/src/backend_status.rs`):**
+  queries always target the fixed `/run/irlume-backend-status-v1.sock` endpoint,
+  and backend selection uses fixed paths regardless of `IRLUME_SOCKET`.
+
+Run live integration exercises inside a disposable isolated root (for example a
+Bubblewrap mount namespace as in `scripts/test-machine-api-isolated.sh`) or a
+disposable VM rather than relying on environment exports alone on a host with
+an installed daemon. Cameras can be v4l2loopback devices fed by ffmpeg, and the
+TPM can be swtpm via `IRLUME_TCTI`; DEVELOPMENT.md carries both recipes, and
+irlume's own CI runs that way.
+
+**Point these at your own isolated daemon instance only.** The
+camera-substitution knobs are safe because the production daemon's environment
+is set by its systemd unit, which an unprivileged user cannot change, and every
+use is logged loudly. Setting them for a process that authenticates real logins
+removes that property. An isolated disposable root or VM running a sandbox
+daemon on its own socket is the supported shape; a test knob aimed at
+`/run/irlume.sock` or sharing a live host's `/var/lib/irlume` and `/run` is not.
 
 ## Reporting a problem
 

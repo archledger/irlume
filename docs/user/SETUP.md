@@ -24,16 +24,18 @@ Open **Irlume** from your application menu, or run it in a terminal (at least 80
 irlume tui
 ```
 
-Administrator approval is requested only when you run an action that needs it. Follow the sidebar in order:
+Administrator approval is requested only when you run an action that needs it. By default the TUI opens in **Simple Mode**: on a fresh install with a camera and no enrolled face yet, the first-run screen lets you enroll right away (the sidebar stays hidden until setup begins), and everyday sections are grouped under **Overview**, **Faces**, **Login & Apps** (with **Password Wallet** and **Recovery** actions inline), and **Health & Help** (plus **Fingerprint** if present). Press `v` (or click **Simple | Advanced** in the top header) if you prefer **Advanced Mode**, which splits **Password Wallet**, **Recovery**, **Diagnostics**, **Cameras**, **Camera Controls**, and **Preferences** into separate sidebar sections.
 
-1. **Overview:** check live health and follow the recommended next step.
+Follow setup in order so login PAM wiring is in place before arming a GNOME Keyring token:
+
+1. **Overview:** check live health and follow the recommended next step (or enroll directly from the first-run screen).
 2. **Faces:** press `e` and look at the camera while it captures 10 scans. To improve accuracy with glasses or different lighting, add scans to the same profile with `a` (one face can own only one profile).
-3. **Password Wallet (recommended; IR camera + TPM):** enter your login password once so face login unlocks GNOME Keyring or KWallet automatically.
-4. **Recovery (recommended):** set a passphrase of at least 12 characters so you can restore encrypted templates after a TPM clear or firmware update without re-enrolling.
-5. **Login & Apps:** press `w` to enable face authentication on your greeter and lock screen (`sudo irlume login enable --apply`). Face-`sudo` is separate and opt-in.
-6. **Diagnostics:** review any warnings and apply guided fixes.
+3. **Login & Apps:** press `w` to enable face authentication on your greeter and lock screen (`sudo irlume login enable --apply`). Wire login before arming a GNOME Keyring token so the session hand-off is in place; face-`sudo` and polkit app prompts are separate and opt-in.
+4. **Password Wallet (recommended; IR camera + TPM):** use the inline wallet action under **Login & Apps** in Simple Mode (or open **Password Wallet** in Advanced Mode) to enter your login password once so face login unlocks GNOME Keyring or KWallet automatically.
+5. **Recovery (recommended; TPM hosts):** use the inline recovery action under **Login & Apps** in Simple Mode (or open **Recovery** in Advanced Mode) to set a passphrase of at least 12 characters so you can restore encrypted templates after a TPM clear or firmware update without re-enrolling.
+6. **Health & Help** (or **Diagnostics** in Advanced Mode): review any warnings and apply guided fixes.
 
-Use `Tab` / `Shift+Tab` or `Left` / `Right` arrow keys to move between sections, `?` for section shortcuts, `F3` for the section chooser, `F4` for live observations, `F6` to focus actions, and `Shift+L` for session history. Set `IRLUME_REDUCE_MOTION=1` to disable animated spinners and markers. See [TUI reference](../reference/TUI.md) for all controls.
+Use `Tab` / `Shift+Tab` or `Left` / `Right` arrow keys to move between sections, `v` to switch between Simple and Advanced modes, `?` for section shortcuts, `F3` for the section chooser, `F4` for live observations, `F6` to focus actions, and `Shift+L` for session history. Set `IRLUME_REDUCE_MOTION=1` to disable animated spinners and markers. See [TUI reference](../reference/TUI.md) for all controls.
 
 Press `i` to test RGB recognition. For the configured login sensor policy, including IR-only, choose **Test authentication for this account** from `F2`. Neither test signs you in.
 
@@ -122,11 +124,12 @@ sudo irlume fingerprint enable    # allow face OR fingerprint (add --fingerprint
 irlume status
 ```
 
-A fully configured IR + TPM setup shows:
+An illustrative excerpt from a configured IR + TPM setup looks like (exact lines vary by hardware, active wallet seal, and whether debug tracing is enabled):
 
 ```text
 irlume status for 'you'
   face sensors  : daemon observed: dual (default)
+  split pairs   : saved off (default); running daemon: split pairs disabled
   daemon        : running ✅
   auth method   : Auto
   enrollment    : 1 profile(s), 10 scan(s) ✅

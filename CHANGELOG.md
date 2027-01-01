@@ -466,6 +466,50 @@ All notable changes to irlume are documented here. This project adheres to
   `packaging/debian/test-litert-backend-package.py`, and
   `docs/security/LITERT_OPT_IN_QUALIFICATION.md`.
 
+- Align CLI help, operational guides, issue templates, and candidate fixture
+  tooling with pre-0.22.0 behavior: remove the universal sandbox-redirect
+  claim from `docs/reference/INTEGRATION.md` and
+  `docs/architecture/DEVELOPMENT.md` (documenting fixed production paths for
+  retry accounting and passive backend status and requiring a disposable
+  isolated root or VM, enforced by `scripts/ci/sync-docs.py`), remove the
+  retired `recognizer` object from the published `docs/reference/MACHINE-API.md`
+  `status --json` example with automated schema validation, clarify rollback
+  qualification for derived `ir_calibs_v2` calibration metadata in
+  `docs/architecture/RELEASING.md`, split `docs/reference/COMMANDS.md` `login`
+  rows and update trace schema 1-9 / `analyze` 5+ / mixed-version rules,
+  clarify surface measurement visibility and `irlume logs debug status`
+  verification in `docs/reference/TRACING.md` and `docs/user/DEBUGGING.md`,
+  correct `docs/reference/EXPERIMENTAL-MODES.md` IR-only preflight ordering
+  and align `docs/reference/LIMITATIONS.md` with ADR-0007's conservative
+  sequential default, refresh `crates/irlume-cli/src/cli-help.txt`,
+  `docs/user/SETUP.md`, and `.github/ISSUE_TEMPLATE/*.yml`, and extend
+  `scripts/capture-machine-fixtures.py` and `schemas/README.md` for
+  version-suffixed, non-root `doctor`, `config`, and sanitized
+  `support-report` candidate captures.
+
+- Harden CLI argument validation, camera measurement accounting, and vision
+  output checks: parse `irlume enroll` and `irlume camera-tune` arguments
+  completely before writing files or sending daemon RPCs (exiting `2` on
+  unknown, duplicate, dangling, or conflicting flags), derive
+  `camera-tune --verify-record` replay rounds from the reference artifact's
+  `policy.min_completed_rounds`, and print `--emit-record` attachment
+  instructions only after confirmed publication; normalize `--version` and `-V`
+  across `--json`, `--contract`, and error paths; distinguish starting daemons
+  and failed profile lookups in `irlume detect`; report non-UTF-8 passphrase
+  read errors in `irlume recovery` without echoing input; qualify the
+  `irlume logs --since` hint conditionally; label local `.deb` installs
+  honestly as source-unverified and name the active local session requirement
+  on camera `not-authorized` refusals; count per-round drop increments on held
+  concurrent camera-measurement streams without double-counting prior rounds
+  across epochs; and reject non-finite, under-norm, or overflowing embedding
+  outputs and malformed IR PAD logits in `irlume-vision` (`#1750`).
+
+- Allow `owner @{PROC}/@{pid}/uid_map r,` in both packaged AppArmor profiles
+  (`packaging/apparmor/usr.bin.irlumed` and
+  `packaging/apparmor/usr.local.bin.irlumed`) so unprivileged user-namespace
+  checks do not trigger enforcing denials or audit noise, and retire the
+  pre-0.11.1 flat emitter-lock rule (`#1736`).
+
 - Harden KDE Plasma 6 KCM `Kirigami.InlineMessage` banner escaping and
   `L.escapeStyled()` across `PageMessage`, `CamerasPage`, `LoginPage`, and
   `DiagnosticsPage`: keep inputs without `<` or `&lt;` on `TextEdit.AutoText`'s

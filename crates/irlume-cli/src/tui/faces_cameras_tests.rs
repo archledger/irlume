@@ -1613,6 +1613,7 @@ fn cameras_rows_show_names_and_roles_and_details_show_the_identity() {
         text: "sequential (source: test)".into(),
         runtime_context: None,
         qualification_context: None,
+        needs_calibration: Some(false),
     });
     let now = app.now();
     app.freshness
@@ -1766,6 +1767,7 @@ fn cameras_rows_show_names_and_roles_and_details_show_the_identity() {
         text: "sequential (source: test)".into(),
         runtime_context: None,
         qualification_context: None,
+        needs_calibration: Some(false),
     });
     let mut changed = live_test_snapshot();
     changed.cameras.revision = changed.cameras.revision.wrapping_add(1);

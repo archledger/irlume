@@ -1084,3 +1084,214 @@ session  include        common-session\n";
         "override must stay unchanged when primary vendor appears mid-maintenance"
     );
 }
+
+#[test]
+fn wait_for_daemon_start_exits_immediately_on_pong_or_absent_socket() {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    let base = Instant::now();
+    for outcome in [
+        Ok(irlume_common::Response::Pong),
+        Err(std::io::ErrorKind::NotFound),
+        Err(std::io::ErrorKind::ConnectionRefused),
+        Err(std::io::ErrorKind::PermissionDenied),
+    ] {
+        let clock = Cell::new(base);
+        let mut pings = 0usize;
+        let mut sleeps = 0usize;
+        wait_for_daemon_start_with(
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+            Duration::from_millis(500),
+            || clock.get(),
+            |d| {
+                sleeps += 1;
+                clock.set(clock.get() + d);
+            },
+            || {
+                pings += 1;
+                match &outcome {
+                    Ok(irlume_common::Response::Pong) => Ok(irlume_common::Response::Pong),
+                    Err(kind) => Err(std::io::Error::new(*kind, "test")),
+                    _ => unreachable!(),
+                }
+            },
+        );
+        assert_eq!(pings, 1);
+        assert_eq!(sleeps, 0);
+    }
+}
+
+#[test]
+fn wait_for_daemon_start_bridges_transient_socket_timeout_into_starting_until_pong() {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    let base = Instant::now();
+    let clock = Cell::new(base);
+    let mut pings = 0usize;
+    let mut sleeps = 0usize;
+    wait_for_daemon_start_with(
+        Duration::from_secs(60),
+        Duration::from_secs(10),
+        Duration::from_millis(500),
+        || clock.get(),
+        |d| {
+            sleeps += 1;
+            clock.set(clock.get() + d);
+        },
+        || {
+            pings += 1;
+            match pings {
+                // Early-boot socket-activation race before irlumed enters accept().
+                1 | 2 => {
+                    clock.set(clock.get() + Duration::from_millis(1500));
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "read timed out",
+                    ))
+                }
+                // Daemon enters accept() and answers Ok("starting") across >30s model load.
+                3 | 4 => {
+                    clock.set(clock.get() + Duration::from_secs(18));
+                    Ok(irlume_common::Response::Ok("starting".into()))
+                }
+                // Transient blip mid-load recovers cleanly on the next poll.
+                5 => {
+                    clock.set(clock.get() + Duration::from_millis(1500));
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "would block",
+                    ))
+                }
+                6 => Ok(irlume_common::Response::Pong),
+                _ => panic!("unexpected ping #{pings}"),
+            }
+        },
+    );
+    assert_eq!(pings, 6);
+    assert_eq!(sleeps, 5);
+}
+
+#[test]
+fn wait_for_daemon_start_bounds_persistent_timeout_separately_from_starting_budget() {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    let base = Instant::now();
+    let clock = Cell::new(base);
+    let mut pings = 0usize;
+    wait_for_daemon_start_with(
+        Duration::from_secs(60),
+        Duration::from_secs(10),
+        Duration::from_millis(500),
+        || clock.get(),
+        |d| clock.set(clock.get() + d),
+        || {
+            pings += 1;
+            clock.set(clock.get() + Duration::from_millis(1500));
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "wedged socket",
+            ))
+        },
+    );
+    let elapsed = clock.get().duration_since(base);
+    assert_eq!(pings, 5, "must stop before launching a post-budget poll");
+    assert!(
+        elapsed <= Duration::from_secs(10) && elapsed >= Duration::from_secs(9),
+        "persistent timeout must stop at or before transient_budget (10s), got {elapsed:?} after {pings} pings"
+    );
+}
+
+#[test]
+fn wait_for_daemon_start_caps_starting_budget_and_exits_when_timeout_becomes_absent() {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    let base = Instant::now();
+
+    // 1. Perpetual Ok("starting") stops cleanly without overshooting starting_budget.
+    let clock = Cell::new(base);
+    let mut pings = 0usize;
+    wait_for_daemon_start_with(
+        Duration::from_secs(60),
+        Duration::from_secs(10),
+        Duration::from_millis(500),
+        || clock.get(),
+        |d| clock.set(clock.get() + d),
+        || {
+            pings += 1;
+            clock.set(clock.get() + Duration::from_secs(15));
+            Ok(irlume_common::Response::Ok("starting".into()))
+        },
+    );
+    assert_eq!(pings, 4);
+    assert!(clock.get().duration_since(base) <= Duration::from_secs(62));
+
+    // 2. Transient timeout burst near the end of starting_budget is capped by starting_budget.
+    let clock = Cell::new(base);
+    let mut pings = 0usize;
+    wait_for_daemon_start_with(
+        Duration::from_secs(60),
+        Duration::from_secs(10),
+        Duration::from_millis(500),
+        || clock.get(),
+        |d| clock.set(clock.get() + d),
+        || {
+            pings += 1;
+            if pings == 1 {
+                clock.set(clock.get() + Duration::from_secs(56));
+                Ok(irlume_common::Response::Ok("starting".into()))
+            } else {
+                clock.set(clock.get() + Duration::from_millis(1500));
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "late timeout",
+                ))
+            }
+        },
+    );
+    assert_eq!(pings, 3);
+    assert!(
+        clock.get().duration_since(base) <= Duration::from_secs(60),
+        "starting_budget must cap late transient timeouts, got {:?}",
+        clock.get().duration_since(base)
+    );
+
+    // 3. Transient timeout transitioning to ConnectionRefused/NotFound/PermissionDenied exits immediately.
+    for kind in [
+        std::io::ErrorKind::ConnectionRefused,
+        std::io::ErrorKind::NotFound,
+        std::io::ErrorKind::PermissionDenied,
+    ] {
+        let clock = Cell::new(base);
+        let mut pings = 0usize;
+        let mut sleeps = 0usize;
+        wait_for_daemon_start_with(
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+            Duration::from_millis(500),
+            || clock.get(),
+            |d| {
+                sleeps += 1;
+                clock.set(clock.get() + d);
+            },
+            || {
+                pings += 1;
+                if pings == 1 {
+                    clock.set(clock.get() + Duration::from_millis(1500));
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "early timeout",
+                    ))
+                } else {
+                    Err(std::io::Error::new(kind, "terminal"))
+                }
+            },
+        );
+        assert_eq!(pings, 2);
+        assert_eq!(sleeps, 1);
+    }
+}

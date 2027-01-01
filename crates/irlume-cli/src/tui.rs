@@ -1378,6 +1378,8 @@ struct EnrollUi {
     last: Option<(PositionReport, Instant)>,
     viewfinder: Option<ViewfinderSample>,
     phase: EnrollmentPhase,
+    capture_started_at: Option<Instant>,
+    saw_capture_framing: bool,
     capture_framing: Option<(FramingPosition, u64)>,
     count: Option<u8>,
     /// The framing guide stopped answering (timeout or connection error), with
@@ -1443,6 +1445,11 @@ struct CaptureObservation {
     text: String,
     runtime_context: Option<String>,
     qualification_context: Option<String>,
+    /// `Some(true)` when enrollment will run the one-time capture-qualification
+    /// check (`Unmeasured`/`Inconclusive`), `Some(false)` when enrollment skips
+    /// it (`Measured`, `NoIrPair`, `NoCamera`, `ContextChanged`,
+    /// `RuntimeDegraded`), and `None` when stored state is unknown/unreadable.
+    needs_calibration: Option<bool>,
 }
 
 fn format_capture_qualification(response: Response) -> Option<CaptureObservation> {
@@ -1467,6 +1474,18 @@ fn format_capture_qualification(response: Response) -> Option<CaptureObservation
         qualification_reason,
         runtime_degradation,
     );
+    let needs_calibration = match &report {
+        crate::doctor::CaptureModeReport::Unmeasured
+        | crate::doctor::CaptureModeReport::Inconclusive(_) => Some(true),
+        crate::doctor::CaptureModeReport::Measured(_, _)
+        | crate::doctor::CaptureModeReport::NoIrPair
+        | crate::doctor::CaptureModeReport::NoCamera
+        | crate::doctor::CaptureModeReport::ContextChanged(_)
+        | crate::doctor::CaptureModeReport::RuntimeDegraded(_) => Some(false),
+        crate::doctor::CaptureModeReport::Unreadable(_)
+        | crate::doctor::CaptureModeReport::QueryUnavailable(_)
+        | crate::doctor::CaptureModeReport::Overridden(_) => None,
+    };
     let (_, text) = crate::doctor::capture_mode_report_line(&report);
     let runtime_context = runtime_context
         .map(|value| printable(&value))
@@ -1481,6 +1500,7 @@ fn format_capture_qualification(response: Response) -> Option<CaptureObservation
         text,
         runtime_context,
         qualification_context,
+        needs_calibration,
     })
 }
 

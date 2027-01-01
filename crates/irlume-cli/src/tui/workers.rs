@@ -107,6 +107,8 @@ impl App {
             last: None,
             viewfinder: None,
             phase: EnrollmentPhase::default(),
+            capture_started_at: None,
+            saw_capture_framing: false,
             capture_framing: None,
             count: None,
             stalled: None,
@@ -157,6 +159,8 @@ impl App {
             last: None,
             viewfinder: None,
             phase: EnrollmentPhase::default(),
+            capture_started_at: None,
+            saw_capture_framing: false,
             capture_framing: None,
             count: None,
             stalled: None,
@@ -766,6 +770,8 @@ impl App {
                         self.log('·', "approve the system authentication dialog if prompted");
                         if let Some(e) = &mut self.enroll {
                             e.phase = EnrollmentPhase::Authorizing;
+                            e.capture_started_at = None;
+                            e.saw_capture_framing = false;
                             e.count = None;
                             e.viewfinder = None;
                             e.capture_framing = None;
@@ -774,8 +780,11 @@ impl App {
                         }
                     }
                     WMsg::CaptureStarted => {
+                        let started_at = self.now();
                         if let Some(e) = &mut self.enroll {
                             e.phase = EnrollmentPhase::Capturing;
+                            e.capture_started_at = Some(started_at);
+                            e.saw_capture_framing = false;
                             e.count = None;
                             e.capture_framing = None;
                         }
@@ -783,6 +792,8 @@ impl App {
                     WMsg::LegacyScanRequested => {
                         if let Some(e) = &mut self.enroll {
                             e.phase = EnrollmentPhase::LegacyScan;
+                            e.capture_started_at = None;
+                            e.saw_capture_framing = false;
                             e.last = None;
                             e.count = None;
                             e.viewfinder = None;
@@ -796,6 +807,7 @@ impl App {
                         if let Some(e) = self.enroll.as_mut().filter(|e| {
                             e.phase == EnrollmentPhase::Capturing && e.session_merge.is_none()
                         }) {
+                            e.saw_capture_framing = true;
                             e.capture_framing = position
                                 .filter(|position| position.in_bounds())
                                 .filter(|_| {
@@ -815,6 +827,8 @@ impl App {
                     } => {
                         if let Some(e) = &mut self.enroll {
                             e.phase = EnrollmentPhase::Framing;
+                            e.capture_started_at = None;
+                            e.saw_capture_framing = false;
                             e.capture_framing = None;
                             let position = report
                                 .viewfinder
@@ -847,6 +861,8 @@ impl App {
                     WMsg::Stall(err) => {
                         if let Some(e) = &mut self.enroll {
                             e.phase = EnrollmentPhase::Framing;
+                            e.capture_started_at = None;
+                            e.saw_capture_framing = false;
                             e.stalled = Some(err);
                             e.count = None;
                             e.last = None;

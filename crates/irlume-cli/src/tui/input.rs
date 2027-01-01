@@ -3672,6 +3672,8 @@ impl App {
             last: None,
             viewfinder: None,
             phase: EnrollmentPhase::default(),
+            capture_started_at: None,
+            saw_capture_framing: false,
             capture_framing: None,
             count: None,
             stalled: None,

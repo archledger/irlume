@@ -4869,9 +4869,10 @@ fn act_holding_lock(
     // Ok("starting"); 21s measured exec-to-serving on a ThinkPad X13). In that
     // window capabilities cannot be established on a machine with no
     // configured pair, and the guard below would refuse the very migration
-    // the scriptlet exists to run. A starting daemon is worth waiting for;
-    // a dead or unreachable one is not, so the wait watches the
-    // classification and stops the moment it is anything but Starting.
+    // the scriptlet exists to run. A starting daemon is worth waiting for (up
+    // to 60s), and early-boot `irlumed.socket` activation can briefly time out
+    // before `irlumed` enters its accept loop (bounded to 10s of consecutive
+    // timeouts); a missing, refused, or denied socket exits immediately.
     if enable {
         wait_for_daemon_start();
     }
@@ -5273,16 +5274,75 @@ fn act_holding_lock(
     }
 }
 
+/// Bounded wait for a starting `irlumed` during boot or package upgrades.
+const DAEMON_START_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Bounded grace for consecutive transient socket timeouts before `irlumed`
+/// enters its early accept loop under `irlumed.socket` activation (or during a
+/// brief boot I/O spike), without making a wedged socket hang for the full
+/// startup budget.
+const DAEMON_START_TRANSIENT_TIMEOUT_BUDGET: std::time::Duration =
+    std::time::Duration::from_secs(10);
+
+const DAEMON_START_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
 fn wait_for_daemon_start() {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while crate::commands::classify_reach(irlume_common::client::request_poll(
-        &irlume_common::Request::Ping,
-    )) == crate::commands::DaemonReach::Starting
-    {
-        if std::time::Instant::now() >= deadline {
-            break;
+    wait_for_daemon_start_with(
+        DAEMON_START_WAIT_BUDGET,
+        DAEMON_START_TRANSIENT_TIMEOUT_BUDGET,
+        DAEMON_START_POLL_INTERVAL,
+        std::time::Instant::now,
+        std::thread::sleep,
+        || irlume_common::client::request_poll(&irlume_common::Request::Ping),
+    );
+}
+
+fn wait_for_daemon_start_with<FNow, FSleep, FPing>(
+    starting_budget: std::time::Duration,
+    transient_budget: std::time::Duration,
+    poll_interval: std::time::Duration,
+    mut now: FNow,
+    mut sleep: FSleep,
+    mut ping: FPing,
+) where
+    FNow: FnMut() -> std::time::Instant,
+    FSleep: FnMut(std::time::Duration),
+    FPing: FnMut() -> std::io::Result<irlume_common::Response>,
+{
+    let start = now();
+    let mut transient_since: Option<std::time::Instant> = None;
+    loop {
+        let attempt_at = now();
+        let reply = ping();
+        let after = now();
+        let starting_rem = starting_budget.saturating_sub(after.saturating_duration_since(start));
+        let transient_timeout = matches!(
+            &reply,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                )
+        );
+        if crate::commands::classify_reach(reply) == crate::commands::DaemonReach::Starting {
+            transient_since = None;
+            if starting_rem <= poll_interval {
+                break;
+            }
+            sleep(poll_interval);
+            continue;
         }
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        if transient_timeout {
+            let since = *transient_since.get_or_insert(attempt_at);
+            let transient_rem =
+                transient_budget.saturating_sub(after.saturating_duration_since(since));
+            if starting_rem.min(transient_rem) <= poll_interval {
+                break;
+            }
+            sleep(poll_interval);
+            continue;
+        }
+        break;
     }
 }
 

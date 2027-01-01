@@ -14,7 +14,6 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{BorderType, Shadow};
 use ratatui::Frame;
 use std::sync::OnceLock;
-#[cfg(not(test))]
 use std::time::{Duration, Instant};
 
 /// Detected terminal background polarity.
@@ -989,8 +988,82 @@ pub(super) fn response_has_da1_end(buf: &[u8]) -> bool {
     false
 }
 
-/// Probe terminal background RGB via a DA1-fenced OSC 11 query with a
-/// 100 ms local ceiling. Never compiled into unit tests.
+/// Initial wait ceiling for a startup DA1-fenced OSC 11 query. Warm local
+/// terminals answer the DA1 fence within a few milliseconds and exit early;
+/// 350 ms absorbs cold terminal startup latency (such as newly launched
+/// Konsole under desktop load) so late OSC replies do not leak into crossterm.
+const OSC11_PROBE_TIMEOUT: Duration = Duration::from_millis(350);
+
+/// Additional grace once the terminal has already started answering with an
+/// escape sequence (`0x1b`) before the DA1 fence completes, so a chunked
+/// reply is drained whole rather than sliced in half onto stdin.
+const OSC11_INFLIGHT_GRACE: Duration = Duration::from_millis(150);
+
+/// Cap on bytes buffered from the startup OSC 11 + DA1 query.
+const OSC11_MAX_RESPONSE_BYTES: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Osc11Poll {
+    Data(usize),
+    Timeout,
+    Interrupted,
+    Stop,
+}
+
+fn read_osc11_response_with<FNow, FPoll>(
+    initial_timeout: Duration,
+    inflight_grace: Duration,
+    mut now: FNow,
+    mut poll_read: FPoll,
+) -> Vec<u8>
+where
+    FNow: FnMut() -> Instant,
+    FPoll: FnMut(Duration, &mut [u8]) -> Osc11Poll,
+{
+    let mut phase_start = now();
+    let mut phase_budget = initial_timeout;
+    let mut grace_applied = false;
+    let mut buf = Vec::with_capacity(128);
+    let mut chunk = [0u8; 64];
+    while buf.len() < OSC11_MAX_RESPONSE_BYTES {
+        let current = now();
+        let remaining = phase_budget.saturating_sub(current.saturating_duration_since(phase_start));
+        if remaining.is_zero() {
+            if !grace_applied && !inflight_grace.is_zero() && buf.contains(&0x1b) {
+                grace_applied = true;
+                phase_start = current;
+                phase_budget = inflight_grace;
+                continue;
+            }
+            break;
+        }
+        match poll_read(remaining, &mut chunk) {
+            Osc11Poll::Data(0) | Osc11Poll::Stop => break,
+            Osc11Poll::Interrupted => continue,
+            Osc11Poll::Timeout => {
+                if !grace_applied && !inflight_grace.is_zero() && buf.contains(&0x1b) {
+                    grace_applied = true;
+                    phase_start = now();
+                    phase_budget = inflight_grace;
+                    continue;
+                }
+                break;
+            }
+            Osc11Poll::Data(n) => {
+                let take = n.min(chunk.len()).min(OSC11_MAX_RESPONSE_BYTES - buf.len());
+                buf.extend_from_slice(&chunk[..take]);
+                if response_has_da1_end(&buf) {
+                    break;
+                }
+            }
+        }
+    }
+    buf
+}
+
+/// Probe terminal background RGB via a DA1-fenced OSC 11 query with a bounded
+/// local ceiling and in-flight escape completion grace. Never compiled into
+/// unit tests.
 #[cfg(not(test))]
 fn probe_osc11_bg(timeout: Duration) -> Option<(u8, u8, u8)> {
     use std::io::{IsTerminal, Read, Write};
@@ -1005,48 +1078,42 @@ fn probe_osc11_bg(timeout: Duration) -> Option<(u8, u8, u8)> {
         return None;
     }
     let fd = stdin.as_raw_fd();
-    let deadline = Instant::now() + timeout;
-    let mut buf = Vec::with_capacity(128);
-    let mut chunk = [0u8; 64];
-    while buf.len() < 256 {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        let timeout_ms = remaining
-            .as_nanos()
-            .div_ceil(1_000_000)
-            .min(i32::MAX as u128) as i32;
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `pfd` is a valid stack-allocated `pollfd` for the open
-        // standard input descriptor and `nfds` is 1.
-        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-        if rc < 0 {
-            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            break;
-        }
-        if rc == 0 || (pfd.revents & libc::POLLIN) == 0 {
-            break;
-        }
-        match stdin.read(&mut chunk) {
-            Ok(0) => break,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-            Ok(n) => {
-                let take = n.min(256 - buf.len());
-                buf.extend_from_slice(&chunk[..take]);
-                if response_has_da1_end(&buf) {
-                    break;
+    let buf = read_osc11_response_with(
+        timeout,
+        OSC11_INFLIGHT_GRACE,
+        Instant::now,
+        |remaining, chunk| {
+            let timeout_ms = remaining
+                .as_nanos()
+                .div_ceil(1_000_000)
+                .min(i32::MAX as u128) as i32;
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` is a valid stack-allocated `pollfd` for the open
+            // standard input descriptor and `nfds` is 1.
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if rc < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    return Osc11Poll::Interrupted;
                 }
+                return Osc11Poll::Stop;
             }
-        }
-    }
+            if rc == 0 {
+                return Osc11Poll::Timeout;
+            }
+            if (pfd.revents & libc::POLLIN) == 0 {
+                return Osc11Poll::Stop;
+            }
+            match stdin.read(chunk) {
+                Ok(n) => Osc11Poll::Data(n),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Osc11Poll::Interrupted,
+                Err(_) => Osc11Poll::Stop,
+            }
+        },
+    );
     parse_osc11_rgb(&buf)
 }
 
@@ -1101,7 +1168,7 @@ pub(super) fn init_runtime_theme(high_contrast: bool) {
                 is_ssh,
                 in_mux,
             ) {
-                probe_osc11_bg(Duration::from_millis(100))
+                probe_osc11_bg(OSC11_PROBE_TIMEOUT)
             } else {
                 None
             }
@@ -1805,5 +1872,244 @@ mod tests {
             .muted_style()
             .add_modifier
             .contains(Modifier::DIM));
+    }
+
+    #[test]
+    fn osc11_probe_absorbs_cold_terminal_reply_and_inflight_chunk_without_leaking() {
+        use std::cell::Cell;
+
+        assert!(
+            OSC11_PROBE_TIMEOUT >= Duration::from_millis(300),
+            "startup OSC 11 ceiling must cover cold terminal launch latency"
+        );
+
+        // 1. Cold-starting terminal answering at 180 ms (previously missed the 100 ms cutoff).
+        let base = Instant::now();
+        let clock = Cell::new(base);
+        let mut step = 0usize;
+        let reply = b"\x1b]11;rgb:2323/2626/2727\x1b\\\x1b[?62;1;4c";
+        let buf = read_osc11_response_with(
+            OSC11_PROBE_TIMEOUT,
+            OSC11_INFLIGHT_GRACE,
+            || clock.get(),
+            |remaining, chunk| {
+                step += 1;
+                assert!(remaining >= Duration::from_millis(180));
+                clock.set(clock.get() + Duration::from_millis(180));
+                chunk[..reply.len()].copy_from_slice(reply);
+                Osc11Poll::Data(reply.len())
+            },
+        );
+        assert_eq!(step, 1, "DA1 terminator must exit immediately");
+        assert_eq!(parse_osc11_rgb(&buf), Some((0x23, 0x26, 0x27)));
+        assert!(response_has_da1_end(&buf));
+
+        // 2. Chunked reply starting at 330 ms and finishing DA1 at 420 ms gets in-flight grace.
+        let clock = Cell::new(base);
+        let mut calls = 0usize;
+        let part1 = b"\x1b]11;rgb:2323/";
+        let part2 = b"2626/2727\x1b\\\x1b[?62;c";
+        let buf = read_osc11_response_with(
+            OSC11_PROBE_TIMEOUT,
+            OSC11_INFLIGHT_GRACE,
+            || clock.get(),
+            |_remaining, chunk| {
+                calls += 1;
+                match calls {
+                    1 => {
+                        clock.set(clock.get() + Duration::from_millis(330));
+                        chunk[..part1.len()].copy_from_slice(part1);
+                        Osc11Poll::Data(part1.len())
+                    }
+                    2 => {
+                        // Initial 350 ms window elapses before chunk 2 arrives.
+                        clock.set(clock.get() + Duration::from_millis(20));
+                        Osc11Poll::Timeout
+                    }
+                    3 => {
+                        // Second chunk arrives 70 ms into the 150 ms in-flight grace.
+                        clock.set(clock.get() + Duration::from_millis(70));
+                        chunk[..part2.len()].copy_from_slice(part2);
+                        Osc11Poll::Data(part2.len())
+                    }
+                    _ => panic!("unexpected extra poll after DA1 completion"),
+                }
+            },
+        );
+        assert_eq!(calls, 3);
+        assert_eq!(parse_osc11_rgb(&buf), Some((0x23, 0x26, 0x27)));
+        assert!(response_has_da1_end(&buf));
+    }
+
+    #[test]
+    fn osc11_probe_stops_at_initial_timeout_when_silent_or_plain_text() {
+        use std::cell::Cell;
+
+        let base = Instant::now();
+        // Silent terminal (no bytes) stops at the initial deadline without extra grace.
+        let clock = Cell::new(base);
+        let mut calls = 0usize;
+        let buf = read_osc11_response_with(
+            OSC11_PROBE_TIMEOUT,
+            OSC11_INFLIGHT_GRACE,
+            || clock.get(),
+            |remaining, _chunk| {
+                calls += 1;
+                clock.set(clock.get() + remaining);
+                Osc11Poll::Timeout
+            },
+        );
+        assert_eq!(calls, 1);
+        assert!(buf.is_empty());
+        assert_eq!(clock.get().duration_since(base), OSC11_PROBE_TIMEOUT);
+
+        // Plain user type-ahead without ESC does not trigger the in-flight escape grace.
+        let clock = Cell::new(base);
+        let mut calls = 0usize;
+        let buf = read_osc11_response_with(
+            OSC11_PROBE_TIMEOUT,
+            OSC11_INFLIGHT_GRACE,
+            || clock.get(),
+            |remaining, chunk| {
+                calls += 1;
+                if calls == 1 {
+                    clock.set(clock.get() + Duration::from_millis(50));
+                    chunk[0] = b'j';
+                    Osc11Poll::Data(1)
+                } else {
+                    clock.set(clock.get() + remaining);
+                    Osc11Poll::Timeout
+                }
+            },
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(buf, b"j");
+        assert_eq!(clock.get().duration_since(base), OSC11_PROBE_TIMEOUT);
+
+        // EOF or poll error (`Osc11Poll::Stop`) exits immediately without grace even mid-escape.
+        let clock = Cell::new(base);
+        let mut calls = 0usize;
+        let partial = b"\x1b]11;rgb:";
+        let buf = read_osc11_response_with(
+            OSC11_PROBE_TIMEOUT,
+            OSC11_INFLIGHT_GRACE,
+            || clock.get(),
+            |_remaining, chunk| {
+                calls += 1;
+                if calls == 1 {
+                    clock.set(clock.get() + Duration::from_millis(20));
+                    chunk[..partial.len()].copy_from_slice(partial);
+                    Osc11Poll::Data(partial.len())
+                } else {
+                    Osc11Poll::Stop
+                }
+            },
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(buf, partial);
+        assert_eq!(clock.get().duration_since(base), Duration::from_millis(20));
+
+        // Zero-byte EOF (`Osc11Poll::Data(0)`) exits immediately without grace.
+        let clock = Cell::new(base);
+        let mut calls = 0usize;
+        let buf = read_osc11_response_with(
+            OSC11_PROBE_TIMEOUT,
+            OSC11_INFLIGHT_GRACE,
+            || clock.get(),
+            |_remaining, chunk| {
+                calls += 1;
+                if calls == 1 {
+                    chunk[..partial.len()].copy_from_slice(partial);
+                    Osc11Poll::Data(partial.len())
+                } else {
+                    Osc11Poll::Data(0)
+                }
+            },
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(buf, partial);
+
+        // Zero initial timeout exits immediately without polling.
+        let clock = Cell::new(base);
+        let buf = read_osc11_response_with(
+            Duration::ZERO,
+            OSC11_INFLIGHT_GRACE,
+            || clock.get(),
+            |_remaining, _chunk| panic!("zero timeout must not poll"),
+        );
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn osc11_probe_recomputes_budget_on_eintr_caps_grace_once_and_clamps_bytes() {
+        use std::cell::Cell;
+
+        let base = Instant::now();
+
+        // 1. Repeated EINTR shrinks `remaining` against the phase budget and never stretches it.
+        let clock = Cell::new(base);
+        let mut seen_remaining = Vec::new();
+        let buf = read_osc11_response_with(
+            Duration::from_millis(350),
+            Duration::from_millis(150),
+            || clock.get(),
+            |remaining, _chunk| {
+                seen_remaining.push(remaining);
+                clock.set(clock.get() + Duration::from_millis(100));
+                Osc11Poll::Interrupted
+            },
+        );
+        assert!(buf.is_empty());
+        assert_eq!(
+            seen_remaining,
+            vec![
+                Duration::from_millis(350),
+                Duration::from_millis(250),
+                Duration::from_millis(150),
+                Duration::from_millis(50),
+            ]
+        );
+
+        // 2. Stalled partial escape uses the 150 ms grace at most once (including via remaining==0).
+        let clock = Cell::new(base);
+        let mut calls = 0usize;
+        let partial = b"\x1b]11;rgb:2323/";
+        let buf = read_osc11_response_with(
+            Duration::from_millis(350),
+            Duration::from_millis(150),
+            || clock.get(),
+            |remaining, chunk| {
+                calls += 1;
+                if calls == 1 {
+                    // Arrive right at the initial 350 ms mark so the next loop hits remaining.is_zero().
+                    clock.set(clock.get() + remaining);
+                    chunk[..partial.len()].copy_from_slice(partial);
+                    Osc11Poll::Data(partial.len())
+                } else {
+                    assert_eq!(remaining, Duration::from_millis(150));
+                    clock.set(clock.get() + remaining);
+                    Osc11Poll::Timeout
+                }
+            },
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(buf, partial);
+        assert_eq!(clock.get().duration_since(base), Duration::from_millis(500));
+
+        // 3. Oversized Data(n) clamps safely to chunk.len() and stops at OSC11_MAX_RESPONSE_BYTES.
+        let clock = Cell::new(base);
+        let mut calls = 0usize;
+        let buf = read_osc11_response_with(
+            Duration::from_millis(350),
+            Duration::from_millis(150),
+            || clock.get(),
+            |_remaining, chunk| {
+                calls += 1;
+                chunk.fill(b'x');
+                Osc11Poll::Data(chunk.len() + 32)
+            },
+        );
+        assert_eq!(calls, 4);
+        assert_eq!(buf.len(), OSC11_MAX_RESPONSE_BYTES);
     }
 }

@@ -2365,3 +2365,203 @@ fn enroll_esc_cancels_and_signals_the_worker_to_stop() {
     );
     drain_loads(&mut app);
 }
+
+#[test]
+fn enrollment_shows_calibration_hint_before_scan_one_and_clears_on_progress() {
+    let _guard = dead_socket();
+    let mut app = test_app();
+    app.screen = SC_PROFILES;
+    let t0 = Instant::now();
+    app.clock_override = Some(t0);
+    let (tx, enrollment) = fake_enroll(0, 10);
+    app.enroll = Some(enrollment);
+
+    tx.send(WMsg::CaptureStarted).unwrap();
+    app.poll();
+
+    // Immediately after CaptureStarted on an unobserved camera, keep default privacy line.
+    let initial = draw_text_at(&app, 128, 48);
+    let guide_row = initial
+        .lines()
+        .position(|line| line.contains("Framing guide"))
+        .expect("framing guide header");
+    assert!(initial.contains("Keep facing the camera and hold still"));
+    assert!(initial.contains("Embeddings only"));
+    assert!(!initial.contains("Calibrating camera pair"));
+
+    // After 3 s still at 0 of 10 with no live framing frames, explain the one-time calibration
+    // without shifting `guide_row`.
+    app.clock_override = Some(t0 + Duration::from_secs(3));
+    let calibrating = draw_text_at(&app, 128, 48);
+    assert!(calibrating.contains("Keep facing the camera and hold still"));
+    assert!(
+        calibrating.contains("Calibrating camera pair before scan 1"),
+        "{calibrating}"
+    );
+    assert_eq!(
+        calibrating.lines().nth(guide_row),
+        initial.lines().nth(guide_row),
+        "calibration detail line must not shift the framing guide row"
+    );
+    // Narrow 80x24 pane clips cleanly without panicking or dropping the cue.
+    let narrow = draw_text_at(&app, 80, 24);
+    assert!(narrow.contains("Keep facing the camera and hold still"));
+    assert!(narrow.contains("Calibrating camera pair"), "{narrow}");
+
+    // As soon as scan 1 arrives, the calibration hint clears back to the normal detail line.
+    tx.send(WMsg::Captured(1, 10)).unwrap();
+    app.poll();
+    let after_scan = draw_text_at(&app, 128, 48);
+    assert!(!after_scan.contains("Calibrating camera pair"));
+    assert!(after_scan.contains("1 of 10 captured"));
+    assert_eq!(
+        after_scan.lines().nth(guide_row),
+        initial.lines().nth(guide_row)
+    );
+
+    // RGB-only host (`ir_dev == None`) suppresses the 3 s calibration hint even under reduce_motion.
+    let mut rgb_only = test_app();
+    rgb_only.screen = SC_PROFILES;
+    rgb_only.reduce_motion = true;
+    rgb_only.clock_override = Some(t0);
+    rgb_only.health = Some(HealthInfo {
+        tier: "convenience".into(),
+        rgb_dev: Some("/dev/video0".into()),
+        ir_dev: None,
+        mesh: true,
+        adapter: false,
+        rgb_pad: Some(irlume_common::PadModelStatus::Loaded),
+        ir_pad: None,
+        version: env!("CARGO_PKG_VERSION").into(),
+        apparmor: None,
+        split_trust: Some(false),
+        model_cache: None,
+        debug_logging_active: Some(false),
+    });
+    let (tx_rgb, enroll_rgb) = fake_enroll(0, 10);
+    rgb_only.enroll = Some(enroll_rgb);
+    tx_rgb.send(WMsg::CaptureStarted).unwrap();
+    rgb_only.poll();
+    rgb_only.clock_override = Some(t0 + Duration::from_secs(10));
+    let rgb_text = draw_text_at(&rgb_only, 128, 48);
+    assert!(!rgb_text.contains("Calibrating camera pair"), "{rgb_text}");
+    drain_loads(&mut rgb_only);
+    wait_live_done(&mut rgb_only);
+
+    // Fresh pair-matched `needs_calibration: Some(false)` suppresses the 3 s hint even under reduce_motion.
+    let mut qualified = test_app();
+    qualified.screen = SC_PROFILES;
+    qualified.reduce_motion = true;
+    qualified.clock_override = Some(t0);
+    qualified.health = Some(HealthInfo {
+        tier: "secure".into(),
+        rgb_dev: Some("/dev/video0".into()),
+        ir_dev: Some("/dev/video2".into()),
+        mesh: true,
+        adapter: false,
+        rgb_pad: Some(irlume_common::PadModelStatus::Loaded),
+        ir_pad: Some(irlume_common::PadModelStatus::Loaded),
+        version: env!("CARGO_PKG_VERSION").into(),
+        apparmor: None,
+        split_trust: Some(false),
+        model_cache: None,
+        debug_logging_active: Some(false),
+    });
+    qualified.capture_mode = Some(CaptureObservation {
+        rgb: "/dev/video0".into(),
+        ir: "/dev/video2".into(),
+        text: "concurrent (measured)".into(),
+        runtime_context: None,
+        qualification_context: None,
+        needs_calibration: Some(false),
+    });
+    qualified
+        .freshness
+        .observation_mut(Source::Qualification)
+        .record(true, t0);
+    let (tx_q, enroll_q) = fake_enroll(0, 10);
+    qualified.enroll = Some(enroll_q);
+    tx_q.send(WMsg::CaptureStarted).unwrap();
+    qualified.poll();
+    qualified.clock_override = Some(t0 + Duration::from_secs(10));
+    let q_text = draw_text_at(&qualified, 128, 48);
+    assert!(!q_text.contains("Calibrating camera pair"), "{q_text}");
+
+    // Stale or pair-mismatched `needs_calibration: Some(true)` does NOT fire at t=0.
+    qualified.capture_mode = Some(CaptureObservation {
+        rgb: "/dev/video0".into(),
+        ir: "/dev/video2".into(),
+        text: "unmeasured".into(),
+        runtime_context: None,
+        qualification_context: None,
+        needs_calibration: Some(true),
+    });
+    qualified
+        .freshness
+        .observation_mut(Source::Qualification)
+        .invalidate();
+    qualified.clock_override = Some(t0);
+    let (tx_stale, enroll_stale) = fake_enroll(0, 10);
+    qualified.enroll = Some(enroll_stale);
+    tx_stale.send(WMsg::CaptureStarted).unwrap();
+    qualified.poll();
+    let stale_text = draw_text_at(&qualified, 128, 48);
+    assert!(
+        !stale_text.contains("Calibrating camera pair"),
+        "invalidated qualification must not fire immediately at t=0: {stale_text}"
+    );
+    // Pair mismatch (different IR node) with fresh observation also does NOT fire at t=0.
+    qualified.capture_mode.as_mut().unwrap().ir = "/dev/video9".into();
+    qualified
+        .freshness
+        .observation_mut(Source::Qualification)
+        .record(true, t0);
+    let mismatch_text = draw_text_at(&qualified, 128, 48);
+    assert!(
+        !mismatch_text.contains("Calibrating camera pair"),
+        "pair-mismatched qualification must not fire immediately at t=0: {mismatch_text}"
+    );
+    drain_loads(&mut qualified);
+    wait_live_done(&mut qualified);
+
+    // Fresh pair-matched `needs_calibration: Some(true)` shows immediately at t=0,
+    // and any CaptureFraming event (even `position: None`) latches it off permanently.
+    let (tx2, enrollment2) = fake_enroll(0, 10);
+    app.enroll = Some(enrollment2);
+    app.clock_override = Some(t0);
+    app.capture_mode = Some(CaptureObservation {
+        rgb: "/dev/video0".into(),
+        ir: "/dev/video2".into(),
+        text: "unmeasured".into(),
+        runtime_context: None,
+        qualification_context: None,
+        needs_calibration: Some(true),
+    });
+    app.freshness
+        .observation_mut(Source::Qualification)
+        .record(true, t0);
+    tx2.send(WMsg::CaptureStarted).unwrap();
+    app.poll();
+    let immediate = draw_text_at(&app, 128, 48);
+    assert!(
+        immediate.contains("Calibrating camera pair before scan 1"),
+        "{immediate}"
+    );
+
+    // Even a `position: None` live framing event proves scan capture has begun and latches it off.
+    tx2.send(WMsg::CaptureFraming {
+        position: None,
+        sampled_mono_ms: irlume_common::enrollment_monotonic_ms().unwrap(),
+    })
+    .unwrap();
+    app.poll();
+    app.clock_override = Some(t0 + Duration::from_secs(10));
+    let after_none_framing = draw_text_at(&app, 128, 48);
+    assert!(
+        !after_none_framing.contains("Calibrating camera pair"),
+        "CaptureFraming(None) must latch calibration hint off without flickering back: {after_none_framing}"
+    );
+
+    drain_loads(&mut app);
+    wait_live_done(&mut app);
+}

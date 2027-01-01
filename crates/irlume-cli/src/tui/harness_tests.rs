@@ -296,6 +296,8 @@ fn fake_enroll(base: usize, target: usize) -> (mpsc::Sender<WMsg>, EnrollUi) {
             last: None,
             viewfinder: None,
             phase: EnrollmentPhase::default(),
+            capture_started_at: None,
+            saw_capture_framing: false,
             capture_framing: None,
             count: None,
             stalled: None,

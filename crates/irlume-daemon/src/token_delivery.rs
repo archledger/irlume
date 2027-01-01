@@ -49,6 +49,7 @@ pub(super) fn acquire_cancellable(
         .env_clear()
         .env("LANG", "C")
         .env("PATH", "/usr/bin:/bin:/run/current-system/sw/bin");
+    crate::close_fds_above_stdio(&mut command);
     let files = observe_cancellable(
         &mut command,
         user,

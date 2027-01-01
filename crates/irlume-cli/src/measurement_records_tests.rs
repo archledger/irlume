@@ -242,3 +242,34 @@ fn opened_file_owned_by_another_uid_is_rejected() {
     assert!(private_file(&metadata, metadata.uid()));
     assert!(!private_file(&metadata, metadata.uid().wrapping_add(1)));
 }
+
+#[test]
+fn publish_to_writes_private_destination_without_overwriting_and_cleans_staging() {
+    let fixture = Fixture::new();
+    let mut artifact = fixture.artifact();
+    write_private(&artifact.path);
+    let expected = fs::read_to_string(&artifact.path).unwrap();
+
+    // Existing file or symlink destination must be refused without overwriting.
+    let existing = fixture.0.join("existing.json");
+    fs::write(&existing, "keep").unwrap();
+    assert!(artifact.publish_to(&existing).is_err());
+    assert_eq!(fs::read_to_string(&existing).unwrap(), "keep");
+
+    let dangling = fixture.0.join("dangling.json");
+    symlink("absent", &dangling).unwrap();
+    assert!(artifact.publish_to(&dangling).is_err());
+    assert!(fs::symlink_metadata(&dangling)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    // Fresh destination receives the exact JSON with mode 0600, and finish()
+    // removes the staging directory.
+    let dest = fixture.0.join("published.json");
+    artifact.publish_to(&dest).unwrap();
+    assert_eq!(fs::read_to_string(&dest).unwrap(), expected);
+    assert_eq!(fs::symlink_metadata(&dest).unwrap().mode() & 0o777, 0o600);
+    artifact.finish().unwrap();
+    assert!(!fixture.0.join("output").exists());
+}

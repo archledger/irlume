@@ -18,15 +18,8 @@ const LEAF: &str = "record.tmp";
 #[path = "measurement_records_tests.rs"]
 mod tests;
 
-fn read_records(file: File) -> Result<Vec<MeasurementRecord>, String> {
-    let mut text = String::new();
-    file.take(MAX_BYTES + 1)
-        .read_to_string(&mut text)
-        .map_err(|e| e.to_string())?;
-    if text.len() as u64 > MAX_BYTES {
-        return Err("measurement artifact exceeds 16 MiB".into());
-    }
-    let records: Vec<MeasurementRecord> = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+fn parse_records(text: &str) -> Result<Vec<MeasurementRecord>, String> {
+    let records: Vec<MeasurementRecord> = serde_json::from_str(text).map_err(|e| e.to_string())?;
     if records.is_empty() {
         return Err("measurement artifact contains no records".into());
     }
@@ -34,6 +27,22 @@ fn read_records(file: File) -> Result<Vec<MeasurementRecord>, String> {
         record.evaluate_acceptance().map_err(|e| format!("{e:?}"))?;
     }
     Ok(records)
+}
+
+fn read_text(file: File) -> Result<String, String> {
+    let mut text = String::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    if text.len() as u64 > MAX_BYTES {
+        return Err("measurement artifact exceeds 16 MiB".into());
+    }
+    Ok(text)
+}
+
+fn read_records(file: File) -> Result<Vec<MeasurementRecord>, String> {
+    let text = read_text(file)?;
+    parse_records(&text)
 }
 
 pub(crate) fn read_reference(path: &str) -> Result<Vec<MeasurementRecord>, String> {
@@ -69,7 +78,6 @@ pub(crate) fn output_path(raw: &str) -> Result<String, String> {
         .ok_or("output has no parent")?
         .canonicalize()
         .map_err(|e| format!("cannot resolve output parent: {e}"))?;
-    shared_path(&parent)?;
     let path = parent.join(absolute.file_name().ok_or("output has no filename")?);
     match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -176,6 +184,14 @@ pub(crate) struct FreshArtifact {
 
 impl FreshArtifact {
     pub(crate) fn create() -> Result<Self, String> {
+        Self::create_with_prefix(".verify-record-")
+    }
+
+    pub(crate) fn create_emit() -> Result<Self, String> {
+        Self::create_with_prefix(".emit-record-")
+    }
+
+    fn create_with_prefix(prefix: &str) -> Result<Self, String> {
         let root_path = irlume_common::state_dir()
             .canonicalize()
             .map_err(|e| format!("cannot resolve shared state directory: {e}"))?;
@@ -190,7 +206,7 @@ impl FreshArtifact {
             );
         }
         for _ in 0..16 {
-            let name = format!(".verify-record-{:032x}", rand::random::<u128>());
+            let name = format!("{prefix}{:032x}", rand::random::<u128>());
             let child = anchored(&root).join(&name);
             match fs::DirBuilder::new().mode(0o700).create(&child) {
                 Ok(()) => {}
@@ -241,7 +257,7 @@ impl FreshArtifact {
             .ok_or_else(|| "measurement path is not UTF-8".into())
     }
 
-    pub(crate) fn read(&mut self) -> Result<Vec<MeasurementRecord>, String> {
+    fn open_fresh(&mut self) -> Result<File, String> {
         self.check_directory()?;
         let file = OpenOptions::new()
             .read(true)
@@ -253,7 +269,41 @@ impl FreshArtifact {
             return Err("fresh artifact must be a private, caller-owned regular file".into());
         }
         self.observed = Some(metadata);
+        Ok(file)
+    }
+
+    pub(crate) fn read(&mut self) -> Result<Vec<MeasurementRecord>, String> {
+        let file = self.open_fresh()?;
         read_records(file)
+    }
+
+    /// Validate the staged daemon artifact and publish it to `dest` without
+    /// replacing any existing file or symlink, preserving mode `0600`.
+    pub(crate) fn publish_to(&mut self, dest: &Path) -> Result<Option<String>, String> {
+        let file = self.open_fresh()?;
+        let text = read_text(file)?;
+        parse_records(&text)?;
+        match fs::symlink_metadata(dest) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => return Err("output already exists".into()),
+            Err(e) => return Err(e.to_string()),
+        }
+        let mut artifact = irlume_common::artifact::SecureArtifact::create(dest, text.len() as u64)
+            .map_err(|e| format!("cannot create {} (0600): {e}", dest.display()))?;
+        artifact.write_chunk(text.as_bytes()).map_err(|e| {
+            let _ = fs::remove_file(artifact.partial_path());
+            format!(
+                "cannot write measurement evidence at {}: {e}",
+                dest.display()
+            )
+        })?;
+        let published = artifact.commit().map_err(|e| {
+            format!(
+                "cannot publish measurement evidence at {}: {e}",
+                dest.display()
+            )
+        })?;
+        Ok(published.durability_warning)
     }
 
     fn cleanup(&self) -> Result<(), String> {

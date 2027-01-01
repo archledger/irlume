@@ -182,6 +182,31 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden daemon camera seat enforcement, split-pair routing, startup
+  requalification, helper fd hygiene, and CLI/TUI camera handling: periodically
+  re-check `attempt_record::holds_an_active_seat` during non-root
+  `PositionSession` and `EnrollmentSession` pumps so VT or fast-user switches
+  immediately revoke off-seat camera sessions, and allow an admitted active-seat
+  non-root `Class::Auth` lock screen to preempt an off-seat non-root
+  `Class::Camera` job in `arbiter`; fix `Engine::may_select_account_camera` to
+  check an admitted selected split pair in `cameras.conf` before falling through
+  to ordinary `Fresh`/`Automatic` checks when an ordinary pin line is also
+  present; dispatch the startup `irlume-requalify` freshness check through
+  `arbiter.submit_background` with shutdown cancellation, current engine pair
+  lookup, and `LidState::Closed` skipping for built-in cameras; stage
+  `irlume camera-tune --emit-record` through a private `FreshArtifact` under
+  `state_dir()` so AppArmor-confined `irlumed` writes inside `/var/lib/irlume`
+  before the CLI publishes the validated user destination with `SecureArtifact`;
+  match split camera pairs across two distinct `CameraCandidate` entries in TUI
+  inventory checks (`observed_ir_pair`, `caps.ir_pair`, and
+  `ConfiguredPairIdentity` hotplug confirmation invalidation when
+  `split_trust == Some(true)`); make `irlume doctor` prefer daemon `Health`
+  camera selection (including RGB-only and split pairs) unless explicit device
+  environment variables are set, falling back to `select_pair` and `select_rgb`
+  only when the daemon is unavailable; and mark inherited fds `>= 3`
+  close-on-exec in `pre_exec` for daemon helper spawns (`token_delivery`,
+  `users`, `retry_recovery`).
+
 - Harden CLI `reseal`, PAM token stack inspection, NixOS lock-screen PAM
   placement, and TUI recovery parity: refuse unidentified armed envelopes
   (`armed: true, kind: None`) in `irlume reseal` regardless of whether the

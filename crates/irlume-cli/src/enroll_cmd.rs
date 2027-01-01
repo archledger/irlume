@@ -1941,19 +1941,25 @@ pub(crate) fn camera_tune(args: &[String]) -> std::process::ExitCode {
         },
         CameraTuneRecordMode::None => {}
     }
-    let mut fresh = if reference_records.is_some() {
-        match measurement_records::FreshArtifact::create() {
+    let mut fresh = match &parsed.record_mode {
+        CameraTuneRecordMode::Verify(_) => match measurement_records::FreshArtifact::create() {
             Ok(output) => Some(output),
             Err(error) => {
                 eprintln!("[camera-tune] cannot prepare fresh evidence: {error}");
                 return std::process::ExitCode::FAILURE;
             }
-        }
-    } else {
-        None
+        },
+        CameraTuneRecordMode::Emit(_) => match measurement_records::FreshArtifact::create_emit() {
+            Ok(output) => Some(output),
+            Err(error) => {
+                eprintln!("[camera-tune] cannot prepare measurement staging: {error}");
+                return std::process::ExitCode::FAILURE;
+            }
+        },
+        CameraTuneRecordMode::None => None,
     };
     let output_path = match fresh.as_ref().map(|output| output.path()).transpose() {
-        Ok(path) => path.or(emit_record_path),
+        Ok(path) => path,
         Err(error) => {
             eprintln!("[camera-tune] cannot prepare fresh evidence: {error}");
             return std::process::ExitCode::FAILURE;
@@ -1975,11 +1981,28 @@ pub(crate) fn camera_tune(args: &[String]) -> std::process::ExitCode {
         );
     let mut result = report_ok_response("camera-tune", response);
     if evidence_published {
-        if let CameraTuneRecordMode::Emit(path) = &parsed.record_mode {
-            eprintln!(
-                "[camera-tune] {path} is MEASUREMENT EVIDENCE, not a camera profile; \
-                 attach it to the PR that contributes this camera's tuning"
-            );
+        if let (CameraTuneRecordMode::Emit(raw), Some(dest), Some(output)) = (
+            &parsed.record_mode,
+            emit_record_path.as_deref(),
+            fresh.as_mut(),
+        ) {
+            match output.publish_to(std::path::Path::new(dest)) {
+                Ok(warning) => {
+                    if let Some(warning) = warning {
+                        eprintln!("[camera-tune] {warning}");
+                    }
+                    eprintln!(
+                        "[camera-tune] {raw} is MEASUREMENT EVIDENCE, not a camera profile; \
+                         attach it to the PR that contributes this camera's tuning"
+                    );
+                }
+                Err(error) => {
+                    eprintln!(
+                        "[camera-tune] cannot publish measurement evidence to {raw}: {error}"
+                    );
+                    result = std::process::ExitCode::FAILURE;
+                }
+            }
         }
     }
     if success {

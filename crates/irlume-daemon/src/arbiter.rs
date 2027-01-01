@@ -339,15 +339,30 @@ fn pop_prioritizing_root<T>(queue: &mut VecDeque<Job<T>>) -> Option<Job<T>> {
     }
 }
 
-fn can_preempt(active: ActiveWork, requester_uid: u32) -> bool {
+fn can_preempt(
+    active: ActiveWork,
+    requester_uid: u32,
+    holds_active_seat: impl Fn(u32) -> bool,
+) -> bool {
     if requester_uid == 0 {
         return !matches!(active, ActiveWork::Idle);
     }
-    matches!(active, ActiveWork::Background)
-        || matches!(
-            active,
-            ActiveWork::Job { class, uid } if uid == requester_uid && class != Class::Auth
-        )
+    match active {
+        ActiveWork::Idle => false,
+        ActiveWork::Background => true,
+        ActiveWork::Job { class, uid } => {
+            if class == Class::Auth {
+                return false;
+            }
+            if uid == requester_uid {
+                return true;
+            }
+            class == Class::Camera
+                && uid != 0
+                && holds_active_seat(requester_uid)
+                && !holds_active_seat(uid)
+        }
+    }
 }
 
 struct Inner<T> {
@@ -397,6 +412,7 @@ impl<T> Inner<T> {
 pub struct Arbiter<T> {
     inner: Mutex<Inner<T>>,
     ready: Condvar,
+    closed_cv: Condvar,
     cancel: CancelToken,
 }
 
@@ -420,6 +436,7 @@ impl<T> Arbiter<T> {
                 closed: false,
             }),
             ready: Condvar::new(),
+            closed_cv: Condvar::new(),
             cancel: CancelToken::new(),
         }
     }
@@ -443,11 +460,25 @@ impl<T> Arbiter<T> {
     /// Offer a request to the queue, additionally reporting whether a
     /// `Refusal::Busy` was caused by another account holding an authentication
     /// slot so innocent peers are not penalized in the accept-loop throttle.
+    #[cfg(test)]
     pub(crate) fn submit_checked(
         &self,
         class: Class,
         uid: u32,
         payload: T,
+    ) -> Result<(), (Refusal, bool)> {
+        self.submit_checked_with_seat(class, uid, payload, |_| true)
+    }
+
+    /// Offer a request to the queue, using `holds_active_seat` to determine
+    /// whether an active-seat non-root `Class::Auth` may preempt another
+    /// non-root account's off-seat `Class::Camera` operation.
+    pub(crate) fn submit_checked_with_seat(
+        &self,
+        class: Class,
+        uid: u32,
+        payload: T,
+        holds_active_seat: impl Fn(u32) -> bool,
     ) -> Result<(), (Refusal, bool)> {
         let mut inner = self.lock();
         if inner.closed {
@@ -462,11 +493,12 @@ impl<T> Arbiter<T> {
                     inner.auth_slots.push(uid);
                 }
                 // Any admitted authentication (including non-root lock screens)
-                // may preempt daemon background camera classification. Only
-                // root may preempt another uid's active work; a non-root peer
-                // may also ask its own non-auth job to yield (e.g. a user's
-                // lock-screen auth yielding their own framing session).
-                if can_preempt(inner.active, uid) {
+                // may preempt daemon background camera classification. Root may
+                // preempt any active work; a non-root peer may yield its own
+                // non-auth job, or preempt another non-root account's active
+                // camera job when the requester holds an active local seat and
+                // the camera owner no longer does.
+                if can_preempt(inner.active, uid, holds_active_seat) {
                     self.cancel.request_stop();
                 }
                 inner.auth.push_back(Job {
@@ -668,10 +700,39 @@ impl<T> Arbiter<T> {
         self.ready.notify_one();
     }
 
-    /// Stop accepting work and wake the worker so it can drain and exit.
+    /// Stop accepting work, drop any queued unrun background tasks, and wake
+    /// the worker and close waiters so shutdown completes cleanly.
     pub fn close(&self) {
-        self.lock().closed = true;
+        let dropped = {
+            let mut inner = self.lock();
+            inner.closed = true;
+            std::mem::take(&mut inner.background)
+        };
         self.ready.notify_all();
+        self.closed_cv.notify_all();
+        drop(dropped);
+    }
+
+    /// Wait up to `timeout` for [`Self::close`] to be called, returning `true`
+    /// if the arbiter closed before the deadline expired.
+    pub(crate) fn wait_until_closed(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut inner = self.lock();
+        while !inner.closed {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, result) = self
+                .closed_cv
+                .wait_timeout(inner, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner = guard;
+            if result.timed_out() {
+                return inner.closed;
+            }
+        }
+        true
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner<T>> {
@@ -1258,6 +1319,95 @@ mod tests {
             a.submit_checked(Class::Camera, 1000, "u1000-cam"),
             Err((Refusal::Busy, false)),
             "same uid's own auth must flag cross_account=false"
+        );
+    }
+
+    #[test]
+    fn active_seat_non_root_auth_preempts_off_seat_camera_only() {
+        let a = arb();
+        let token = a.cancel_token();
+
+        // Off-seat uid 1001 holds Class::Camera; active-seat uid 1000 Auth preempts it.
+        a.submit(Class::Camera, 1001, "u1001-cam").unwrap();
+        let cam = a.take().unwrap();
+        assert!(!token.stop_requested());
+        a.submit_checked_with_seat(Class::Auth, 1000, "u1000-lock", |uid| uid == 1000)
+            .unwrap();
+        assert!(
+            token.stop_requested(),
+            "active-seat non-root Auth must preempt off-seat non-root Camera"
+        );
+        assert!(
+            !token.cancel_requested(),
+            "seat preemption must use cooperative stop_requested, not cancel_requested"
+        );
+        a.finish(cam.class, cam.uid);
+        let auth = a.take().unwrap();
+        assert_eq!(auth.payload, "u1000-lock");
+        a.finish(auth.class, auth.uid);
+
+        // Multi-seat: both uid 1001 and uid 1000 hold active seats -> no preemption.
+        a.submit(Class::Camera, 1001, "u1001-active-cam").unwrap();
+        let cam = a.take().unwrap();
+        a.submit_checked_with_seat(Class::Auth, 1000, "u1000-seat1", |_| true)
+            .unwrap();
+        assert!(
+            !token.stop_requested(),
+            "active-seat non-root Auth must not preempt another active-seat Camera"
+        );
+        a.finish(cam.class, cam.uid);
+        let auth = a.take().unwrap();
+        a.finish(auth.class, auth.uid);
+
+        // Off-seat requester (uid 1000 not on seat) must not preempt off-seat Camera.
+        a.submit(Class::Camera, 1001, "u1001-offseat-cam").unwrap();
+        let cam = a.take().unwrap();
+        a.submit_checked_with_seat(Class::Auth, 1000, "u1000-offseat-auth", |_| false)
+            .unwrap();
+        assert!(
+            !token.stop_requested(),
+            "off-seat requester must not preempt another uid's Camera"
+        );
+        a.finish(cam.class, cam.uid);
+        let auth = a.take().unwrap();
+        a.finish(auth.class, auth.uid);
+
+        // Active-seat non-root Auth must NEVER preempt root Camera, off-seat Plain, or off-seat Auth.
+        for (class, owner_uid, label) in [
+            (Class::Camera, 0, "root-cam"),
+            (Class::Plain, 1001, "u1001-plain"),
+            (Class::Auth, 1001, "u1001-auth"),
+        ] {
+            a.submit(class, owner_uid, label).unwrap();
+            let active = a.take().unwrap();
+            a.submit_checked_with_seat(Class::Auth, 1000, "u1000-lock", |uid| uid == 1000)
+                .unwrap();
+            assert!(
+                !token.stop_requested(),
+                "active-seat non-root Auth must not preempt {label}"
+            );
+            a.finish(active.class, active.uid);
+            let next = a.take().unwrap();
+            a.finish(next.class, next.uid);
+        }
+    }
+
+    #[test]
+    fn wait_until_closed_wakes_on_close_and_returns_false_on_timeout() {
+        let open = arb();
+        assert!(!open.wait_until_closed(std::time::Duration::from_millis(5)));
+
+        let shared = Arc::new(arb());
+        let waiter = Arc::clone(&shared);
+        let started = std::time::Instant::now();
+        let handle =
+            std::thread::spawn(move || waiter.wait_until_closed(std::time::Duration::from_secs(5)));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        shared.close();
+        assert!(handle.join().unwrap());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "close() must wake wait_until_closed promptly"
         );
     }
 }

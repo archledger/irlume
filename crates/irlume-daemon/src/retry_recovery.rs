@@ -89,15 +89,16 @@ fn run_helper(
     if password.is_empty() || password.len() > 4096 || password.contains(&0) || !active() {
         return Err(REFUSED);
     }
-    let mut child = Command::new(helper)
+    let mut command = Command::new(helper);
+    command
         .arg(user)
         .env_clear()
         .env("LANG", "C")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| UNAVAILABLE)?;
+        .stderr(Stdio::null());
+    crate::close_fds_above_stdio(&mut command);
+    let mut child = command.spawn().map_err(|_| UNAVAILABLE)?;
     let deadline = Instant::now() + budget;
     // Linux pipes accommodate this bounded payload without waiting for the
     // reader; no unbounded stream is accepted. EOF terminates the secret.

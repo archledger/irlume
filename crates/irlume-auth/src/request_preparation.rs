@@ -1419,17 +1419,39 @@ impl Engine {
             return false;
         }
         let snapshot = irlume_common::split_publish::read_camera_selection();
+        let records = match snapshot.split() {
+            SplitReadState::Absent => &[][..],
+            SplitReadState::Valid {
+                records,
+                selected: Some(key),
+                ..
+            } => {
+                if !SplitTrustEntry::Authentication.admitted() {
+                    return false;
+                }
+                let view = irlume_camera::connected_pairs_with_split(records);
+                return view.ordinary.state
+                    == irlume_common::live_camera::CameraInventoryState::Current
+                    && view
+                        .split_pairs
+                        .iter()
+                        .filter(|pair| pair.pair_key().is_ok_and(|candidate| candidate == *key))
+                        .count()
+                        == 1;
+            }
+            SplitReadState::Valid {
+                records,
+                selected: None,
+                ..
+            } => records.as_slice(),
+            _ => return false,
+        };
         if !matches!(
             snapshot.observation().selection,
             CameraSelectionObservation::Fresh | CameraSelectionObservation::Automatic { .. }
         ) {
             return false;
         }
-        let records = match snapshot.split() {
-            SplitReadState::Absent => &[][..],
-            SplitReadState::Valid { records, .. } => records.as_slice(),
-            _ => return false,
-        };
         let view = irlume_camera::connected_pairs_with_split(records);
         view.ordinary.state == irlume_common::live_camera::CameraInventoryState::Current
             && (!view.ordinary.pairs.is_empty() || !view.split_pairs.is_empty())

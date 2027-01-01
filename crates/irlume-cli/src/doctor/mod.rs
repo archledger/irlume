@@ -1535,11 +1535,13 @@ pub(crate) fn selected_rgb_usb_streaming_check(
 ) {
     use crate::doctor_report::State;
     if let Some((rgb_node, _)) = pair {
-        if let Some(diag) = irlume_camera::usb_streaming_diagnostics(rgb_node) {
-            let detail = format_usb_streaming_diagnostics_detail(&diag);
-            dout!(report, "{}", format_usb_streaming_diagnostics_line(&diag));
-            report.check_detail("rgb-usb-streaming", State::Info, detail);
-            return;
+        if !rgb_node.is_empty() {
+            if let Some(diag) = irlume_camera::usb_streaming_diagnostics(rgb_node) {
+                let detail = format_usb_streaming_diagnostics_detail(&diag);
+                dout!(report, "{}", format_usb_streaming_diagnostics_line(&diag));
+                report.check_detail("rgb-usb-streaming", State::Info, detail);
+                return;
+            }
         }
     }
     report.check_detail(
@@ -2232,7 +2234,9 @@ pub(crate) fn selected_camera_profiles_check(
     report: &mut crate::doctor_report::Report,
     pair: Option<&(String, String)>,
 ) {
-    let rgb_node = pair.map(|(rgb, _)| rgb.as_str());
+    let rgb_node = pair
+        .map(|(rgb, _)| rgb.as_str())
+        .filter(|rgb| !rgb.is_empty());
     let (profile_rgb_format_enabled, profile_rgb_blc_enabled, ctx) =
         resolve_camera_profiles_for_doctor();
     let summary = irlume_camera::camera_profiles_summary_with_controls(
@@ -2703,6 +2707,85 @@ pub(crate) fn passive_daemon_rgb_pair() -> Option<(String, String)> {
         }) if !rgb.is_empty() => Some((rgb, ir_dev.unwrap_or_default())),
         _ => None,
     }
+}
+
+fn explicit_camera_env_pair() -> Option<(String, String)> {
+    let rgb = std::env::var("IRLUME_RGB_DEVICE")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    let ir = std::env::var("IRLUME_IR_DEVICE")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    if rgb.is_some() || ir.is_some() {
+        Some((rgb.unwrap_or_default(), ir.unwrap_or_default()))
+    } else {
+        None
+    }
+}
+
+/// Active daemon camera selection from `Health`.
+///
+/// Returns `None` when the daemon is unavailable or still starting so callers
+/// can fall back to local probing; returns `Some(pair)` when a ready daemon
+/// answered (including RGB-only, IR-only, split pairs, or no camera selected).
+fn daemon_health_camera_pair() -> Option<Option<(String, String)>> {
+    match daemon_poll(&irlume_common::Request::Health) {
+        Ok(irlume_common::Response::Health {
+            tier,
+            rgb_dev,
+            ir_dev,
+            ..
+        }) => {
+            if tier == "starting" {
+                return None;
+            }
+            let rgb = rgb_dev
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_default();
+            let ir = ir_dev
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_default();
+            if rgb.is_empty() && ir.is_empty() {
+                Some(None)
+            } else {
+                Some(Some((rgb, ir)))
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn select_doctor_camera_pair_with(
+    explicit_env: Option<(String, String)>,
+    daemon_health: impl FnOnce() -> Option<Option<(String, String)>>,
+    probe_pair: impl FnOnce() -> Option<(String, String)>,
+    probe_rgb: impl FnOnce() -> Option<String>,
+) -> Option<(String, String)> {
+    if let Some(pair) = explicit_env {
+        return Some(pair);
+    }
+    if let Some(daemon_selection) = daemon_health() {
+        return daemon_selection;
+    }
+    probe_pair().or_else(|| probe_rgb().map(|rgb| (rgb, String::new())))
+}
+
+fn select_doctor_camera_pair() -> Option<(String, String)> {
+    select_doctor_camera_pair_with(
+        explicit_camera_env_pair(),
+        daemon_health_camera_pair,
+        || {
+            // deliberate camera probe: doctor's job is to inspect the hardware
+            // when the daemon is unavailable, and negotiating a stream format
+            // needs the node open. Foreground and occasional, not a refresh loop.
+            irlume_camera::select_pair()
+        },
+        irlume_camera::select_rgb,
+    )
 }
 
 /// Emit strictly passive camera diagnostics for the in-TUI `DoctorSheet`.
@@ -3234,10 +3317,7 @@ fn doctor_run_inner(
 
         // --- stream vs the Windows Hello minimums (#223) -----------------------
         {
-            // deliberate camera probe: doctor's job is to inspect the hardware,
-            // and negotiating a stream format needs the node open. Foreground and
-            // occasional, not a refresh loop, so it is not the #187 shape.
-            let selected_pair = irlume_camera::select_pair();
+            let selected_pair = select_doctor_camera_pair();
             selected_camera_profiles_check(report, selected_pair.as_ref());
             selected_rgb_usb_streaming_check(report, selected_pair.as_ref());
             selected_stream_minimum_checks(report, selected_pair);
@@ -4595,5 +4675,167 @@ mod model_cache_report_tests {
         assert_eq!(state, State::Unknown);
         assert!(detail.contains("unknown"));
         assert_eq!(strays, None);
+    }
+
+    #[test]
+    fn doctor_camera_selection_prefers_daemon_health_for_rgb_only_and_split_pairs() {
+        use super::{
+            daemon_health_camera_pair, explicit_camera_env_pair, select_doctor_camera_pair_with,
+        };
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        // Pure precedence checks: explicit env wins, ready daemon Health wins
+        // without probing, unavailable/starting daemon falls back to select_pair
+        // then select_rgb.
+        assert_eq!(
+            select_doctor_camera_pair_with(
+                Some(("/dev/video9".into(), String::new())),
+                || panic!("explicit env must bypass daemon Health"),
+                || panic!("explicit env must bypass select_pair"),
+                || panic!("explicit env must bypass select_rgb"),
+            ),
+            Some(("/dev/video9".into(), String::new()))
+        );
+        assert_eq!(
+            select_doctor_camera_pair_with(
+                None,
+                || Some(Some(("/dev/video0".into(), String::new()))),
+                || panic!("RGB-only daemon Health must not fall back to select_pair"),
+                || panic!("RGB-only daemon Health must not fall back to select_rgb"),
+            ),
+            Some(("/dev/video0".into(), String::new()))
+        );
+        assert_eq!(
+            select_doctor_camera_pair_with(
+                None,
+                || Some(Some(("/dev/video0".into(), "/dev/video4".into()))),
+                || panic!("split-pair daemon Health must not fall back to select_pair"),
+                || panic!("split-pair daemon Health must not fall back to select_rgb"),
+            ),
+            Some(("/dev/video0".into(), "/dev/video4".into()))
+        );
+        assert_eq!(
+            select_doctor_camera_pair_with(
+                None,
+                || Some(None),
+                || panic!("ready daemon reporting no cameras must not probe locally"),
+                || panic!("ready daemon reporting no cameras must not probe RGB locally"),
+            ),
+            None
+        );
+        assert_eq!(
+            select_doctor_camera_pair_with(
+                None,
+                || None,
+                || Some(("/dev/video2".into(), "/dev/video3".into())),
+                || panic!("select_pair hit must not call select_rgb"),
+            ),
+            Some(("/dev/video2".into(), "/dev/video3".into()))
+        );
+        assert_eq!(
+            select_doctor_camera_pair_with(None, || None, || None, || Some("/dev/video1".into())),
+            Some(("/dev/video1".into(), String::new()))
+        );
+
+        // Wire round-trip against a fake daemon socket for RGB-only and split-pair Health.
+        let _guard = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct EnvRestore {
+            sock: Option<std::ffi::OsString>,
+            rgb: Option<std::ffi::OsString>,
+            ir: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match self.sock.take() {
+                    Some(v) => std::env::set_var("IRLUME_SOCKET", v),
+                    None => std::env::remove_var("IRLUME_SOCKET"),
+                }
+                match self.rgb.take() {
+                    Some(v) => std::env::set_var("IRLUME_RGB_DEVICE", v),
+                    None => std::env::remove_var("IRLUME_RGB_DEVICE"),
+                }
+                match self.ir.take() {
+                    Some(v) => std::env::set_var("IRLUME_IR_DEVICE", v),
+                    None => std::env::remove_var("IRLUME_IR_DEVICE"),
+                }
+            }
+        }
+        struct RemoveFile(std::path::PathBuf);
+        impl Drop for RemoveFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _env_restore = EnvRestore {
+            sock: std::env::var_os("IRLUME_SOCKET"),
+            rgb: std::env::var_os("IRLUME_RGB_DEVICE"),
+            ir: std::env::var_os("IRLUME_IR_DEVICE"),
+        };
+        std::env::remove_var("IRLUME_RGB_DEVICE");
+        std::env::remove_var("IRLUME_IR_DEVICE");
+
+        for (tag, tier, rgb_dev, ir_dev, split_trust, expected) in [
+            (
+                "rgb-only",
+                "convenience",
+                Some("/dev/video0"),
+                None,
+                Some(false),
+                Some(("/dev/video0".to_owned(), String::new())),
+            ),
+            (
+                "split-pair",
+                "secure",
+                Some("/dev/video0"),
+                Some("/dev/video4"),
+                Some(true),
+                Some(("/dev/video0".to_owned(), "/dev/video4".to_owned())),
+            ),
+        ] {
+            let sock = std::env::temp_dir().join(format!(
+                "irlume-doctor-health-{tag}-{}.sock",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&sock);
+            let _sock_cleanup = RemoveFile(sock.clone());
+            let listener = UnixListener::bind(&sock).unwrap();
+            let reply = irlume_common::Response::Health {
+                tier: tier.into(),
+                rgb_dev: rgb_dev.map(str::to_owned),
+                ir_dev: ir_dev.map(str::to_owned),
+                mesh: true,
+                adapter: false,
+                rgb_pad: None,
+                ir_pad: None,
+                version: "test".into(),
+                apparmor: None,
+                split_trust,
+                model_cache: None,
+                capture_blocked: Some(false),
+                debug_logging_active: Some(false),
+            };
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let req: irlume_common::Request = serde_json::from_str(&line).unwrap();
+                assert!(matches!(req, irlume_common::Request::Health));
+                let mut out = serde_json::to_vec(&reply).unwrap();
+                out.push(b'\n');
+                stream.write_all(&out).unwrap();
+            });
+            std::env::set_var("IRLUME_SOCKET", &sock);
+            let selected = select_doctor_camera_pair_with(
+                explicit_camera_env_pair(),
+                daemon_health_camera_pair,
+                || panic!("{tag}: daemon Health must prevent local select_pair probe"),
+                || panic!("{tag}: daemon Health must prevent local select_rgb probe"),
+            );
+            server.join().unwrap();
+            assert_eq!(selected, expected, "{tag}");
+        }
     }
 }

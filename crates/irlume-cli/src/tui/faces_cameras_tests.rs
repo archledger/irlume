@@ -2860,3 +2860,110 @@ fn pr4_review_cameras_mipi_advisory_overflow_uses_advisories_header_noun() {
     drain_loads(&mut app);
     wait_live_done(&mut app);
 }
+
+#[test]
+fn split_pair_inventory_updates_ir_pair_and_hotplug_swap_cancels_confirmation() {
+    use irlume_common::live_camera::CameraCandidate;
+
+    let _guard = dead_socket();
+    let mut app = live_test_app();
+    app.daemon_up = true;
+    app.advanced = true;
+    app.pairs.clear();
+    app.preferences = Some(irlume_common::PreferencesState {
+        face_sensor_policy: irlume_common::config::FaceSensorPolicyObservation::DefaultDual,
+        privileged_face_consent: Some(true),
+        enforce_biopolicy: Some(true),
+        consent_overridden: false,
+        biopolicy_overridden: false,
+        forbid_external_cameras: Some(false),
+    });
+    let now = app.now();
+
+    let rgb_candidate = CameraCandidate {
+        instance_id: "split-rgb-unit-1".into(),
+        generation: 1,
+        endpoint_paths: vec!["/dev/video0".into()],
+    };
+    let ir_candidate = CameraCandidate {
+        instance_id: "split-ir-unit-1".into(),
+        generation: 1,
+        endpoint_paths: vec!["/dev/video4".into()],
+    };
+
+    let mut snap = live_test_snapshot();
+    snap.cameras.candidates = vec![rgb_candidate.clone(), ir_candidate.clone()];
+    let mut health = live_test_health();
+    health.tier = "secure".into();
+    health.rgb_dev = Some("/dev/video0".into());
+    health.ir_dev = Some("/dev/video4".into());
+    health.split_trust = Some(false);
+    app.health = Some(health.clone());
+    app.mark_fixture_observations_fresh(now);
+    app.apply_live_snapshot(snap.clone(), now);
+    // Without split_trust == Some(true), two separate candidates do not form an IR pair.
+    assert!(app.caps.rgb);
+    assert!(!app.caps.ir_pair);
+    assert!(!app.observed_ir_pair());
+    assert!(app
+        .current_configured_pair_identity()
+        .split_camera_choice
+        .is_none());
+
+    // With split_trust == Some(true), the split pair sets caps.ir_pair and observed_ir_pair.
+    health.split_trust = Some(true);
+    app.health = Some(health.clone());
+    app.update_camera_availability();
+    assert!(app.caps.rgb);
+    assert!(app.caps.ir_pair);
+    assert!(app.observed_ir_pair());
+    let identity = app.current_configured_pair_identity();
+    assert!(identity.camera_choice.is_none());
+    let split = identity
+        .split_camera_choice
+        .expect("split pair identity must record both USB candidates");
+    assert_eq!(split.rgb_candidate, rgb_candidate);
+    assert_eq!(split.ir_candidate, ir_candidate);
+
+    // Open a configured-pair confirmation modal (CameraTune) and prove a hotplug swap
+    // on the IR half reusing the same /dev/video4 path cancels the confirmation.
+    app.recompute_visible();
+    app.screen = SC_CAMERAS;
+    app.on_key(KeyCode::Char('t'));
+    assert!(matches!(
+        app.confirm,
+        Some((_, _, ConfirmAct::Sus(Suspend::CameraTune)))
+    ));
+    let mut swapped = snap.clone();
+    swapped.cameras.revision += 1;
+    swapped.cameras.candidates[1] = CameraCandidate {
+        instance_id: "split-ir-unit-replacement".into(),
+        generation: 1,
+        endpoint_paths: vec!["/dev/video4".into()],
+    };
+    app.apply_live_snapshot(swapped.clone(), now);
+    assert!(
+        app.confirm.is_none(),
+        "hotplug swap on either half of a split pair must cancel open confirmation"
+    );
+    assert!(app.error.is_some());
+
+    // Unplugging the IR half clears caps.ir_pair and observed_ir_pair.
+    let mut unplugged = swapped;
+    unplugged.cameras.revision += 1;
+    unplugged.cameras.candidates.pop();
+    app.apply_live_snapshot(unplugged, now);
+    assert!(app.caps.rgb);
+    assert!(!app.caps.ir_pair);
+    assert!(!app.observed_ir_pair());
+
+    // Identical RGB and IR path never matches as a split pair even with split_trust == Some(true).
+    health.ir_dev = Some("/dev/video0".into());
+    app.health = Some(health);
+    app.update_camera_availability();
+    assert!(!app.caps.ir_pair);
+    assert!(!app.observed_ir_pair());
+
+    drain_loads(&mut app);
+    wait_live_done(&mut app);
+}

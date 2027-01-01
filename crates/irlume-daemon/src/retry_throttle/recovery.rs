@@ -105,8 +105,13 @@ pub(crate) struct Recovery {
     _operation: RetryLock,
 }
 impl Recovery {
-    pub(crate) fn for_user(user: &str) -> Result<Self, &'static str> {
-        let a = account(user).map_err(|_| UNAVAILABLE)?;
+    /// Open the retry-recovery gate for the pinned account `uid`, resolved
+    /// once at request admission without a second username lookup.
+    pub(crate) fn for_account(uid: Option<u32>) -> Result<Self, &'static str> {
+        let a = uid
+            .ok_or_else(invalid)
+            .and_then(account_of)
+            .map_err(|_| UNAVAILABLE)?;
         Self::begin(
             production_store().map_err(|_| UNAVAILABLE)?,
             a,
@@ -379,8 +384,13 @@ pub(crate) fn warn_settlement_failure(
 }
 
 impl SecretVerification {
-    pub(crate) fn for_user(user: &str, scope: SecretScope) -> Result<Self, &'static str> {
-        let a = account(user).map_err(|_| SECRET_UNAVAILABLE)?;
+    /// Open the secret-verification throttle gate for the pinned account `uid`
+    /// without re-resolving the username through NSS.
+    pub(crate) fn for_account(uid: Option<u32>, scope: SecretScope) -> Result<Self, &'static str> {
+        let a = uid
+            .ok_or_else(invalid)
+            .and_then(account_of)
+            .map_err(|_| SECRET_UNAVAILABLE)?;
         Self::begin(
             production_store().map_err(|_| SECRET_UNAVAILABLE)?,
             a,
@@ -522,10 +532,13 @@ impl SecretVerification {
         }
     }
 
-    /// Best-effort durable clear of `scope` for `user` after a privileged root
-    /// completion of the corresponding operation.
-    pub(crate) fn clear_for_user(user: &str, scope: SecretScope) -> Result<(), SettlementStage> {
-        let gate = Self::for_user(user, scope).map_err(|_| SettlementStage::Open)?;
+    /// Best-effort durable clear of `scope` for the pinned account `uid` after
+    /// a privileged root completion of the corresponding operation.
+    pub(crate) fn clear_for_account(
+        uid: Option<u32>,
+        scope: SecretScope,
+    ) -> Result<(), SettlementStage> {
+        let gate = Self::for_account(uid, scope).map_err(|_| SettlementStage::Open)?;
         gate.clear_existing()
     }
 }

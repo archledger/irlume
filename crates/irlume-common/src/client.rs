@@ -866,11 +866,7 @@ fn map_connect_failure(e: io::Error) -> io::Error {
 /// what covers the error paths: the send is two fallible calls, and an early
 /// return from either used to free this buffer with the secret still in it.
 fn serialize_request(req: &Request) -> io::Result<Zeroizing<Vec<u8>>> {
-    let mut line = Zeroizing::new(
-        serde_json::to_vec(req).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
-    );
-    line.push(b'\n');
-    Ok(line)
+    crate::secret_json::to_line(req)
 }
 
 fn request_with_timeouts(
@@ -2512,6 +2508,18 @@ mod tests {
         assert!(
             serde_json::from_slice::<Request>(&line[..line.len() - 1]).is_ok(),
             "the wiping buffer still carries parseable JSON"
+        );
+        assert_eq!(line.capacity(), line.len(), "exact-size reservation");
+
+        let secret_req = Request::RecoverySetup {
+            user: "alice".into(),
+            passphrase: crate::SecretBytes::new(b"synthetic passphrase".to_vec()),
+        };
+        let secret_line = serialize_request(&secret_req).expect("secret request serializes");
+        assert_eq!(
+            secret_line.capacity(),
+            secret_line.len(),
+            "secret-bearing request serializes without reallocation"
         );
     }
 

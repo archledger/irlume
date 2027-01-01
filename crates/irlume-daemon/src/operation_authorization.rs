@@ -134,10 +134,10 @@ fn approval_operation(req: &Request) -> Option<(&'static str, &'static str)> {
 }
 
 // RecoverySetup contains a passphrase. Protect both the retained binding and
-// the comparison buffer; Debug redaction on Request does not affect serde.
+// the comparison buffer with exact-size serialization so Vec growth never
+// leaves an unwiped copy on the heap; Debug redaction does not affect serde.
 fn request_binding(req: &Request) -> Result<SecretBytes, String> {
-    let mut bytes = zeroize::Zeroizing::new(Vec::new());
-    serde_json::to_writer(&mut *bytes, req).map_err(|_| REFUSED)?;
+    let mut bytes = irlume_common::secret_json::to_vec(req).map_err(|_| REFUSED)?;
     Ok(SecretBytes::new(std::mem::take(&mut *bytes)))
 }
 

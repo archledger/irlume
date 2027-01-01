@@ -3,44 +3,11 @@
 
 //! Complete-line preparation before final socket admission.
 
-use irlume_common::Response;
+use irlume_common::{secret_json, Response};
 use serde::Serialize;
 use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
 use zeroize::Zeroizing;
-
-#[derive(Default)]
-struct Counter {
-    bytes: usize,
-}
-
-impl Write for Counter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.bytes = self
-            .bytes
-            .checked_add(bytes.len())
-            .ok_or(io::ErrorKind::InvalidData)?;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-fn line_storage(json_bytes: usize) -> io::Result<Zeroizing<Vec<u8>>> {
-    let total = json_bytes
-        .checked_add(1)
-        .ok_or(io::ErrorKind::InvalidData)?;
-    let mut bytes = Zeroizing::new(Vec::new());
-    bytes
-        .try_reserve_exact(total)
-        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-    // Reservation and initialization precede any encoded output. The writer
-    // below receives only a fixed slice, never the growable Vec.
-    bytes.resize(total, 0);
-    Ok(bytes)
-}
 
 /// Prepare the compact JSON response and its terminating newline.
 ///
@@ -52,9 +19,7 @@ fn line_storage(json_bytes: usize) -> io::Result<Zeroizing<Vec<u8>>> {
 ///
 /// Returns a serialization, length-overflow, allocation or size-mismatch error.
 pub(super) fn prepare_line<T: Serialize + ?Sized>(response: &T) -> io::Result<Zeroizing<Vec<u8>>> {
-    let mut json = line_storage(json_len(response)?)?;
-    encode_line(&mut json, response)?;
-    Ok(json)
+    secret_json::to_line(response)
 }
 
 /// Prepare `prelude`'s line followed by `response`'s in one buffer, reserved
@@ -68,48 +33,10 @@ pub(super) fn prepare_lines(
     prelude: Option<&Response>,
     response: &Response,
 ) -> io::Result<Zeroizing<Vec<u8>>> {
-    let Some(prelude) = prelude else {
-        return prepare_line(response);
-    };
-    let overflow = || io::Error::from(io::ErrorKind::InvalidData);
-    let first = json_len(prelude)?.checked_add(1).ok_or_else(overflow)?;
-    let json = first
-        .checked_add(json_len(response)?)
-        .ok_or_else(overflow)?;
-    // The storage's own final newline ends the response's line.
-    let mut lines = line_storage(json)?;
-    let (head, tail) = lines.split_at_mut(first);
-    encode_line(head, prelude)?;
-    encode_line(tail, response)?;
-    Ok(lines)
-}
-
-fn json_len<T: Serialize + ?Sized>(response: &T) -> io::Result<usize> {
-    let mut counter = Counter::default();
-    serde_json::to_writer(&mut counter, response)?;
-    Ok(counter.bytes)
-}
-
-/// Fill `line` with `response`'s JSON and a newline. A length other than
-/// the first pass's is rejected without growing anything.
-fn encode_line<T: Serialize + ?Sized>(line: &mut [u8], response: &T) -> io::Result<()> {
-    let Some((newline, mut remaining)) = line.split_last_mut() else {
-        return Err(io::ErrorKind::InvalidData.into());
-    };
-    serde_json::to_writer(&mut remaining, response).map_err(|error| {
-        // The fixed sink's I/O failure is an internal size mismatch, not a
-        // client socket failure or cancellation.
-        if error.is_io() {
-            io::ErrorKind::InvalidData.into()
-        } else {
-            io::Error::from(error)
-        }
-    })?;
-    if !remaining.is_empty() {
-        return Err(io::ErrorKind::InvalidData.into());
+    match prelude {
+        Some(prelude) => secret_json::to_lines(prelude, response),
+        None => prepare_line(response),
     }
-    *newline = b'\n';
-    Ok(())
 }
 
 /// Prepare the complete response before admission and any socket write.
@@ -229,28 +156,6 @@ mod tests {
         assert!(admitted);
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(client.read(&mut [0u8; 1]).unwrap(), 0);
-    }
-
-    #[test]
-    fn counter_rejects_overflow_without_changing_its_count() {
-        let mut counter = Counter { bytes: usize::MAX };
-        let error = counter.write(b"x").unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(counter.bytes, usize::MAX);
-    }
-
-    #[test]
-    fn line_storage_rejects_newline_and_capacity_overflow() {
-        assert_eq!(
-            line_storage(usize::MAX).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-        // A u8 Vec cannot have capacity above isize::MAX; this fails layout
-        // validation without attempting an enormous native allocation.
-        assert_eq!(
-            line_storage(usize::MAX - 1).unwrap_err().kind(),
-            io::ErrorKind::OutOfMemory
-        );
     }
 
     fn byte_payloads() -> [Vec<u8>; 3] {

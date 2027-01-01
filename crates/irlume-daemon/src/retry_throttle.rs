@@ -670,6 +670,7 @@ impl FaceAttempt {
 type Clock = fn() -> io::Result<Tick>;
 type Writer = fn(&Path, &[u8], u32) -> io::Result<AtomicWrite>;
 
+#[cfg(test)]
 fn account(user: &str) -> io::Result<Account> {
     let uid = crate::users::uid_for_name(user).ok_or_else(invalid)?;
     account_of(uid)

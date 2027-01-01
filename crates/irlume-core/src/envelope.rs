@@ -236,7 +236,11 @@ impl SealedEnvelope {
         }
     }
 
-    pub(crate) fn validate_version(&self) -> Result<()> {
+    /// Check that this envelope uses [`CURRENT_VERSION`].
+    ///
+    /// # Errors
+    /// [`Error::Protocol`] when `self.version` is not [`CURRENT_VERSION`].
+    pub fn validate_version(&self) -> Result<()> {
         if self.version != CURRENT_VERSION {
             return Err(Error::Protocol(format!(
                 "unsupported TPM envelope version: {}",

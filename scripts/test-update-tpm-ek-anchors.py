@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -267,6 +268,97 @@ class Refresh(unittest.TestCase):
         self.served["https://pki.example/root.crt"] = bytes(broken)
         with self.assertRaises(SystemExit):
             self.refresh()
+
+    def run_main(self, argv):
+        with patch.object(sys, "argv", ["update-tpm-ek-anchors.py", *argv]):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                ANCHORS.main()
+        return out.getvalue()
+
+    def test_add_reactivates_a_retained_url_serving_a_new_certificate(self):
+        self.refresh(today="2026-10-17")
+        data = ANCHORS.load_manifest()
+        old = next(e for e in data["certificates"] if e["url"] == "https://pki.example/ca.crt")
+        old["retained"] = True
+        self.manifest.write_text(json.dumps(data, indent=2) + "\n")
+
+        # Vendor restores the URL with a newly issued successor CA certificate.
+        new_der = self.pki.intermediate("Test CA 2", self.root, self.root_key)
+        self.served["https://pki.example/ca.crt"] = new_der
+
+        self.run_main(["--add", "amd", "https://pki.example/ca.crt"])
+        entries = self.entries()
+        self.assertEqual(len(entries), 3)
+        kept = [e for e in entries if e["sha256"] == old["sha256"]]
+        self.assertEqual(len(kept), 1)
+        self.assertTrue(kept[0].get("retained"))
+        live = [e for e in entries if e["url"] == "https://pki.example/ca.crt" and not e.get("retained")]
+        self.assertEqual(len(live), 1)
+        self.assertEqual((self.anchors / live[0]["file"]).read_bytes(), new_der)
+        with contextlib.redirect_stdout(io.StringIO()):
+            ANCHORS.check(ANCHORS.load_manifest())
+
+    def test_add_reactivates_a_retained_url_serving_the_original_certificate(self):
+        self.refresh(today="2026-10-17")
+        data = ANCHORS.load_manifest()
+        old = next(e for e in data["certificates"] if e["url"] == "https://pki.example/ca.crt")
+        old["retained"] = True
+        self.manifest.write_text(json.dumps(data, indent=2) + "\n")
+
+        # Same certificate served again at the previously retained URL.
+        self.run_main(["--add", "amd", "https://pki.example/ca.crt"])
+        entries = self.entries()
+        self.assertEqual(len(entries), 2)
+        reactivated = next(e for e in entries if e["url"] == "https://pki.example/ca.crt")
+        self.assertEqual(reactivated["sha256"], old["sha256"])
+        self.assertEqual(reactivated["retrieved"], "2026-10-17")
+        self.assertNotIn("retained", reactivated)
+        with contextlib.redirect_stdout(io.StringIO()):
+            ANCHORS.check(ANCHORS.load_manifest())
+
+    def test_add_skips_already_live_url_without_duplicating(self):
+        self.refresh(today="2026-10-17")
+        self.run_main(["--add", "amd", "https://pki.example/ca.crt"])
+        entries = self.entries()
+        self.assertEqual(len(entries), 2)
+        with contextlib.redirect_stdout(io.StringIO()):
+            ANCHORS.check(ANCHORS.load_manifest())
+
+    def test_add_reactivates_retained_url_under_another_vendor_across_followup_refresh(self):
+        # Put the initial CA under intel (sorts after amd) and mark it retained.
+        self.refresh(today="2026-10-17")
+        data = ANCHORS.load_manifest()
+        old = next(e for e in data["certificates"] if e["url"] == "https://pki.example/ca.crt")
+        old["vendor"] = "intel"
+        old_file = self.anchors / old["file"]
+        new_rel = "intel/" + old["file"].split("/", 1)[1]
+        new_path = self.anchors / new_rel
+        new_path.parent.mkdir(parents=True, exist_ok=True)
+        new_path.write_bytes(old_file.read_bytes())
+        old_file.unlink()
+        old["file"] = new_rel
+        old["retained"] = True
+        self.manifest.write_text(json.dumps(data, indent=2) + "\n")
+
+        # Reactivate the same URL under amd with a new successor cert, then run
+        # a follow-up plain refresh; the retained intel entry must not overwrite
+        # the live amd entry's vendor.
+        new_der = self.pki.intermediate("Test CA 2", self.root, self.root_key)
+        self.served["https://pki.example/ca.crt"] = new_der
+        self.run_main(["--add", "amd", "https://pki.example/ca.crt"])
+        self.refresh(today="2026-10-18")
+
+        entries = self.entries()
+        self.assertEqual(len(entries), 3)
+        live = [e for e in entries if e["url"] == "https://pki.example/ca.crt" and not e.get("retained")]
+        retained = [e for e in entries if e["url"] == "https://pki.example/ca.crt" and e.get("retained")]
+        self.assertEqual(len(live), 1)
+        self.assertEqual(len(retained), 1)
+        self.assertEqual(live[0]["vendor"], "amd")
+        self.assertTrue(live[0]["file"].startswith("amd/"))
+        self.assertEqual(retained[0]["vendor"], "intel")
+        with contextlib.redirect_stdout(io.StringIO()):
+            ANCHORS.check(ANCHORS.load_manifest())
 
 
 if __name__ == "__main__":

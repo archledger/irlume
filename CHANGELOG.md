@@ -182,6 +182,24 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden TPM core, keyring, endorsement, fuzzing, and EK anchor tooling:
+  validate `pcrlock.json` NV index matching and super-PCR reconstruction before
+  opening the TPM in `unseal_pcrlock()`; reject empty passwords upfront in
+  `rearm_gnome_token()` before loading envelopes or touching the TPM; retry
+  `getpwnam_r` on `EINTR` in `account::lookup()`; cache the storage key's TPM
+  Name on `StorageKey` in `endorsement::find_storage_key()` so `activate()`
+  does not call `read_public` on every EK certificate; expand the
+  `sealed_envelope` fuzz target to run `from_slice`, `validate_version()`,
+  `strength_rank()`, `TPM2B_PUBLIC`/`TPM2B_PRIVATE` parsing, `parent.name` hex
+  decoding, and `PolicyKind::Authorized` RSA SPKI PEM parsing via
+  `tpm::parse_envelope_fields()`; let `scripts/update-tpm-ek-anchors.py --add`
+  re-activate URLs previously marked `retained`; deduplicate home-keyring
+  probing in `kwallet::detect_kind_in_dir()` and `tpm::diagnose_pcrs()` /
+  `diagnose_pcrs_on()` dispatch; and remove unused public `tpm::tpm_identity()`
+  and `pcrsig::find_for_policy()` wrappers while narrowing
+  `tpm::lockout_state()` and `tpm::storage_key_check()` to test-only
+  `pub(crate)`.
+
 - Harden camera selection, multi-camera authorization, rate amortization, and
   capture qualification: exclude hybrid built-in + external camera pairs when
   the laptop lid is closed in `select_bound_for_account_with_lid` and

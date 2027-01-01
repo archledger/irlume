@@ -26,7 +26,8 @@
 //! cites its source.
 
 use irlume_common::helper_priv::home_keyrings::{
-    open_verified_keyrings_dir, verified_keyring_entry, EntryCheck, KeyringsDir,
+    open_verified_keyrings_dir, probe_home_keyrings_in_dir, verified_keyring_entry, EntryCheck,
+    HomeKeyringProbe, KeyringsDir,
 };
 use irlume_common::{Error, Result};
 use std::path::Path;
@@ -109,32 +110,9 @@ fn oo7_status_owned(home: &Path, expected_uid: Option<u32>) -> Oo7KeyringStatus 
 
 fn detect_kind_in_dir(dir: KeyringsDir, has_kde_salt: bool) -> crate::envelope::SecretKind {
     use crate::envelope::SecretKind;
-    let (dir_fd, owner_uid) = match dir {
-        KeyringsDir::Verified(dir_fd, owner_uid) => (dir_fd, owner_uid),
-        KeyringsDir::Absent => {
-            return if has_kde_salt {
-                SecretKind::KdeWalletKey
-            } else {
-                SecretKind::LoginPassword
-            };
-        }
-        KeyringsDir::Rejected => return SecretKind::LoginPassword,
-    };
-    let login = verified_keyring_entry(&dir_fd, c"login.keyring", owner_uid, libc::S_IFREG);
-    let v1 = verified_keyring_entry(&dir_fd, c"v1", owner_uid, libc::S_IFDIR);
-    let migrated =
-        verified_keyring_entry(&dir_fd, c"login.keyring.migrated", owner_uid, libc::S_IFREG);
-    if login == EntryCheck::Rejected
-        || v1 == EntryCheck::Rejected
-        || migrated == EntryCheck::Rejected
-    {
-        return SecretKind::LoginPassword;
-    }
-    let has_gnome_keyring = login == EntryCheck::Present;
-    let has_oo7 = v1 == EntryCheck::Present || migrated == EntryCheck::Present;
-    match (has_kde_salt, has_gnome_keyring, has_oo7) {
-        (true, false, false) => SecretKind::KdeWalletKey,
-        (false, true, false) => SecretKind::GnomeKeyringToken,
+    match (has_kde_salt, probe_home_keyrings_in_dir(dir)) {
+        (true, HomeKeyringProbe::Absent) => SecretKind::KdeWalletKey,
+        (false, HomeKeyringProbe::LegacyGnome) => SecretKind::GnomeKeyringToken,
         _ => SecretKind::LoginPassword,
     }
 }
@@ -958,6 +936,111 @@ mod tests {
             );
         }
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn detect_kind_in_dir_matches_home_keyring_probe_across_all_54_combinations() {
+        use crate::envelope::SecretKind;
+        use std::os::unix::fs::symlink;
+
+        #[derive(Clone, Copy, Debug)]
+        enum State {
+            Absent,
+            Present,
+            Rejected,
+        }
+
+        // Absent and Rejected directory states.
+        assert_eq!(
+            detect_kind_in_dir(KeyringsDir::Absent, false),
+            SecretKind::LoginPassword
+        );
+        assert_eq!(
+            detect_kind_in_dir(KeyringsDir::Absent, true),
+            SecretKind::KdeWalletKey
+        );
+        assert_eq!(
+            detect_kind_in_dir(KeyringsDir::Rejected, false),
+            SecretKind::LoginPassword
+        );
+        assert_eq!(
+            detect_kind_in_dir(KeyringsDir::Rejected, true),
+            SecretKind::LoginPassword
+        );
+
+        let base = std::path::PathBuf::from(crate::test_tmp_dir("kwallet-54-combos"));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let states = [State::Absent, State::Present, State::Rejected];
+        let mut count = 0usize;
+
+        for has_kde_salt in [false, true] {
+            for login in states {
+                for v1 in states {
+                    for migrated in states {
+                        let home = base.join(format!("case-{count}"));
+                        let keyrings = home.join(".local/share/keyrings");
+                        std::fs::create_dir_all(&keyrings).unwrap();
+
+                        match login {
+                            State::Absent => {}
+                            State::Present => {
+                                std::fs::write(keyrings.join("login.keyring"), b"x").unwrap();
+                            }
+                            State::Rejected => {
+                                symlink("/etc/passwd", keyrings.join("login.keyring")).unwrap();
+                            }
+                        }
+                        match v1 {
+                            State::Absent => {}
+                            State::Present => {
+                                std::fs::create_dir(keyrings.join("v1")).unwrap();
+                            }
+                            State::Rejected => {
+                                std::fs::write(keyrings.join("v1"), b"not-a-dir").unwrap();
+                            }
+                        }
+                        match migrated {
+                            State::Absent => {}
+                            State::Present => {
+                                std::fs::write(keyrings.join("login.keyring.migrated"), b"")
+                                    .unwrap();
+                            }
+                            State::Rejected => {
+                                std::fs::create_dir(keyrings.join("login.keyring.migrated"))
+                                    .unwrap();
+                            }
+                        }
+
+                        // Reference table matching the pre-delegation classification rules.
+                        let any_rejected = matches!(login, State::Rejected)
+                            || matches!(v1, State::Rejected)
+                            || matches!(migrated, State::Rejected);
+                        let has_gnome = matches!(login, State::Present);
+                        let has_oo7 =
+                            matches!(v1, State::Present) || matches!(migrated, State::Present);
+                        let expected = if any_rejected {
+                            SecretKind::LoginPassword
+                        } else {
+                            match (has_kde_salt, has_gnome, has_oo7) {
+                                (true, false, false) => SecretKind::KdeWalletKey,
+                                (false, true, false) => SecretKind::GnomeKeyringToken,
+                                _ => SecretKind::LoginPassword,
+                            }
+                        };
+
+                        let actual = detect_kind(&home, has_kde_salt);
+                        assert_eq!(
+                            actual, expected,
+                            "mismatch for has_kde_salt={has_kde_salt}, login={login:?}, v1={v1:?}, migrated={migrated:?}"
+                        );
+                        count += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(count, 54);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

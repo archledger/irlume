@@ -1372,6 +1372,188 @@ fn a_pcrlock_prediction_no_session_can_replay_does_not_seal() {
     }
 }
 
+/// `unseal_pcrlock()` must verify `pcrlock.json`'s `nvIndex` and reconstruct
+/// the super-PCR policy before opening a TPM context, so stale or malformed
+/// policy files return a clear `Error::Policy` without touching the TPM.
+#[test]
+fn unseal_pcrlock_checks_nv_index_and_super_pcr_before_opening_tpm() {
+    let _g = crate::testenv::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _tpm = crate::testenv::NoTpm::set();
+    let dir = std::path::PathBuf::from(crate::test_tmp_dir("unseal-pcrlock-precheck"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let json = dir.join("pcrlock.json");
+    let previous = std::env::var_os("IRLUME_PCRLOCK_JSON");
+    std::env::set_var("IRLUME_PCRLOCK_JSON", &json);
+
+    let env = SealedEnvelope {
+        version: crate::envelope::CURRENT_VERSION,
+        policy: PolicyKind::PcrlockNv {
+            nv_index: 0x0180_0001,
+        },
+        secret: crate::envelope::SecretKind::LoginPassword,
+        pcrs: vec![7],
+        public: Vec::new(),
+        private: Vec::new(),
+        pcr_values: Vec::new(),
+        password_wrap: None,
+        uid: None,
+        parent: None,
+    };
+
+    let outcome = std::panic::catch_unwind(|| {
+        let val = "ab".repeat(32);
+        // 1. Mismatched nvIndex in pcrlock.json fails with Error::Policy before open_context().
+        std::fs::write(
+            &json,
+            format!(
+                r#"{{"pcrBank":"sha256","pcrValues":[{{"pcr":7,"values":["{val}"]}}],"nvIndex":25165826}}"#
+            ),
+        )
+        .unwrap();
+        let (res, opened) = contexts_opened_during(|| unseal(&env));
+        assert_eq!(opened, 0, "nvIndex mismatch must not open a TPM context");
+        match res {
+            Err(Error::Policy(msg)) => assert!(
+                msg.contains("does not match envelope NV index 0x1800001"),
+                "unexpected policy error: {msg}"
+            ),
+            other => panic!("expected Error::Policy on nvIndex mismatch, got {other:?}"),
+        }
+
+        // 2. Matching nvIndex with invalid super-PCR data fails before open_context().
+        std::fs::write(
+            &json,
+            format!(
+                r#"{{"pcrBank":"sha256","pcrValues":[{{"pcr":7,"values":["{val}"]}},{{"pcr":7,"values":["{val}"]}}],"nvIndex":25165825}}"#
+            ),
+        )
+        .unwrap();
+        let (res, opened) = contexts_opened_during(|| unseal(&env));
+        assert_eq!(
+            opened, 0,
+            "super-PCR build failure must not open a TPM context"
+        );
+        assert!(
+            matches!(res, Err(Error::Policy(ref msg)) if msg.contains("more than once")),
+            "expected duplicate-PCR Error::Policy before TPM open, got {res:?}"
+        );
+    });
+
+    match previous {
+        Some(value) => std::env::set_var("IRLUME_PCRLOCK_JSON", value),
+        None => std::env::remove_var("IRLUME_PCRLOCK_JSON"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+/// Shared `diagnose_pcrs` dispatch validates envelope version, empty PCR sets,
+/// `pcrlock.json` NV index, and `Authorized` SPKI PEM before opening a TPM.
+#[test]
+fn diagnose_pcrs_validates_policy_inputs_before_opening_tpm() {
+    let _g = crate::testenv::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _tpm = crate::testenv::NoTpm::set();
+    let dir = std::path::PathBuf::from(crate::test_tmp_dir("diagnose-pcrs-precheck"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let json = dir.join("pcrlock.json");
+    let previous = std::env::var_os("IRLUME_PCRLOCK_JSON");
+    std::env::set_var("IRLUME_PCRLOCK_JSON", &json);
+
+    let base_env = |policy: PolicyKind, pcrs: Vec<u32>, version: u32| SealedEnvelope {
+        version,
+        policy,
+        secret: crate::envelope::SecretKind::LoginPassword,
+        pcrs,
+        public: Vec::new(),
+        private: Vec::new(),
+        pcr_values: Vec::new(),
+        password_wrap: None,
+        uid: None,
+        parent: None,
+    };
+
+    let outcome = std::panic::catch_unwind(|| {
+        // Unsupported version fails before opening the TPM.
+        let bad_ver = base_env(PolicyKind::PcrLiteral, vec![7], 99);
+        let (res, opened) = contexts_opened_during(|| diagnose_pcrs(&bad_ver));
+        assert_eq!(opened, 0);
+        assert!(matches!(res, Err(Error::Protocol(_))));
+
+        // Literal policy with no seal-time PCR values returns empty without opening the TPM.
+        let empty_lit = base_env(
+            PolicyKind::PcrLiteral,
+            vec![7],
+            crate::envelope::CURRENT_VERSION,
+        );
+        let (res, opened) = contexts_opened_during(|| diagnose_pcrs(&empty_lit));
+        assert_eq!(opened, 0);
+        assert_eq!(res.expect("empty literal"), Vec::<u32>::new());
+
+        // PcrlockNv with mismatched nvIndex fails before opening the TPM.
+        let val = "cd".repeat(32);
+        std::fs::write(
+            &json,
+            format!(
+                r#"{{"pcrBank":"sha256","pcrValues":[{{"pcr":7,"values":["{val}"]}}],"nvIndex":25165826}}"#
+            ),
+        )
+        .unwrap();
+        let pcrlock_env = base_env(
+            PolicyKind::PcrlockNv {
+                nv_index: 0x0180_0001,
+            },
+            vec![7],
+            crate::envelope::CURRENT_VERSION,
+        );
+        let (res, opened) = contexts_opened_during(|| diagnose_pcrs(&pcrlock_env));
+        assert_eq!(opened, 0);
+        assert!(matches!(res, Err(Error::Policy(_))));
+
+        // Authorized policy with empty PCR list returns empty without opening the TPM.
+        let empty_auth = base_env(
+            PolicyKind::Authorized {
+                pubkey_pem: "not-a-pem".into(),
+                policy_ref: Vec::new(),
+            },
+            Vec::new(),
+            crate::envelope::CURRENT_VERSION,
+        );
+        let (res, opened) = contexts_opened_during(|| diagnose_pcrs(&empty_auth));
+        assert_eq!(opened, 0);
+        assert_eq!(res.expect("empty authorized"), Vec::<u32>::new());
+
+        // Authorized policy with non-empty PCR list validates PEM before opening the TPM.
+        let bad_auth = base_env(
+            PolicyKind::Authorized {
+                pubkey_pem: "not-a-pem".into(),
+                policy_ref: Vec::new(),
+            },
+            vec![11],
+            crate::envelope::CURRENT_VERSION,
+        );
+        let (res, opened) = contexts_opened_during(|| diagnose_pcrs(&bad_auth));
+        assert_eq!(opened, 0);
+        assert!(matches!(res, Err(Error::Policy(_))));
+    });
+
+    match previous {
+        Some(value) => std::env::set_var("IRLUME_PCRLOCK_JSON", value),
+        None => std::env::remove_var("IRLUME_PCRLOCK_JSON"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
+    }
+}
+
 /// `read_pcrlock_json()` reads through `envelope::read_bounded`: a FIFO with
 /// no writer fails immediately without blocking, a symlink is not followed,
 /// and a file larger than `MAX_PCRLOCK_JSON_BYTES` is refused before parsing.

@@ -364,7 +364,11 @@ def refresh(manifest, today):
     for entry in old_entries:
         if not entry.get("retained") and entry["url"] not in live_urls:
             live_urls.append(entry["url"])
-    vendors = {entry["url"]: entry["vendor"] for entry in old_entries}
+    vendors = {
+        entry["url"]: entry["vendor"]
+        for entry in old_entries
+        if not entry.get("retained")
+    }
 
     certificates = {}
     for url in live_urls:
@@ -467,7 +471,7 @@ def main():
             fail("--check and --add do not combine")
         check(manifest)
         return
-    known = {entry["url"] for entry in manifest["certificates"]}
+    known = {entry["url"] for entry in manifest["certificates"] if not entry.get("retained")}
     for vendor, url in args.add:
         if vendor not in VENDORS:
             fail(f"unknown vendor {vendor!r}; one of {', '.join(VENDORS)}")

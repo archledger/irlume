@@ -857,13 +857,6 @@ pub fn readiness_snapshot() -> ReadinessSnapshot {
     }
 }
 
-/// Read this TPM's manufacturer, vendor string and firmware version.
-#[expect(clippy::missing_errors_doc, reason = "doc backlog")]
-pub fn tpm_identity() -> Result<TpmIdentity> {
-    let mut ctx = open_context()?;
-    tpm_identity_on(&mut ctx)
-}
-
 fn tpm_identity_on(ctx: &mut Context) -> Result<TpmIdentity> {
     let mut property = |tag| ctx.get_tpm_property(tag).map_err(tpm_err);
     identity_from(
@@ -887,7 +880,8 @@ fn tpm_identity_on(ctx: &mut Context) -> Result<TpmIdentity> {
 ///
 /// [`Error::Tpm`] when the TPM cannot be opened or read, or leaves out one of
 /// the properties, which every TPM 2.0 reports.
-pub fn lockout_state() -> Result<TpmLockout> {
+#[cfg(test)]
+pub(crate) fn lockout_state() -> Result<TpmLockout> {
     let mut ctx = open_context()?;
     let envelopes = storage_key::EnvelopeInventory::scan().ok();
     lockout_state_on(&mut ctx, envelopes.as_ref())
@@ -1037,8 +1031,8 @@ fn classify_pcr_bank(values: &[PcrValue]) -> PcrBankReadiness {
 /// handle that is empty, or holds another stack's key, is
 /// [`StorageKeyCheck::Absent`]: irlume then derives a transient key each time,
 /// from the same template, so the firmware version decides.
-#[expect(clippy::missing_errors_doc, reason = "doc backlog")]
-pub fn storage_key_check() -> Result<StorageKeyCheck> {
+#[cfg(test)]
+pub(crate) fn storage_key_check() -> Result<StorageKeyCheck> {
     let mut ctx = open_context()?;
     storage_key_check_on(&mut ctx)
 }
@@ -3247,6 +3241,56 @@ fn verify_authorized_signature(key: &rsa::PublicKey, digest: &Digest, sig: &[u8]
         .is_ok()
 }
 
+/// Exercise the pure (no-TPM) parsers that `irlumed` runs on a loaded
+/// [`SealedEnvelope`]: version check, policy strength ranking, `TPM2B_PUBLIC`
+/// unmarshalling, `TPM2B_PRIVATE` framing, hex decoding of `parent.name`, and
+/// RSA SPKI PEM parsing for [`PolicyKind::Authorized`] envelopes (both TPM
+/// external-key construction and software verification key parsing).
+///
+/// Every present field parser runs even when an earlier field is malformed so
+/// fuzz targets reach later parsers on partially valid envelopes; the first
+/// error encountered (if any) is returned. Does not touch the TPM or run
+/// Argon2 on `password_wrap`.
+///
+/// # Errors
+/// Returns the first [`Error::Protocol`], [`Error::Tpm`], or [`Error::Policy`]
+/// reported by any field parser.
+pub fn parse_envelope_fields(env: &SealedEnvelope) -> Result<()> {
+    let mut first_err: Option<Error> = None;
+    let mut record = |res: Result<()>| {
+        if first_err.is_none() {
+            if let Err(err) = res {
+                first_err = Some(err);
+            }
+        }
+    };
+
+    record(env.validate_version());
+    let _ = env.strength_rank();
+    record(Public::unmarshall(&env.public).map(|_| ()).map_err(tpm_err));
+    record(
+        Private::try_from(env.private.clone())
+            .map(|_| ())
+            .map_err(tpm_err),
+    );
+    if let Some(parent) = &env.parent {
+        record(
+            irlume_common::decode_hex(&parent.name)
+                .map(|_| ())
+                .ok_or_else(|| Error::Protocol("parent key name is not valid hex".into())),
+        );
+    }
+    if let PolicyKind::Authorized { pubkey_pem, .. } = &env.policy {
+        record(rsa_pem_to_public(pubkey_pem).map(|_| ()));
+        record(authorized_rsa_key(pubkey_pem).map(|_| ()));
+    }
+
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tier 2: systemd-pcrlock PolicyAuthorizeNV (GRUB2 + Secure Boot/dbx).
 //
@@ -3852,10 +3896,10 @@ fn unseal_pcrlock(
     nv_index: u32,
     mode: SrkMode,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let plock = read_pcrlock_json()?;
+    let plock = read_pcrlock_for_index(nv_index)?;
+    let super_pcr = build_super_pcr(&plock)?;
     let mut ctx = open_context()?;
     let nv = nv_index_handle(&mut ctx, nv_index)?;
-    let super_pcr = build_super_pcr(&plock)?;
 
     with_envelope_parent(&mut ctx, env, mode, |ctx, srk| {
         let public = Public::unmarshall(&env.public).map_err(tpm_err)?;
@@ -4134,50 +4178,41 @@ pub fn is_pcr_mismatch(e: &Error) -> bool {
 #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
 pub fn diagnose_pcrs(env: &SealedEnvelope) -> Result<Vec<u32>> {
     env.validate_version()?;
-    match &env.policy {
-        PolicyKind::PcrLiteral => {
-            if env.pcr_values.is_empty() {
-                return Ok(Vec::new());
-            }
-            let mut ctx = open_context()?;
-            let current = read_pcr_values(&mut ctx, &env.pcrs)?;
-            Ok(diagnose_literal_pcrs(&env.pcr_values, &current))
-        }
-        PolicyKind::PcrlockNv { nv_index } => {
-            let plock = read_pcrlock_for_index(*nv_index)?;
-            let mut ctx = open_context()?;
-            diagnose_pcrlock_on(&mut ctx, &plock)
-        }
-        PolicyKind::Authorized {
-            pubkey_pem,
-            policy_ref,
-        } => {
-            if env.pcrs.is_empty() {
-                return Ok(Vec::new());
-            }
-            let key = authorized_rsa_key(pubkey_pem)?;
-            let sigs = crate::pcrsig::load_signatures(crate::pcrsig::DEFAULT_BANK)?;
-            let mut ctx = open_context()?;
-            diagnose_authorized_on(&mut ctx, &env.pcrs, &key, policy_ref, &sigs)
-        }
-    }
+    diagnose_pcrs_with(None, env)
 }
 
 /// [`diagnose_pcrs`] on `ctx`, a conversation already open. Every caller has
 /// checked the envelope's version: `diagnose_pcrs` first, and the unseals of
 /// `unseal_with_mode` before they open a conversation.
 fn diagnose_pcrs_on(ctx: &mut Context, env: &SealedEnvelope) -> Result<Vec<u32>> {
+    diagnose_pcrs_with(Some(ctx), env)
+}
+
+fn with_optional_context<T>(
+    ctx: Option<&mut Context>,
+    op: impl FnOnce(&mut Context) -> Result<T>,
+) -> Result<T> {
+    match ctx {
+        Some(existing) => op(existing),
+        None => {
+            let mut owned = open_context()?;
+            op(&mut owned)
+        }
+    }
+}
+
+fn diagnose_pcrs_with(ctx: Option<&mut Context>, env: &SealedEnvelope) -> Result<Vec<u32>> {
     match &env.policy {
         PolicyKind::PcrLiteral => {
             if env.pcr_values.is_empty() {
                 return Ok(Vec::new());
             }
-            let current = read_pcr_values(ctx, &env.pcrs)?;
+            let current = with_optional_context(ctx, |ctx| read_pcr_values(ctx, &env.pcrs))?;
             Ok(diagnose_literal_pcrs(&env.pcr_values, &current))
         }
         PolicyKind::PcrlockNv { nv_index } => {
             let plock = read_pcrlock_for_index(*nv_index)?;
-            diagnose_pcrlock_on(ctx, &plock)
+            with_optional_context(ctx, |ctx| diagnose_pcrlock_on(ctx, &plock))
         }
         PolicyKind::Authorized {
             pubkey_pem,
@@ -4188,7 +4223,9 @@ fn diagnose_pcrs_on(ctx: &mut Context, env: &SealedEnvelope) -> Result<Vec<u32>>
             }
             let key = authorized_rsa_key(pubkey_pem)?;
             let sigs = crate::pcrsig::load_signatures(crate::pcrsig::DEFAULT_BANK)?;
-            diagnose_authorized_on(ctx, &env.pcrs, &key, policy_ref, &sigs)
+            with_optional_context(ctx, |ctx| {
+                diagnose_authorized_on(ctx, &env.pcrs, &key, policy_ref, &sigs)
+            })
         }
     }
 }

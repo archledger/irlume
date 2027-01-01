@@ -33,7 +33,8 @@ use tss_esapi::interface_types::ecc::EccCurve as TssCurve;
 use tss_esapi::interface_types::key_bits::AesKeyBits;
 use tss_esapi::structures::{
     EccParameter, EccPoint, EccScheme, EncryptedSecret, IdObject, KeyDerivationFunctionScheme,
-    MaxNvBuffer, PublicEccParametersBuilder, PublicRsaParametersBuilder, TaggedTpmPropertyList,
+    MaxNvBuffer, Name, PublicEccParametersBuilder, PublicRsaParametersBuilder,
+    TaggedTpmPropertyList,
 };
 
 use super::*;
@@ -1311,8 +1312,8 @@ fn same_tpm_test(
             Err(Stop::Tpm(e)) => Err(e),
         });
     }
-    let storage = match storage {
-        Some(Ok(Some(storage))) => *storage,
+    let storage = match storage.as_ref() {
+        Some(Ok(Some(storage))) => storage,
         // The original storage key is not exempt from dictionary-attack
         // protection, so the test does not run under it during a lockout.
         Some(Ok(None)) => {
@@ -1332,7 +1333,7 @@ fn same_tpm_test(
         symmetric,
         key: &key,
     };
-    activate(run, ek, storage.handle, &target, &policies, route)
+    activate(run, ek, storage, &target, &policies, route)
 }
 
 /// How an EK's authorization policy is satisfied for the USER role of
@@ -1348,9 +1349,12 @@ enum PolicyRoute {
 }
 
 /// The storage key the same-TPM test runs under.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct StorageKey {
     handle: KeyHandle,
+    /// The storage key's TPM Name, cached once when found so `activate()` does
+    /// not re-read its public area on every EK certificate.
+    name: Name,
     /// Derived for this check: flushed after it. A persistent key stays
     /// resolved until the check ends ([`Run::persistent`]).
     transient: bool,
@@ -1380,12 +1384,15 @@ fn find_storage_key(
             && run.tpm(|ctx| persistent_handle_present(ctx, handle))?
         {
             let template = da_exempt_srk_template().map_err(|e| Stop::Tpm(e.to_string()))?;
-            if let Some((object, handle)) = persistent_key(run, handle, |public, found| {
-                found == name.as_slice() && has_template_shape(public, &template)
-            })? {
+            if let Some((object, handle, key_name)) =
+                persistent_key(run, handle, |public, found| {
+                    found == name.as_slice() && has_template_shape(public, &template)
+                })?
+            {
                 with_empty_auth(run, object)?;
                 return Ok(Some(StorageKey {
                     handle,
+                    name: key_name,
                     transient: false,
                 }));
             }
@@ -1403,10 +1410,11 @@ fn find_storage_key(
         match persistent_key(run, u32::from(persistent), |public, _| {
             has_template_shape(public, &srk)
         }) {
-            Ok(Some((object, handle))) => {
+            Ok(Some((object, handle, key_name))) => {
                 with_empty_auth(run, object)?;
                 return Ok(Some(StorageKey {
                     handle,
+                    name: key_name,
                     transient: false,
                 }));
             }
@@ -1414,8 +1422,17 @@ fn find_storage_key(
             Err(Stop::Time) => return Err(Stop::Time),
         }
     }
+    let handle = run.tpm(create_srk)?;
+    let name = match run.ctx.tr_get_name(handle.into()) {
+        Ok(name) => name,
+        Err(e) => {
+            let _ = run.ctx.flush_context(handle.into());
+            return Err(Stop::Tpm(e.to_string()));
+        }
+    };
     Ok(Some(StorageKey {
-        handle: run.tpm(create_srk)?,
+        handle,
+        name,
         transient: true,
     }))
 }
@@ -1428,11 +1445,11 @@ fn persistent_key(
     run: &mut Run<'_, '_>,
     handle: u32,
     wanted: impl FnOnce(&Public, &[u8]) -> bool,
-) -> std::result::Result<Option<(ObjectHandle, KeyHandle)>, Stop> {
+) -> std::result::Result<Option<(ObjectHandle, KeyHandle, Name)>, Stop> {
     let object = run.persistent(handle)?;
     let key = KeyHandle::from(ESYS_TR::from(object));
     let (public, name, _) = run.tpm(|ctx| ctx.read_public(key))?;
-    Ok(wanted(&public, name.value()).then_some((object, key)))
+    Ok(wanted(&public, name.value()).then_some((object, key, name)))
 }
 
 /// Tell ESYS that a storage key's authValue is empty, as `load_or_create_srk`
@@ -1456,21 +1473,21 @@ fn hashing(alg: NameAlg) -> HashingAlgorithm {
 fn activate(
     run: &mut Run<'_, '_>,
     ek: &EkObject,
-    storage: KeyHandle,
+    storage: &StorageKey,
     target: &EkTarget<'_>,
     policies: &Policies,
     route: PolicyRoute,
 ) -> std::result::Result<SameTpm, Stop> {
     let not_run = |what: &str, e: String| SameTpm::NotRun(format!("{what}: {e}"));
-    let name = match run.tpm(|ctx| ctx.read_public(storage)) {
-        Ok((_, name, _)) => name,
-        Err(Stop::Tpm(e)) => return Ok(not_run("irlume's storage key could not be read", e)),
-        Err(Stop::Time) => return Err(Stop::Time),
-    };
     let mut rng = rand::rng();
     let mut credential = Zeroizing::new(vec![0u8; target.name_alg.digest_len()]);
     rand::Rng::fill_bytes(&mut rng, &mut credential);
-    let made = match tpm_credential::make_credential(target, name.value(), &credential, &mut rng) {
+    let made = match tpm_credential::make_credential(
+        target,
+        storage.name.value(),
+        &credential,
+        &mut rng,
+    ) {
         Ok(made) => made,
         Err(e) => return Ok(not_run("a credential could not be made", e.to_string())),
     };
@@ -1490,7 +1507,7 @@ fn activate(
         Err(Stop::Tpm(e)) => return Ok(not_run("a policy session could not be started", e)),
         Err(Stop::Time) => return Err(Stop::Time),
     };
-    let outcome = satisfy_and_activate(run, ek, storage, session, &made, policies, route);
+    let outcome = satisfy_and_activate(run, ek, storage.handle, session, &made, policies, route);
     let _ = run.ctx.flush_context(SessionHandle::from(session).into());
     Ok(match outcome? {
         Ok(released) => classify(Ok(released), &credential),

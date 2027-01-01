@@ -671,3 +671,62 @@ That record has to provide:
   `token_free_refuses_a_token_and_passes_a_sweep_error_through` and
   `teardown_rereads_the_stores_after_the_stop_and_before_any_data_removal`,
   which reads `uninstall.rs` as text and pins the order of the calls.
+
+## Amendment 2026-12-31: `helper_priv` `AlreadyTarget` supplementary-group verification
+
+### Context
+
+`irlume-kwallet-init` and `irlume-gkr-unlock` share `irlume_common::helper_priv::enter_user`,
+which handles two invocation contexts: root-to-user execution from the PAM stack
+(`EnterUserAction::DropPrivileges`) and direct unprivileged execution already
+running as the target user (`EnterUserAction::AlreadyTarget`, for example
+`irlume-kwallet-init --read-salt` invoked from `irlume keyring arm` in a user
+session).
+
+An already-unprivileged process without `CAP_SETGID` cannot call `setgroups(2)`
+or `initgroups(3)`. Requiring exact set equality between `getgroups(2)` and NSS
+`getgrouplist(3)` on the `AlreadyTarget` path prevented unprivileged users from
+arming or resealing any keyring whenever their running session's supplementary
+groups differed from current NSS records (for example after `usermod -aG` prior
+to re-login, or inside sessions carrying dynamic non-root supplementary groups).
+
+### Decision
+
+1. **`EnterUserAction::DropPrivileges` stays strict on exact NSS groups.**
+   When dropping from root (`ruid == 0 && euid == 0`), `enter_user` runs
+   `initgroups(3)`, `setgid(2)`, and `setuid(2)`, clears all capability sets,
+   and enforces exact equality between the resulting `getgroups(2)` set and NSS
+   `getgrouplist(3)` (`GroupCheck::ExactNss`), alongside real/effective/saved/filesystem
+   UID and GID verification and zero effective, permitted, inheritable, and
+   ambient capabilities.
+2. **`EnterUserAction::AlreadyTarget` keeps all UID/GID/capability checks and
+   blocks unexpected `gid 0`.**
+   When already running as the target account, `enter_user` clears capabilities
+   before credential verification, and both `enter_user` and direct
+   `verify_credentials` self-checks verify exact real, effective, saved, and
+   filesystem UID/GID equality against the target account plus zero effective,
+   permitted, inheritable, and ambient capabilities, while tolerating drifted
+   or extra non-root supplementary groups and rejecting any `gid 0`
+   supplementary group not present in the target account's NSS group list
+   (`GroupCheck::NoUnexpectedRootGroup`, failing closed if `getgroups(2)` or
+   `getgrouplist(3)` fails when `gid 0` is held).
+
+### Consequences
+
+- Unprivileged users with newly added NSS groups or dynamic non-root
+  supplementary groups can arm and reseal keyrings without re-logging in.
+- The privilege boundary holds: every root-to-user privilege drop continues to
+  enforce exact NSS supplementary-group normalization after `initgroups(3)`, and
+  an already-unprivileged helper cannot retain `uid 0`, any UID/GID mismatched
+  against the target account (including an unexpected `gid 0` primary or
+  supplementary group not configured for that account), saved root IDs, or any
+  Linux capability.
+
+### Acceptance tests
+
+- `irlume-common`:
+  `helper_priv::tests::already_target_allows_drifted_non_root_groups_and_rejects_unexpected_gid_zero`.
+- `irlume-gkr-unlock`:
+  `tests::enter_user_verifies_credentials_and_rejects_mismatched_target`.
+- `irlume-kwallet-init`:
+  `tests::credential_verifier_rejects_retained_or_wrong_identity`.

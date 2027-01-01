@@ -13955,13 +13955,9 @@ fn dispatch_after_authorization(
             //
             // A KDE envelope can be re-derived only from the account-scoped
             // salt supplied by this authenticated caller. Other envelope kinds
-            // ignore it; the daemon never opens the wallet path.
-            if !wallet_salt_checked {
-                return Response::Error(
-                    "the PAM client did not perform the required account-scoped wallet lookup; upgrade irlume before resealing"
-                        .into(),
-                );
-            }
+            // (GNOME keyring tokens and login passwords) ignore the salt and
+            // must still self-heal when `read_wallet_salt` fails; the daemon
+            // never opens the wallet path.
             if password.expose().contains(&0) {
                 return refuse_nul_password("ResealPassword", &user);
             }
@@ -13970,17 +13966,31 @@ fn dispatch_after_authorization(
             if let Some(refusal) = refuse_moved_account("ResealPassword", &user) {
                 return refusal;
             }
-            // Only an armed account has a seal to keep, and the check costs a
-            // crypt() on every session open, so an unarmed one skips it:
-            // `reseal_password` answers `NotArmed` for it.
-            let armed_present = match irlume_core::keyring::sealed_password_present(&user) {
-                Ok(present) => present,
+            // Inspect the armed envelope's kind (distinguishing absent from
+            // unreadable). Only an armed account has a seal to keep, and the
+            // hash check costs a crypt() on every session open, so an unarmed
+            // one skips it and `reseal_password` answers `NotArmed`. An
+            // unreadable envelope fails closed here. Unchecked salt lookups
+            // (`wallet_salt_checked == false`) are refused only for KDE
+            // wallet-key envelopes.
+            let armed_kind = match irlume_core::keyring::read_sealed_kind(&user) {
+                Ok(kind) => kind,
                 Err(e) => {
                     jout_notice!("irlumed: ResealPassword: '{user}': {e}");
                     return Response::Error(e.to_string());
                 }
             };
-            if armed_present && password_matches_login(&user, password.expose()) == Some(false) {
+            if !wallet_salt_checked
+                && armed_kind == Some(irlume_core::envelope::SecretKind::KdeWalletKey)
+            {
+                return Response::Error(
+                    "the PAM client did not perform the required account-scoped wallet lookup; cannot reseal a KDE wallet key without a verified salt"
+                        .into(),
+                );
+            }
+            if armed_kind.is_some()
+                && password_matches_login(&user, password.expose()) == Some(false)
+            {
                 jout_notice!(
                     "irlumed: ResealPassword: '{user}': the password does not match the login \
                      password; the sealed secret was left as it was"
@@ -13993,11 +14003,10 @@ fn dispatch_after_authorization(
             if let Some(refusal) = refuse_moved_account("ResealPassword", &user) {
                 return refusal;
             }
-            match irlume_core::keyring::reseal_password(
-                &user,
-                password.expose(),
-                wallet_salt.as_ref().map(irlume_common::WalletSalt::expose),
-            ) {
+            let verified_salt = wallet_salt_checked
+                .then_some(wallet_salt.as_ref().map(irlume_common::WalletSalt::expose))
+                .flatten();
+            match irlume_core::keyring::reseal_password(&user, password.expose(), verified_salt) {
                 Ok(outcome) => {
                     use irlume_core::keyring::Reseal;
                     if outcome == Reseal::Resealed {
@@ -35298,6 +35307,88 @@ mod tests {
             !matches!(&response, Response::Error(msg) if msg.contains("current login password")),
             "{response:?}"
         );
+    }
+
+    /// When `read_wallet_salt` fails (`wallet_salt_checked: false`),
+    /// `ResealPassword` still refuses KDE wallet-key and unreadable envelopes,
+    /// while letting `NotArmed`, `GnomeKeyringToken`, and `LoginPassword`
+    /// envelopes proceed through login-password verification to self-heal.
+    #[test]
+    fn reseal_unchecked_salt_allows_non_kde_and_refuses_kde_or_unreadable() {
+        let _g = env_lock();
+        let mut e = engine();
+        let _sb = sandbox("reseal-unchecked-salt");
+        let _tpm = NoTpm::install();
+        let _shadow = ShadowStandIn::hash_for("carol");
+        let root = peer(0);
+
+        let unchecked = |password: &[u8], wallet_salt: Option<irlume_common::WalletSalt>| {
+            Request::ResealPassword {
+                user: "carol".into(),
+                password: irlume_common::SecretBytes::new(password.to_vec()),
+                wallet_salt,
+                wallet_salt_checked: false,
+            }
+        };
+
+        // 1. Unarmed account reports NotArmed without requiring a salt check.
+        match dispatch(unchecked(SHADOW_PASSWORD, None), &root, &mut e) {
+            Response::PasswordResealed { armed, changed } => {
+                assert!(!armed && !changed);
+            }
+            other => panic!("unarmed unchecked reseal must answer NotArmed, got {other:?}"),
+        }
+
+        // 2. KDE wallet-key envelope is refused when wallet_salt_checked is false,
+        //    even if a salt was supplied alongside it.
+        plant_passwordless_envelope("carol", "KdeWalletKey");
+        let kde_before = envelope_bytes("carol").unwrap();
+        match dispatch(unchecked(SHADOW_PASSWORD, kde_salt()), &root, &mut e) {
+            Response::Error(msg) => assert!(
+                msg.contains("account-scoped wallet lookup") && msg.contains("KDE wallet key"),
+                "{msg}"
+            ),
+            other => panic!("unchecked KDE reseal must be refused, got {other:?}"),
+        }
+        assert_eq!(envelope_bytes("carol").as_deref(), Some(&kde_before[..]));
+
+        // 3. Unreadable/corrupt envelope fails closed when wallet_salt_checked is false.
+        let path = irlume_core::keyring::envelope_path("carol");
+        std::fs::write(&path, b"not valid json").unwrap();
+        match dispatch(unchecked(SHADOW_PASSWORD, None), &root, &mut e) {
+            Response::Error(msg) => assert!(msg.contains("cannot be read"), "{msg}"),
+            other => panic!("unreadable envelope must fail closed, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"not valid json");
+
+        // 4. GnomeKeyringToken and LoginPassword envelopes pass the salt gate
+        //    when wallet_salt_checked is false, still enforcing login-password checks.
+        for label in ["GnomeKeyringToken", "LoginPassword"] {
+            if label == "GnomeKeyringToken" {
+                let _ = plant_token_envelope("carol", SHADOW_PASSWORD);
+            } else {
+                plant_passwordless_envelope("carol", "LoginPassword");
+            }
+            let before = envelope_bytes("carol").unwrap();
+            match dispatch(unchecked(b"wrong-password", None), &root, &mut e) {
+                Response::Error(msg) => {
+                    assert!(msg.contains("current login password"), "{label}: {msg}");
+                }
+                other => panic!("{label}: wrong password must still be refused, got {other:?}"),
+            }
+            assert_eq!(envelope_bytes("carol").as_deref(), Some(&before[..]));
+
+            let response = dispatch(unchecked(SHADOW_PASSWORD, None), &root, &mut e);
+            assert!(
+                matches!(
+                    &response,
+                    Response::Error(msg)
+                        if !msg.contains("wallet lookup")
+                            && !msg.contains("current login password")
+                ),
+                "{label}: unchecked reseal must pass salt and password checks to reach TPM, got {response:?}"
+            );
+        }
     }
 
     #[test]

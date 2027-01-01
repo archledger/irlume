@@ -94,16 +94,22 @@
 //!     non-empty `PAM_AUTHTOK` into PAM data bound to the user and service,
 //!     and contacts nothing. On its session line (`open_session`, which PAM
 //!     runs only after authentication and account management succeeded) it
-//!     takes that state once. When the auth line stashed a password and
-//!     `read_wallet_salt` succeeds, it asks irlumed (`ResealPassword`) to
-//!     re-seal the armed envelope with that password if the PCRs or the
-//!     password changed (irlumed checks it against the login hash where it
-//!     can read one). It then delivers the keyring secret this login still
-//!     needs: a KDE wallet key or GNOME token the auth phase stashed, else
-//!     the reply to one `UnsealKeyring` query. A GNOME token or login
-//!     password goes to the keyring daemon's control socket through
-//!     `irlume-gkr-unlock`, a KDE wallet key to `irlume-kwallet-init`.
-//!     `close_session` discards whatever state is left.
+//!     takes that state once. When the auth line stashed a password it asks
+//!     irlumed (`ResealPassword`) to re-seal the armed envelope with that
+//!     password if the PCRs or the password changed (passing
+//!     `wallet_salt: None, wallet_salt_checked: false` when `read_wallet_salt`
+//!     fails so GNOME and login-password envelopes still self-heal while the
+//!     daemon refuses an unchecked KDE wallet-key reseal; irlumed also checks
+//!     the password against the login hash where it can read one). It then
+//!     stands down if `is_remote_session` is true, and otherwise delivers the
+//!     keyring secret this login still needs: a KDE wallet key or GNOME token
+//!     the auth phase stashed, else the reply to one `UnsealKeyring` query. A
+//!     GNOME token goes to `irlume-gkr-unlock`, a KDE wallet key goes to
+//!     `irlume-kwallet-init`, and a login password derives and delivers the
+//!     KDE wallet key when a readable KDE salt exists and `PAM_KWALLET5_LOGIN`
+//!     is unset while skipping `irlume-gkr-unlock` when legacy `login.keyring`
+//!     is verified absent or migrated to `oo7`. `close_session` discards
+//!     whatever state is left.
 //!   * `keyring` is the fingerprint lane's landing marker: it requests and
 //!     releases nothing, and that lane's secret is released on the `reseal`
 //!     session line instead.
@@ -1105,6 +1111,12 @@ impl Session for IrlumePam {
                         Ok(Some(secrets)) => secrets,
                         Ok(None) | Err(_) => return PamError::IGNORE,
                     };
+                    // Stand down on remote sessions after taking/zeroizing
+                    // transaction state so neither ResealPassword nor
+                    // UnsealKeyring runs for remote logins.
+                    if is_remote_session(&pamh) {
+                        return PamError::IGNORE;
+                    }
                     // Reseal first: on a typed-password login after PCR drift
                     // it repairs the token envelope from its password wrap, so
                     // the delivery below can then unseal what a moment ago
@@ -1160,20 +1172,23 @@ fn stash_authtok(pamh: &Pam, user: &str) {
 /// Best-effort and silent: a login session must never fail because of this.
 /// Returns whether the daemon accepted a stashed password, which is the
 /// password evidence the release query below reports: a refusal (a password
-/// that failed the login-hash check), a missing stash, an unreadable wallet
-/// salt or a transport failure all return `false`.
+/// that failed the login-hash check), a missing stash, or a transport failure
+/// return `false`. When `read_wallet_salt` fails, `ResealPassword` is still
+/// sent with `wallet_salt: None, wallet_salt_checked: false` so GNOME and
+/// login-password envelopes still self-heal while the daemon refuses an
+/// unchecked KDE wallet-key reseal.
 fn try_reseal_session(user: &str, password: Option<SecretBytes>) -> bool {
     let Some(pw) = password else { return false };
-    let wallet_salt = match irlume_common::client::read_wallet_salt(user) {
-        Ok(salt) => salt,
-        Err(_) => return false,
+    let (wallet_salt, wallet_salt_checked) = match irlume_common::client::read_wallet_salt(user) {
+        Ok(salt) => (salt, true),
+        Err(_) => (None, false),
     };
     matches!(
         request(&Request::ResealPassword {
             user: user.to_string(),
             password: pw,
             wallet_salt,
-            wallet_salt_checked: true,
+            wallet_salt_checked,
         }),
         Ok(Response::PasswordResealed { .. })
     )
@@ -1194,11 +1209,15 @@ fn try_reseal_session(user: &str, password: Option<SecretBytes>) -> bool {
 ///    password-derived secret that is already served without touching the TPM.
 ///
 /// Delivery is routed by kind, never assumed interchangeable: a GNOME token
-/// and a login password both go to the keyring daemon's control socket (the
-/// password IS the keyring secret a password-keyed keyring unlocks with; the
-/// helper's waiter handles a `--login` daemon that is not initialized yet),
-/// and a KDE wallet key starts the wallet daemon, which at this phase finds
-/// `/run/user/<uid>` in place.
+/// goes to the keyring daemon's control socket, a KDE wallet key starts the
+/// wallet daemon (which at this phase finds `/run/user/<uid>` in place), and a
+/// login password derives and delivers the KDE wallet key when a readable KDE
+/// salt exists and `PAM_KWALLET5_LOGIN` is unset while delegating GNOME
+/// delivery (including post-drop `oo7`/absent probing under [`HELPER_BUDGET`])
+/// to `irlume-gkr-unlock --password`.
+///
+/// Remote sessions (`PAM_RHOST`, `PAM_XDISPLAY`, `SSH_*`, etc.) return early
+/// before delivering stashed secrets or sending `UnsealKeyring`.
 ///
 /// A handle delivers at most once per authentication attempt: `open_session`
 /// consumes its transaction state before calling here, whether a credential
@@ -1215,7 +1234,7 @@ fn deliver_keyring_secret(
     have_password: bool,
     stashed: Option<(SecretBytes, irlume_common::KeyringSecretKind)>,
 ) {
-    if stashed.is_some() && is_remote_session(pamh) {
+    if is_remote_session(pamh) {
         return;
     }
     let (secret, kind) = match stashed {
@@ -1248,7 +1267,7 @@ fn deliver_keyring_secret(
             let _ = hand_token_to_keyring_daemon(pamh, user, &secret, false);
         }
         K::LoginPassword => {
-            let _ = hand_token_to_keyring_daemon(pamh, user, &secret, true);
+            deliver_login_password(pamh, user, &secret);
         }
         K::KdeWalletKey => {
             if let Some(failure) = wallet_handoff_warning(
@@ -1259,6 +1278,47 @@ fn deliver_keyring_secret(
             }
         }
     }
+}
+
+/// Deliver a session-phase `LoginPassword` to KWallet (when a readable KDE
+/// wallet salt exists and `PAM_KWALLET5_LOGIN` is unset) and to
+/// `irlume-gkr-unlock --password`, which probes for `oo7` or an absent legacy
+/// `login.keyring` after dropping privileges inside [`HELPER_BUDGET`].
+fn deliver_login_password(pamh: &Pam, user: &str, password: &SecretBytes) {
+    deliver_login_password_with(
+        password,
+        kwallet_login_set(pamh),
+        || irlume_common::client::read_wallet_salt(user).ok().flatten(),
+        |key| {
+            if let Some(failure) =
+                wallet_handoff_warning(hand_key_to_wallet_daemon(pamh, user, key, false), false)
+            {
+                log_wallet_handoff_failure(pamh, failure);
+            }
+        },
+        || {
+            let _ = hand_token_to_keyring_daemon(pamh, user, password, true);
+        },
+    );
+}
+
+fn deliver_login_password_with(
+    password: &SecretBytes,
+    kwallet_already_running: bool,
+    read_salt: impl FnOnce() -> Option<irlume_common::WalletSalt>,
+    deliver_kwallet: impl FnOnce(&[u8]),
+    deliver_gkr: impl FnOnce(),
+) {
+    if !kwallet_already_running {
+        if let Some(salt) = read_salt() {
+            if let Ok(key) =
+                irlume_common::client::derive_kwallet_key(password.expose(), salt.expose())
+            {
+                deliver_kwallet(&key);
+            }
+        }
+    }
+    deliver_gkr();
 }
 
 /// Resolve a helper binary, ignoring the environment override under
@@ -1337,7 +1397,7 @@ fn hand_token_to_keyring_daemon(
     };
     if let Some(mut sin) = child.stdin.take() {
         if sin.write_all(secret.expose()).is_err() {
-            kill_bounded(&mut child);
+            irlume_common::client::kill_bounded(&mut child, HELPER_KILL_REAP_TIMEOUT);
             log_hand_off_failure(pamh, HandOffFailure::Input);
             return false;
         }
@@ -1424,6 +1484,7 @@ fn log_hand_off_failure(pamh: &Pam, failure: HandOffFailure) {
 /// to start and exit; the KDE helper forks and execs the wallet daemon and normally exits
 /// in milliseconds, so the same ceiling is generous there.
 const HELPER_BUDGET: Duration = Duration::from_secs(15);
+const HELPER_KILL_REAP_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Reap `child`, giving up (and killing it) at `deadline`.
 ///
@@ -1436,41 +1497,14 @@ fn reap_by(child: &mut std::process::Child, deadline: Instant) -> Option<std::pr
             Ok(Some(status)) => return Some(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    kill_bounded(child);
+                    irlume_common::client::kill_bounded(child, HELPER_KILL_REAP_TIMEOUT);
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(_) => {
-                kill_bounded(child);
+                irlume_common::client::kill_bounded(child, HELPER_KILL_REAP_TIMEOUT);
                 return None;
-            }
-        }
-    }
-}
-
-/// Request the child's termination and reap it if it dies promptly, never
-/// waiting without a bound.
-///
-/// `kill` only queues SIGKILL. A child parked in an uninterruptible kernel
-/// sleep (a wedged filesystem, a dead device) does not die until that sleep
-/// resolves, and `Child::wait` here would block straight through the deadline
-/// this module just enforced, hanging the login the deadline exists to
-/// protect. The short poll reaps the common case, where a killed child exits
-/// within a few scheduler ticks; a child that outlives it is left unreaped
-/// rather than bought with a hung login, and init collects it once the login
-/// process exits.
-fn kill_bounded(child: &mut std::process::Child) {
-    let _ = child.kill();
-    let reap_deadline = Instant::now() + Duration::from_millis(200);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return,
-            Ok(None) => {
-                if Instant::now() >= reap_deadline {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(10));
             }
         }
     }
@@ -1520,7 +1554,7 @@ fn read_stdout_bounded_detailed(
     use std::os::fd::AsRawFd;
 
     let kill_and_fail = |child: &mut std::process::Child, reason: StdoutReadFailure| {
-        kill_bounded(child);
+        irlume_common::client::kill_bounded(child, HELPER_KILL_REAP_TIMEOUT);
         Err(reason)
     };
     let Some(mut stdout) = child.stdout.take() else {
@@ -2072,7 +2106,7 @@ fn hand_key_to_wallet_daemon_with(
     };
     if let Some(mut sin) = child.stdin.take() {
         if sin.write_all(key).is_err() {
-            kill_bounded(&mut child);
+            irlume_common::client::kill_bounded(&mut child, HELPER_KILL_REAP_TIMEOUT);
             return WalletHandoff::Failed(WalletHandoffFailure::Input);
         }
         // Dropping the handle closes the pipe; the helper reads a fixed length
@@ -3773,6 +3807,74 @@ mod tests {
         ] {
             assert_eq!(failure.message(), format!("{prefix}{rest}"), "{failure:?}");
         }
+    }
+
+    #[test]
+    fn login_password_delivery_unlocks_dual_kde_gnome_and_delegates_gkr_probe() {
+        let salt_bytes: Vec<u8> = (0..irlume_common::kwallet_wire::SALT_LEN as u8).collect();
+        let expected_key =
+            irlume_common::client::derive_kwallet_key(b"kw-orig-pass-5518", &salt_bytes).unwrap();
+        let pw = SecretBytes::new(b"kw-orig-pass-5518".to_vec());
+
+        // 1. Dual KDE + GNOME: derives the KDE wallet key and delegates GNOME
+        //    unlock (and its post-drop oo7/absent probe) to irlume-gkr-unlock.
+        let mut got_kwallet: Option<Vec<u8>> = None;
+        let mut ran_gkr = false;
+        deliver_login_password_with(
+            &pw,
+            false,
+            || irlume_common::WalletSalt::new(salt_bytes.clone()),
+            |key| got_kwallet = Some(key.to_vec()),
+            || ran_gkr = true,
+        );
+        assert_eq!(got_kwallet.as_deref(), Some(expected_key.as_slice()));
+        assert!(ran_gkr, "irlume-gkr-unlock --password must be delegated");
+
+        // 2. No KDE salt: skips KWallet and still delegates GNOME delivery.
+        let mut kwallet_ran = false;
+        let mut gkr_ran = false;
+        deliver_login_password_with(
+            &pw,
+            false,
+            || None,
+            |_| kwallet_ran = true,
+            || gkr_ran = true,
+        );
+        assert!(!kwallet_ran);
+        assert!(gkr_ran);
+
+        // 3. PAM_KWALLET5_LOGIN already set: stands down KWallet while still
+        //    delegating GNOME delivery.
+        let mut salt_read = false;
+        let mut kwallet_ran = false;
+        let mut gkr_ran = false;
+        deliver_login_password_with(
+            &pw,
+            true,
+            || {
+                salt_read = true;
+                irlume_common::WalletSalt::new(salt_bytes.clone())
+            },
+            |_| kwallet_ran = true,
+            || gkr_ran = true,
+        );
+        assert!(!salt_read, "interlock must skip salt helper too");
+        assert!(!kwallet_ran);
+        assert!(gkr_ran);
+
+        // 4. Production PAM code must never call NSS user lookup or walk user
+        //    homes directly (a stalled NSS/NFS/FUSE mount would hang
+        //    open_session outside HELPER_BUDGET).
+        let src = include_str!("lib.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            !prod.contains(concat!("helper_priv::", "lookup_user")),
+            "PAM production code must not call helper_priv::lookup_user directly"
+        );
+        assert!(
+            !prod.contains(concat!("probe_home_", "keyrings")),
+            "PAM production code must not probe home keyrings directly"
+        );
     }
 
     /// The allocator of this test binary, which can find a secret in freed

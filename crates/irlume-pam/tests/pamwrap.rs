@@ -4792,15 +4792,275 @@ fn pamwrap_reseal_clears_before_locality_check_and_recovers() {
 
     let declined = run(&["authenticate", "authenticate", "open_session"]);
     assert!(
-        !declined.iter().any(|req| matches!(
-            req,
-            Request::ResealPassword { password, .. } if password.expose() == FIRST
-        )),
-        "earlier reseal state survived locality decline"
+        declined.is_empty(),
+        "remote PAM_RHOST session must neither reseal nor unseal keyring secrets: {declined:?}"
     );
+}
+
+/// Remote sessions in `open_session` with no stashed secret (`PAM_XDISPLAY`,
+/// `SSH_CONNECTION`) must never send `UnsealKeyring` or run any keyring helper,
+/// while a local `PAM_XDISPLAY` still reaches the daemon.
+#[test]
+#[ignore = "needs pam_wrapper + pamtester (CI installs them; see this file's header)"]
+fn pamwrap_remote_xdisplay_open_session_never_unseals_keyring() {
+    let Some(mut h) = Harness::try_new("remote-session-unseal") else {
+        return;
+    };
+    let log = serve(&h.socket, |req| match req {
+        Request::UnsealKeyring { .. } => gnome_token(),
+        _ => Response::Error("unexpected request".into()),
+    });
+    h.set_gkr_unlock(write_gkr_fake_helper(&h.root, "detach"));
+    h.write_service(
+        "irlume-remote-session",
+        &[
+            format!("auth [default=ignore] {}", h.set_items.display()),
+            "auth required pam_permit.so".into(),
+            format!("session optional {} reseal", h.module.display()),
+            "session required pam_permit.so".into(),
+        ],
+    );
+
+    for (label, env) in [
+        (
+            "PAM_XDISPLAY remote",
+            &[("PAM_XDISPLAY", "remote.example:0")][..],
+        ),
+        (
+            "SSH_CONNECTION remote",
+            &[("SSH_CONNECTION", "192.0.2.1 55555 192.0.2.2 22")][..],
+        ),
+    ] {
+        let before = log.lock().unwrap().len();
+        let (ok, out) = h.run_with_env(
+            "irlume-remote-session",
+            &["authenticate", "open_session"],
+            "",
+            None,
+            env,
+        );
+        assert!(ok, "{label}: open_session must still succeed: {out}");
+        assert_eq!(
+            log.lock().unwrap().len() - before,
+            0,
+            "{label}: remote open_session must not send UnsealKeyring: {out}"
+        );
+        assert!(
+            gkr_record(&h, "gkr-argv").is_empty(),
+            "{label}: remote open_session must not launch keyring helper"
+        );
+    }
+
+    // Control: a local display still sends one UnsealKeyring query.
+    let before = log.lock().unwrap().len();
+    let (ok, out) = h.run_with_env(
+        "irlume-remote-session",
+        &["authenticate", "open_session"],
+        "",
+        None,
+        &[("PAM_XDISPLAY", ":0")],
+    );
+    kill_recorded(&h, "gkr-waiter.pid");
+    assert!(ok, "local display open_session must succeed: {out}");
+    assert_eq!(
+        log.lock().unwrap().len() - before,
+        1,
+        "local display open_session must send one UnsealKeyring query"
+    );
+}
+
+/// Failing `read_wallet_salt` must still send `ResealPassword` with
+/// `wallet_salt: None, wallet_salt_checked: false` so GNOME and LoginPassword
+/// envelopes keep self-healing in `open_session`.
+#[test]
+#[ignore = "needs pam_wrapper + pamtester (CI installs them; see this file's header)"]
+fn pamwrap_reseal_sends_unchecked_salt_when_salt_helper_fails() {
+    let Some(mut h) = Harness::try_new("reseal-salt-fail") else {
+        return;
+    };
+    let failing_helper = h.root.join("kwallet-salt-fail.sh");
+    std::fs::write(&failing_helper, "#!/bin/sh\nexit 1\n").unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&failing_helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    h.set_kwallet_init(failing_helper);
+
+    let log = serve(&h.socket, |req| match req {
+        Request::ResealPassword { .. } => Response::PasswordResealed {
+            armed: true,
+            changed: true,
+        },
+        Request::UnsealKeyring { .. } => Response::KeyringUnlockNotNeeded,
+        _ => Response::Error("unexpected request".into()),
+    });
+    h.write_service(
+        "irlume-reseal-salt-fail",
+        &[
+            format!("auth required {}", h.set_items.display()),
+            h.auth_line("optional", "reseal"),
+            "auth required pam_permit.so".into(),
+            format!("session optional {} reseal", h.module.display()),
+            "session required pam_permit.so".into(),
+        ],
+    );
+
+    let (ok, out) = h.run(
+        "irlume-reseal-salt-fail",
+        &["authenticate", "open_session"],
+        "",
+        Some("hunter2"),
+    );
+    assert!(ok, "session must succeed when salt helper fails: {out}");
+    let reqs = log.lock().unwrap();
+    assert_eq!(
+        reqs.len(),
+        2,
+        "expected ResealPassword then UnsealKeyring: {reqs:?}"
+    );
+    match &reqs[0] {
+        Request::ResealPassword {
+            user,
+            password,
+            wallet_salt,
+            wallet_salt_checked,
+        } => {
+            assert_eq!(user, "tester");
+            assert_eq!(password.expose(), b"hunter2");
+            assert!(wallet_salt.is_none());
+            assert!(
+                !*wallet_salt_checked,
+                "failed salt lookup must report wallet_salt_checked=false"
+            );
+        }
+        other => panic!("expected ResealPassword first, got {other:?}"),
+    }
     assert!(
-        matches!(declined.as_slice(), [query] if session_query(query, false)),
-        "declined session must send only one query without password evidence"
+        matches!(
+            &reqs[1],
+            Request::UnsealKeyring {
+                user,
+                have_password: true,
+                auth_phase: false,
+                ..
+            } if user == "tester"
+        ),
+        "accepted reseal must still provide password evidence to UnsealKeyring: {reqs:?}"
+    );
+}
+
+/// Session-phase `LoginPassword` delivery on a dual KDE + GNOME setup derives
+/// the PBKDF2-HMAC-SHA512 KDE wallet key when `read_wallet_salt` returns a
+/// salt and launches `irlume-kwallet-init` alongside `irlume-gkr-unlock
+/// --password`. When `PAM_KWALLET5_LOGIN` is already set, KWallet stands down
+/// while GNOME unlock still runs.
+#[test]
+#[ignore = "needs pam_wrapper + pamtester (CI installs them; see this file's header)"]
+fn pamwrap_login_password_dual_kde_gnome_unlocks_both_wallets() {
+    let Some(mut h) = Harness::try_new("dual-login-password") else {
+        return;
+    };
+    let salt_file = h.root.join("kdewallet.salt");
+    let salt_bytes: Vec<u8> = (0..irlume_common::kwallet_wire::SALT_LEN as u8).collect();
+    std::fs::write(&salt_file, &salt_bytes).unwrap();
+    let kwallet_key_out = h.root.join("kwallet-key.bin");
+    let kwallet_argv_out = h.root.join("kwallet-argv");
+    let kwallet_helper = h.root.join("kwallet-dual-helper.sh");
+    std::fs::write(
+        &kwallet_helper,
+        format!(
+            "#!/bin/sh\n\
+             unset LD_PRELOAD PAM_WRAPPER\n\
+             if [ \"$1\" = --read-salt ]; then\n\
+               cat '{}'\n\
+               exit 0\n\
+             fi\n\
+             echo \"$*\" >> '{}'\n\
+             cat > '{}'\n\
+             echo '{FAKE_KWALLET_SOCK}'\n\
+             exit 0\n",
+            salt_file.display(),
+            kwallet_argv_out.display(),
+            kwallet_key_out.display(),
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&kwallet_helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    h.set_kwallet_init(kwallet_helper);
+    h.set_gkr_unlock(write_gkr_fake_helper(&h.root, "detach"));
+
+    let _log = serve(&h.socket, |req| match req {
+        Request::UnsealKeyring { .. } => unsealed("kw-orig-pass-5518"),
+        _ => Response::Error("unexpected request".into()),
+    });
+    gkr_service(&h, false);
+
+    let (ok, out) = h.run("irlume-gkr", &["open_session"], "", None);
+    kill_recorded(&h, "gkr-waiter.pid");
+    assert!(ok, "dual session delivery must open session: {out}");
+
+    let expected_key =
+        irlume_common::client::derive_kwallet_key(b"kw-orig-pass-5518", &salt_bytes).unwrap();
+    assert_eq!(
+        std::fs::read(&kwallet_key_out).unwrap_or_default(),
+        expected_key.as_slice(),
+        "irlume-kwallet-init must receive the exact PBKDF2-HMAC-SHA512 derived key"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&kwallet_argv_out).unwrap_or_default(),
+        "tester\n"
+    );
+    assert_eq!(gkr_record(&h, "gkr-argv"), ["--password tester"]);
+
+    // With PAM_KWALLET5_LOGIN already set, KWallet stands down while GNOME still unlocks.
+    let _ = std::fs::remove_file(&kwallet_key_out);
+    let _ = std::fs::remove_file(&kwallet_argv_out);
+    for record in ["gkr-argv", "gkr-stdin", "gkr-waiter.pid"] {
+        let _ = std::fs::remove_file(h.root.join(record));
+    }
+    h.write_service(
+        "irlume-gkr-interlock",
+        &[
+            kwallet_env_line(&h, "/tmp/existing-kwallet.sock"),
+            format!("session optional {} reseal", h.module.display()),
+            "session required pam_permit.so".into(),
+        ],
+    );
+    let (ok, out) = h.run("irlume-gkr-interlock", &["open_session"], "", None);
+    kill_recorded(&h, "gkr-waiter.pid");
+    assert!(ok, "interlock run must open session: {out}");
+    assert!(
+        !kwallet_argv_out.exists(),
+        "PAM_KWALLET5_LOGIN interlock must suppress irlume-kwallet-init"
+    );
+    assert_eq!(gkr_record(&h, "gkr-argv"), ["--password tester"]);
+
+    // When irlume-gkr-unlock --password skips cleanly (exit 0 on oo7 or absent
+    // legacy login.keyring), PAM emits zero pam_syslog warnings while still
+    // unlocking KWallet.
+    let _ = std::fs::remove_file(&kwallet_key_out);
+    let _ = std::fs::remove_file(&kwallet_argv_out);
+    let skip_helper = h.root.join("gkr-unlock-skip.sh");
+    std::fs::write(
+        &skip_helper,
+        "#!/bin/sh\nunset LD_PRELOAD PAM_WRAPPER\ncat >/dev/null\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&skip_helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    h.write_service(
+        "other",
+        &["auth", "account", "password", "session"]
+            .map(|kind| format!("{kind} required pam_deny.so")),
+    );
+    let (ok, out, logged) = gnome_token_session(&h, &skip_helper);
+    assert!(ok, "clean oo7/absent skip must open session: {out}");
+    assert!(
+        logged.is_empty(),
+        "clean skip exit 0 must emit zero pam_syslog warnings: {logged:?}\n{out}"
+    );
+    assert_eq!(
+        std::fs::read(&kwallet_key_out).unwrap_or_default(),
+        expected_key.as_slice(),
+        "KWallet must still unlock when GNOME helper skips cleanly"
     );
 }
 

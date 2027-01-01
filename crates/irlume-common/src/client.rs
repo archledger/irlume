@@ -129,7 +129,7 @@ fn read_wallet_salt_with_timeout_and_clock(
         .spawn()
         .map_err(|_| wallet_salt_error(io::ErrorKind::Other))?;
     let Some(mut stdout) = child.stdout.take() else {
-        kill_wallet_salt_helper(&mut child);
+        kill_bounded(&mut child, HELPER_KILL_REAP_TIMEOUT);
         return Err(wallet_salt_error(io::ErrorKind::Other));
     };
     let fd = stdout.as_raw_fd();
@@ -138,7 +138,7 @@ fn read_wallet_salt_with_timeout_and_clock(
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     // SAFETY: same owned fd; the only change is adding nonblocking mode.
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        kill_wallet_salt_helper(&mut child);
+        kill_bounded(&mut child, HELPER_KILL_REAP_TIMEOUT);
         return Err(wallet_salt_error(io::ErrorKind::Other));
     }
 
@@ -147,13 +147,13 @@ fn read_wallet_salt_with_timeout_and_clock(
     let mut chunk = Zeroizing::new([0u8; 64]);
     let status = loop {
         if now() >= deadline {
-            kill_wallet_salt_helper(&mut child);
+            kill_bounded(&mut child, HELPER_KILL_REAP_TIMEOUT);
             return Err(wallet_salt_error(io::ErrorKind::TimedOut));
         }
         let read = stdout.read(&mut chunk[..]);
         after_poll(matches!(read, Ok(n) if n > 0));
         if now() >= deadline {
-            kill_wallet_salt_helper(&mut child);
+            kill_bounded(&mut child, HELPER_KILL_REAP_TIMEOUT);
             return Err(wallet_salt_error(io::ErrorKind::TimedOut));
         }
         match read {
@@ -161,7 +161,7 @@ fn read_wallet_salt_with_timeout_and_clock(
                 let waited = child.try_wait();
                 after_poll(false);
                 if now() >= deadline {
-                    kill_wallet_salt_helper(&mut child);
+                    kill_bounded(&mut child, HELPER_KILL_REAP_TIMEOUT);
                     return Err(wallet_salt_error(io::ErrorKind::TimedOut));
                 }
                 match waited {
@@ -170,14 +170,14 @@ fn read_wallet_salt_with_timeout_and_clock(
                         std::thread::sleep(Duration::from_millis(10));
                     }
                     Err(_) => {
-                        kill_wallet_salt_helper(&mut child);
+                        kill_bounded(&mut child, HELPER_KILL_REAP_TIMEOUT);
                         return Err(wallet_salt_error(io::ErrorKind::Other));
                     }
                 }
             }
             Ok(n) => {
                 if output.len() + n > crate::kwallet_wire::SALT_LEN {
-                    kill_wallet_salt_helper(&mut child);
+                    kill_bounded(&mut child, HELPER_KILL_REAP_TIMEOUT);
                     return Err(wallet_salt_error(io::ErrorKind::InvalidData));
                 }
                 output.extend_from_slice(&chunk[..n]);
@@ -185,19 +185,19 @@ fn read_wallet_salt_with_timeout_and_clock(
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 if now() >= deadline {
-                    kill_wallet_salt_helper(&mut child);
+                    kill_bounded(&mut child, HELPER_KILL_REAP_TIMEOUT);
                     return Err(wallet_salt_error(io::ErrorKind::TimedOut));
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(_) => {
-                kill_wallet_salt_helper(&mut child);
+                kill_bounded(&mut child, HELPER_KILL_REAP_TIMEOUT);
                 return Err(wallet_salt_error(io::ErrorKind::Other));
             }
         }
     };
     if now() >= deadline {
-        kill_wallet_salt_helper(&mut child);
+        kill_bounded(&mut child, HELPER_KILL_REAP_TIMEOUT);
         return Err(wallet_salt_error(io::ErrorKind::TimedOut));
     }
     if status.success() && output.len() == crate::kwallet_wire::SALT_LEN {
@@ -215,18 +215,176 @@ fn wallet_salt_error(kind: io::ErrorKind) -> io::Error {
     io::Error::new(kind, "account-scoped wallet salt lookup failed")
 }
 
-fn kill_wallet_salt_helper(child: &mut std::process::Child) {
-    let _ = child.kill();
-    let deadline = std::time::Instant::now() + Duration::from_millis(200);
-    while std::time::Instant::now() < deadline {
+/// Default bounded reap window after sending `SIGKILL` to a helper child.
+const HELPER_KILL_REAP_TIMEOUT: Duration = Duration::from_millis(200);
+
+fn try_wait_nonblocking(
+    child: &mut std::process::Child,
+) -> io::Result<Option<std::process::ExitStatus>> {
+    loop {
         match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return,
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            other => return other,
         }
     }
-    // As in the PAM helper path, an uninterruptible kernel sleep can outlive
-    // this bound. The caller must not trade a hung login for an unbounded reap;
-    // init reaps the process after the caller exits.
+}
+
+/// Compute a finite reap deadline from `start` and `timeout`, falling back to
+/// 60 s if `start + timeout` overflows `Instant`.
+fn bounded_reap_deadline(
+    start: std::time::Instant,
+    timeout: Duration,
+) -> Option<std::time::Instant> {
+    start
+        .checked_add(timeout)
+        .or_else(|| start.checked_add(Duration::from_secs(60)))
+}
+
+/// Request `child`'s termination and reap it if it exits within `timeout`,
+/// never waiting without a bound.
+///
+/// Checks `try_wait()` before sending `SIGKILL` so an already-exited or
+/// externally-reaped (`ECHILD`) child never causes a signal to a recycled PID.
+///
+/// `kill` only queues `SIGKILL`. A child parked in an uninterruptible kernel
+/// sleep (a wedged filesystem or dead device) cannot die until that sleep
+/// resolves, and a blocking `wait` would defeat the caller's deadline. The
+/// short poll reaps the common case without spawning a background thread
+/// inside PAM hosts; a child that outlives `timeout` is left for init once the
+/// caller exits.
+pub fn kill_bounded(child: &mut std::process::Child, timeout: Duration) {
+    match try_wait_nonblocking(child) {
+        Ok(None) => {}
+        Ok(Some(_)) | Err(_) => return,
+    }
+    let _ = child.kill();
+    let deadline = bounded_reap_deadline(std::time::Instant::now(), timeout);
+    loop {
+        match try_wait_nonblocking(child) {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                let Some(deadline) = deadline else {
+                    return;
+                };
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return;
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+        }
+    }
+}
+
+/// Derive the 56-byte KDE wallet key (`ksecretd` / `pam_kwallet5`) from
+/// `secret` and `salt` using PBKDF2-HMAC-SHA512 ([`crate::kwallet_wire::ITERATIONS`]
+/// rounds, [`crate::kwallet_wire::KEY_LEN`] output).
+///
+/// Locks the heap output allocation with [`crate::memlock::lock_slice`] before
+/// writing derived key bytes, and resets/zeroizes every SHA-512 compression
+/// state and intermediate HMAC buffer on drop.
+///
+/// # Errors
+/// Returns `InvalidInput` if `salt.len() != crate::kwallet_wire::SALT_LEN`.
+pub fn derive_kwallet_key(secret: &[u8], salt: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
+    use sha2::{Digest as _, Sha512};
+    use zeroize::Zeroize as _;
+
+    const BLOCK_LEN: usize = 128;
+    const DIGEST_LEN: usize = 64;
+    const _: () =
+        assert!(crate::kwallet_wire::KEY_LEN <= DIGEST_LEN && crate::kwallet_wire::ITERATIONS >= 1);
+
+    struct ResetSha512(Sha512);
+    impl Drop for ResetSha512 {
+        fn drop(&mut self) {
+            // Overwrite both the SHA-512 H-state and the internal partial-block
+            // buffer so key-derived state does not linger on the stack.
+            self.0.reset();
+            self.0.update([0u8; BLOCK_LEN - 1]);
+            self.0.reset();
+        }
+    }
+
+    struct WipeDigest(sha2::digest::Output<Sha512>);
+    impl Drop for WipeDigest {
+        fn drop(&mut self) {
+            self.0.as_mut_slice().zeroize();
+        }
+    }
+
+    if salt.len() != crate::kwallet_wire::SALT_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "wallet salt must be exactly {} bytes, got {}",
+                crate::kwallet_wire::SALT_LEN,
+                salt.len()
+            ),
+        ));
+    }
+
+    let mut key_block = Zeroizing::new([0u8; BLOCK_LEN]);
+    if secret.len() > BLOCK_LEN {
+        let mut long_key = ResetSha512(Sha512::new());
+        let mut hashed = WipeDigest(sha2::digest::Output::<Sha512>::default());
+        long_key.0.update(secret);
+        long_key.0.finalize_into_reset(&mut hashed.0);
+        key_block[..DIGEST_LEN].copy_from_slice(hashed.0.as_slice());
+    } else {
+        key_block[..secret.len()].copy_from_slice(secret);
+    }
+
+    let mut pad = Zeroizing::new([0x36u8; BLOCK_LEN]);
+    for (p, &k) in pad.iter_mut().zip(key_block.iter()) {
+        *p ^= k;
+    }
+    let mut ipad_state = ResetSha512(Sha512::new());
+    ipad_state.0.update(pad.as_slice());
+
+    for (p, &k) in pad.iter_mut().zip(key_block.iter()) {
+        *p = k ^ 0x5c;
+    }
+    let mut opad_state = ResetSha512(Sha512::new());
+    opad_state.0.update(pad.as_slice());
+    drop(pad);
+    drop(key_block);
+
+    // Lock the heap allocation (never stack frames) before PBKDF2 writes
+    // derived key material, matching `irlume_core::kwallet::derive_key`.
+    let mut out = Zeroizing::new(vec![0u8; crate::kwallet_wire::KEY_LEN]);
+    crate::memlock::lock_slice(&out);
+
+    let mut inner = ResetSha512(Sha512::new());
+    let mut outer = ResetSha512(Sha512::new());
+    let mut inner_buf = WipeDigest(sha2::digest::Output::<Sha512>::default());
+    let mut u = WipeDigest(sha2::digest::Output::<Sha512>::default());
+
+    inner.0.clone_from(&ipad_state.0);
+    inner.0.update(salt);
+    inner.0.update(1u32.to_be_bytes());
+    inner.0.finalize_into_reset(&mut inner_buf.0);
+
+    outer.0.clone_from(&opad_state.0);
+    outer.0.update(inner_buf.0.as_slice());
+    outer.0.finalize_into_reset(&mut u.0);
+    out.copy_from_slice(&u.0.as_slice()[..crate::kwallet_wire::KEY_LEN]);
+
+    for _ in 1..crate::kwallet_wire::ITERATIONS {
+        inner.0.clone_from(&ipad_state.0);
+        inner.0.update(u.0.as_slice());
+        inner.0.finalize_into_reset(&mut inner_buf.0);
+
+        outer.0.clone_from(&opad_state.0);
+        outer.0.update(inner_buf.0.as_slice());
+        outer.0.finalize_into_reset(&mut u.0);
+
+        for (a, &b) in out.iter_mut().zip(u.0.as_slice()) {
+            *a ^= b;
+        }
+    }
+
+    Ok(out)
 }
 
 /// Send `req` with the default read/write timeout.
@@ -2463,6 +2621,126 @@ esac
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         std::env::remove_var("IRLUME_KWALLET_INIT");
         std::fs::remove_file(helper).unwrap();
+    }
+
+    #[test]
+    fn kill_bounded_terminates_and_reaps_child_within_timeout() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exec sleep 30"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleep child");
+        let pid = child.id();
+        let started = std::time::Instant::now();
+        let fallback = bounded_reap_deadline(started, Duration::MAX)
+            .expect("Duration::MAX falls back to finite 60 s deadline");
+        assert_eq!(fallback.duration_since(started), Duration::from_secs(60));
+        kill_bounded(&mut child, Duration::MAX);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "killed child must be reaped"
+        );
+    }
+
+    #[test]
+    fn kill_bounded_skips_kill_for_already_exited_and_echild_processes() {
+        // 1. Already-exited (zombie, unreaped) child: `try_wait` reaps it with
+        //    exit 0 and skips `kill()`.
+        let mut zombie = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn zombie child");
+        let zombie_stat = format!("/proc/{}/stat", zombie.id());
+        let zombie_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < zombie_deadline {
+            if std::fs::read_to_string(&zombie_stat)
+                .ok()
+                .and_then(|s| {
+                    s.rsplit_once(')')
+                        .map(|(_, rest)| rest.trim().starts_with('Z'))
+                })
+                .unwrap_or(false)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        kill_bounded(&mut zombie, Duration::from_secs(5));
+        let status = zombie
+            .try_wait()
+            .expect("cached exit status after reap")
+            .expect("zombie was reaped");
+        assert!(status.success(), "zombie should keep exit 0, got {status}");
+
+        // 2. Already-reaped Child (cached status in std): returns immediately.
+        let mut waited = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn true child");
+        assert!(waited.wait().expect("wait").success());
+        let started = std::time::Instant::now();
+        kill_bounded(&mut waited, Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        // 3. Externally reaped PID (ECHILD): `try_wait` errors before `kill`,
+        //    so `kill_bounded` returns immediately without signalling the PID.
+        let mut external = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn externally reaped child");
+        let pid = i32::try_from(external.id()).expect("pid fits i32");
+        let mut status: libc::c_int = 0;
+        loop {
+            // SAFETY: `pid` is our own live/zombie direct child and `status` is valid writable storage.
+            let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+            if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            assert_eq!(rc, pid, "external waitpid must reap child");
+            break;
+        }
+        assert_eq!(
+            external.try_wait().unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        let started = std::time::Instant::now();
+        kill_bounded(&mut external, Duration::from_secs(5));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "ECHILD must return immediately without spinning"
+        );
+    }
+
+    #[test]
+    fn derive_kwallet_key_matches_independent_vector_and_validates_salt() {
+        let salt: Vec<u8> = (0..crate::kwallet_wire::SALT_LEN as u8).collect();
+        let key = derive_kwallet_key(b"kw-orig-pass-5518", &salt).expect("derive");
+        let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "f96e0dc4f5b8558f05adbad5ecb040b9cc16573cd2395e0162f0e2597ee3946c\
+             e596adeff3a0956bd442250e7149e1cec92269cf93057462"
+        );
+        // Exercise the key-hashing branch when secret length exceeds SHA-512 block size (128).
+        let long_secret = vec![b'k'; 200];
+        let long_key = derive_kwallet_key(&long_secret, &salt).expect("derive long secret");
+        assert_eq!(long_key.len(), crate::kwallet_wire::KEY_LEN);
+        assert_ne!(&*long_key, &*key);
+
+        assert!(derive_kwallet_key(b"pw", &[0u8; crate::kwallet_wire::SALT_LEN - 1]).is_err());
+        assert!(derive_kwallet_key(b"pw", &[0u8; crate::kwallet_wire::SALT_LEN + 1]).is_err());
     }
 }
 

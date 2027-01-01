@@ -25,6 +25,9 @@
 //! ship. Changing one silently produces a key that `ksecretd` rejects, so each
 //! cites its source.
 
+use irlume_common::helper_priv::home_keyrings::{
+    open_verified_keyrings_dir, verified_keyring_entry, EntryCheck, KeyringsDir,
+};
 use irlume_common::{Error, Result};
 use std::path::Path;
 use zeroize::Zeroizing;
@@ -55,309 +58,16 @@ pub fn derive_key(secret: &[u8], salt: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     Ok(out)
 }
 
-fn fstat_fd(fd: libc::c_int) -> Option<libc::stat> {
-    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: `st` provides writable storage for `fstat` and is assumed
-    // initialized only when `fstat` returns 0.
-    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    // SAFETY: `fstat` returned 0 and initialized `st`.
-    Some(unsafe { st.assume_init() })
-}
-
-/// Parse `/proc/self/uid_map` and return true ONLY when `uid` is unmapped in
-/// the current user namespace AND identity-mapped root (`inside == 0` mapped to
-/// `outside == 0`) is absent. Fails closed (`false`) on empty, malformed,
-/// zero-length, or overflowing maps, so `nobody` (65534) is never trusted on
-/// normal hosts (`0 0 4294967295`) or root-mapped containers (`0 0 65536`),
-/// while allowing unmapped host `/` in both 1-level (`0 1000 1`) and 2-level
-/// nested non-root user namespaces (`1000 0 1`, where `outside == 0` is the
-/// intermediate setup userns rather than `init_user_ns`).
-fn is_unmapped_userns_root_in_map(uid: u32, uid_map: &str) -> bool {
-    let mut saw_entry = false;
-    let mut uid_is_mapped = false;
-    let mut identity_root_is_mapped = false;
-    for line in uid_map.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let mut fields = trimmed.split_whitespace();
-        let (Some(inside), Some(outside), Some(len), None) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
-            return false;
-        };
-        let (Ok(inside), Ok(outside), Ok(len)) = (
-            inside.parse::<u32>(),
-            outside.parse::<u32>(),
-            len.parse::<u32>(),
-        ) else {
-            return false;
-        };
-        if len == 0 {
-            return false;
-        }
-        let inside_end = u64::from(inside) + u64::from(len);
-        let outside_end = u64::from(outside) + u64::from(len);
-        if inside_end > u64::from(u32::MAX) + 1 || outside_end > u64::from(u32::MAX) + 1 {
-            return false;
-        }
-        saw_entry = true;
-        let uid64 = u64::from(uid);
-        if uid64 >= u64::from(inside) && uid64 < inside_end {
-            uid_is_mapped = true;
-        }
-        if inside == 0 && outside == 0 {
-            identity_root_is_mapped = true;
-        }
-    }
-    saw_entry && !uid_is_mapped && !identity_root_is_mapped
-}
-
-fn is_unmapped_userns_root(uid: libc::uid_t) -> bool {
-    let Ok(uid_map) = std::fs::read_to_string("/proc/self/uid_map") else {
-        return false;
-    };
-    is_unmapped_userns_root_in_map(uid, &uid_map)
-}
-
-enum KeyringsDir {
-    Verified(std::os::fd::OwnedFd, libc::uid_t),
-    Absent,
-    Rejected,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EntryCheck {
-    Present,
-    Absent,
-    Rejected,
-}
-
-fn verify_ancestors(
-    ancestors: &[(libc::uid_t, libc::mode_t)],
-    owner_uid: Option<libc::uid_t>,
-    accepted_root_uid: libc::uid_t,
-) -> bool {
-    for &(anc_uid, anc_mode) in ancestors {
-        let sticky = (anc_mode & libc::S_ISVTX) != 0;
-        if owner_uid == Some(anc_uid) {
-            if (anc_mode & 0o002) != 0 && !sticky {
-                return false;
-            }
-        } else if anc_uid == accepted_root_uid {
-            if (anc_mode & 0o022) != 0 && !sticky {
-                return false;
-            }
-        } else {
-            return false;
-        }
-    }
-    true
-}
-
-/// Walk `/` -> `home` -> `.local` -> `share` -> `keyrings` component-by-component
-/// without following any symlink (including trailing-slash symlinks on `home`):
-/// - `/` and root-owned system ancestors above `home` must be owned by root
-///   (or unmapped host root in an unprivileged user namespace) and not
-///   group/world-writable unless sticky (e.g. `/tmp`);
-/// - user-owned ancestors above `home` (e.g. UPG test sandboxes), `home`, and
-///   `.local` / `share` / `keyrings` below `home` must be owned by `owner_uid`
-///   and not world-writable (allowing UPG `0775`).
-///
-/// Returns `KeyringsDir::Absent` only when every existing ancestor (and `home`
-/// itself once reached) passed verification and a subsequent component failed
-/// with `ENOENT`. Any symlink, bad owner/mode/type, relative or `..` path, or
-/// non-`ENOENT` error returns `KeyringsDir::Rejected`.
-fn open_verified_keyrings_dir(home: &Path, expected_uid: Option<u32>) -> KeyringsDir {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-    use std::os::unix::ffi::OsStrExt as _;
-    use std::path::Component;
-
-    if !home.is_absolute() {
-        return KeyringsDir::Rejected;
-    }
-    let mut parts = Vec::new();
-    for component in home.components() {
-        match component {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(part) => parts.push(part),
-            Component::ParentDir | Component::Prefix(_) => return KeyringsDir::Rejected,
-        }
-    }
-    if parts.is_empty() {
-        return KeyringsDir::Rejected;
-    }
-
-    // SAFETY: `c"/"` is a static NUL-terminated path and `O_PATH` takes no mode.
-    let raw_root = unsafe {
-        libc::open(
-            c"/".as_ptr(),
-            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if raw_root < 0 {
-        return KeyringsDir::Rejected;
-    }
-    // SAFETY: `raw_root` is a newly created descriptor owned exclusively here.
-    let mut cur_fd = unsafe { OwnedFd::from_raw_fd(raw_root) };
-    let Some(root_st) = fstat_fd(cur_fd.as_raw_fd()) else {
-        return KeyringsDir::Rejected;
-    };
-    let accepted_root_uid = if root_st.st_uid == 0 {
-        0
-    } else if is_unmapped_userns_root(root_st.st_uid) {
-        root_st.st_uid
-    } else {
-        return KeyringsDir::Rejected;
-    };
-    if (root_st.st_mode & libc::S_IFMT) != libc::S_IFDIR || (root_st.st_mode & 0o022) != 0 {
-        return KeyringsDir::Rejected;
-    }
-
-    let last_idx = parts.len() - 1;
-    let mut ancestors = Vec::with_capacity(last_idx);
-    let mut home_st = None;
-    for (idx, part) in parts.into_iter().enumerate() {
-        let Ok(comp_c) = CString::new(part.as_bytes()) else {
-            return KeyringsDir::Rejected;
-        };
-        // SAFETY: `cur_fd` is an open directory fd and `comp_c` is a valid
-        // NUL-terminated single filename (no slashes or `..`).
-        let raw_next = unsafe {
-            libc::openat(
-                cur_fd.as_raw_fd(),
-                comp_c.as_ptr(),
-                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if raw_next < 0 {
-            let is_not_found = std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT);
-            if is_not_found && verify_ancestors(&ancestors, expected_uid, accepted_root_uid) {
-                return KeyringsDir::Absent;
-            }
-            return KeyringsDir::Rejected;
-        }
-        // SAFETY: `raw_next` is a newly created descriptor owned exclusively here.
-        let next_fd = unsafe { OwnedFd::from_raw_fd(raw_next) };
-        let Some(st) = fstat_fd(next_fd.as_raw_fd()) else {
-            return KeyringsDir::Rejected;
-        };
-        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
-            return KeyringsDir::Rejected;
-        }
-        if idx == last_idx {
-            home_st = Some(st);
-        } else {
-            ancestors.push((st.st_uid, st.st_mode));
-        }
-        cur_fd = next_fd;
-    }
-
-    let Some(home_st) = home_st else {
-        return KeyringsDir::Rejected;
-    };
-    let owner_uid = match expected_uid {
-        Some(uid) => {
-            if home_st.st_uid != uid {
-                return KeyringsDir::Rejected;
-            }
-            uid
-        }
-        None => home_st.st_uid,
-    };
-    if (home_st.st_mode & 0o002) != 0 {
-        return KeyringsDir::Rejected;
-    }
-    if !verify_ancestors(&ancestors, Some(owner_uid), accepted_root_uid) {
-        return KeyringsDir::Rejected;
-    }
-
-    for comp in [c".local", c"share", c"keyrings"] {
-        // SAFETY: `cur_fd` is an open directory fd and `comp` is a static
-        // NUL-terminated single filename.
-        let raw_next = unsafe {
-            libc::openat(
-                cur_fd.as_raw_fd(),
-                comp.as_ptr(),
-                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if raw_next < 0 {
-            if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
-                return KeyringsDir::Absent;
-            }
-            return KeyringsDir::Rejected;
-        }
-        // SAFETY: `raw_next` is a newly created descriptor owned exclusively here.
-        let next_fd = unsafe { OwnedFd::from_raw_fd(raw_next) };
-        let Some(st) = fstat_fd(next_fd.as_raw_fd()) else {
-            return KeyringsDir::Rejected;
-        };
-        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
-            || st.st_uid != owner_uid
-            || (st.st_mode & 0o002) != 0
-        {
-            return KeyringsDir::Rejected;
-        }
-        cur_fd = next_fd;
-    }
-
-    KeyringsDir::Verified(cur_fd, owner_uid)
-}
-
-/// Inspect one direct child of a verified `keyrings` directory fd using
-/// `O_PATH | O_NOFOLLOW | O_CLOEXEC`, so symlinks are never traversed and
-/// FIFOs/devices are never opened, and confirm exact file type and owner UID.
-///
-/// Distinguishes genuine absence (`ENOENT`) from rejected entries (symlinks,
-/// wrong file type, wrong owner UID, or other errors) so callers can fail
-/// closed on ambiguity.
-fn verified_keyring_entry(
-    keyrings_fd: &std::os::fd::OwnedFd,
-    leaf: &std::ffi::CStr,
-    owner_uid: libc::uid_t,
-    want_type: libc::mode_t,
-) -> EntryCheck {
-    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-
-    // SAFETY: `keyrings_fd` is a verified open directory fd and `leaf` is a
-    // static NUL-terminated single filename.
-    let raw = unsafe {
-        libc::openat(
-            keyrings_fd.as_raw_fd(),
-            leaf.as_ptr(),
-            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if raw < 0 {
-        if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
-            return EntryCheck::Absent;
-        }
-        return EntryCheck::Rejected;
-    }
-    // SAFETY: `raw` is a newly created descriptor owned exclusively here.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    let Some(st) = fstat_fd(fd.as_raw_fd()) else {
-        return EntryCheck::Rejected;
-    };
-    if (st.st_mode & libc::S_IFMT) == want_type && st.st_uid == owner_uid {
-        EntryCheck::Present
-    } else {
-        EntryCheck::Rejected
-    }
-}
-
-fn has_gnome_login_keyring_owned(home: &Path, expected_uid: Option<u32>) -> bool {
-    let KeyringsDir::Verified(dir_fd, owner_uid) = open_verified_keyrings_dir(home, expected_uid)
-    else {
+fn has_gnome_login_keyring_in_dir(dir: KeyringsDir) -> bool {
+    let KeyringsDir::Verified(dir_fd, owner_uid) = dir else {
         return false;
     };
     verified_keyring_entry(&dir_fd, c"login.keyring", owner_uid, libc::S_IFREG)
         == EntryCheck::Present
+}
+
+fn has_gnome_login_keyring_owned(home: &Path, expected_uid: Option<u32>) -> bool {
+    has_gnome_login_keyring_in_dir(open_verified_keyrings_dir(home, expected_uid))
 }
 
 /// Outcome of verifying whether oo7 keeps a user's keyrings below `home`.
@@ -375,8 +85,8 @@ pub enum Oo7KeyringStatus {
     Rejected,
 }
 
-fn oo7_status_owned(home: &Path, expected_uid: Option<u32>) -> Oo7KeyringStatus {
-    let (dir_fd, owner_uid) = match open_verified_keyrings_dir(home, expected_uid) {
+fn oo7_status_in_dir(dir: KeyringsDir) -> Oo7KeyringStatus {
+    let (dir_fd, owner_uid) = match dir {
         KeyringsDir::Verified(dir_fd, owner_uid) => (dir_fd, owner_uid),
         KeyringsDir::Absent => return Oo7KeyringStatus::Absent,
         KeyringsDir::Rejected => return Oo7KeyringStatus::Rejected,
@@ -393,17 +103,13 @@ fn oo7_status_owned(home: &Path, expected_uid: Option<u32>) -> Oo7KeyringStatus 
     }
 }
 
-fn oo7_keeps_keyrings_owned(home: &Path, expected_uid: Option<u32>) -> bool {
-    oo7_status_owned(home, expected_uid) == Oo7KeyringStatus::Present
+fn oo7_status_owned(home: &Path, expected_uid: Option<u32>) -> Oo7KeyringStatus {
+    oo7_status_in_dir(open_verified_keyrings_dir(home, expected_uid))
 }
 
-fn detect_kind_owned(
-    home: &Path,
-    expected_uid: Option<u32>,
-    has_kde_salt: bool,
-) -> crate::envelope::SecretKind {
+fn detect_kind_in_dir(dir: KeyringsDir, has_kde_salt: bool) -> crate::envelope::SecretKind {
     use crate::envelope::SecretKind;
-    let (dir_fd, owner_uid) = match open_verified_keyrings_dir(home, expected_uid) {
+    let (dir_fd, owner_uid) = match dir {
         KeyringsDir::Verified(dir_fd, owner_uid) => (dir_fd, owner_uid),
         KeyringsDir::Absent => {
             return if has_kde_salt {
@@ -433,12 +139,21 @@ fn detect_kind_owned(
     }
 }
 
+fn detect_kind_owned(
+    home: &Path,
+    expected_uid: Option<u32>,
+    has_kde_salt: bool,
+) -> crate::envelope::SecretKind {
+    detect_kind_in_dir(open_verified_keyrings_dir(home, expected_uid), has_kde_salt)
+}
+
 /// Which secret to seal for a user, combining the caller's account-scoped KDE
 /// salt result with the GNOME keyrings visible below `home`.
 ///
 /// Walks `.local/share/keyrings` with `openat(..., O_PATH | O_NOFOLLOW | O_CLOEXEC)`
-/// and verifies every component is owned by `home`'s owner, so a symlink cannot
-/// probe paths outside the account's home directory.
+/// (with the verified OSTree `/home -> var/home` exception) and verifies every
+/// component is owned by `home`'s owner, so a symlink cannot probe paths
+/// outside the account's home directory.
 pub fn detect_kind(home: &Path, has_kde_salt: bool) -> crate::envelope::SecretKind {
     detect_kind_owned(home, None, has_kde_salt)
 }
@@ -455,26 +170,16 @@ pub fn detect_kind_for_uid(
 }
 
 /// Whether oo7, the Secret Service GDM 51 unlocks through `pam_oo7`, keeps
-/// the keyrings below `home`.
+/// the keyrings below `home` owned by `uid`.
 ///
 /// oo7 stores keyrings under `keyrings/v1/`. When it copies a gnome-keyring
 /// file there it writes a `.migrated` stamp beside the original and leaves
 /// the original in place, so a home upgraded from gnome-keyring still has
 /// `login.keyring` and is told apart by the stamp or the directory.
-pub fn oo7_keeps_keyrings(home: &Path) -> bool {
-    oo7_keeps_keyrings_owned(home, None)
-}
-
-/// As [`oo7_keeps_keyrings`], additionally requiring `home` and every component
-/// down to the oo7 marker to be real non-symlink entries owned by `uid`.
-#[must_use]
-pub fn oo7_keeps_keyrings_for_uid(home: &Path, uid: u32) -> bool {
-    oo7_keeps_keyrings_owned(home, Some(uid))
-}
-
-/// As [`oo7_keeps_keyrings_for_uid`], distinguishing genuinely absent oo7
-/// markers from rejected paths or symlinked/invalid markers so callers that
-/// enforce fail-closed guards do not treat rejected oo7 markers as absent.
+///
+/// Distinguishes genuinely absent oo7 markers from rejected paths or
+/// symlinked/invalid markers so callers that enforce fail-closed guards do not
+/// treat rejected oo7 markers as absent.
 #[must_use]
 pub fn oo7_status_for_uid(home: &Path, uid: u32) -> Oo7KeyringStatus {
     oo7_status_owned(home, Some(uid))
@@ -594,6 +299,28 @@ mod tests {
              e596adeff3a0956bd442250e7149e1cec92269cf93057462",
             "PBKDF2-HMAC-SHA512 / {ITERATIONS} rounds / {KEY_LEN} bytes"
         );
+    }
+
+    #[test]
+    fn common_kwallet_key_derivation_matches_core_across_secret_lengths() {
+        let salt: Vec<u8> = (0..SALT_LEN as u8).collect();
+        let len_128 = vec![b'a'; 128];
+        let len_200 = vec![b'k'; 200];
+        for (label, secret) in [
+            ("empty", &b""[..]),
+            ("short", &b"kw-orig-pass-5518"[..]),
+            ("block-128", len_128.as_slice()),
+            ("over-block-200", len_200.as_slice()),
+        ] {
+            let core_key = derive_key(secret, &salt).expect("core derive");
+            let common_key =
+                irlume_common::client::derive_kwallet_key(secret, &salt).expect("common derive");
+            assert_eq!(
+                common_key.as_slice(),
+                core_key.as_slice(),
+                "derive_kwallet_key parity mismatch for {label}"
+            );
+        }
     }
 
     fn hex(b: &[u8]) -> String {
@@ -760,8 +487,10 @@ mod tests {
         std::fs::create_dir_all(&kr).unwrap();
         symlink(&target_dir, kr.join("v1")).unwrap();
         symlink(&target_file, kr.join("login.keyring.migrated")).unwrap();
-        assert!(!oo7_keeps_keyrings_for_uid(&h_oo7, my_uid));
-        assert!(!oo7_keeps_keyrings(&h_oo7));
+        assert_eq!(
+            oo7_status_for_uid(&h_oo7, my_uid),
+            Oo7KeyringStatus::Rejected
+        );
 
         // 3. Symlink at intermediate `keyrings` directory must not be traversed.
         let h_mid = base.join("mid-link");
@@ -771,7 +500,10 @@ mod tests {
         std::fs::write(decoy_kr.join("login.keyring"), b"x").unwrap();
         symlink(&decoy_kr, h_mid.join(".local/share/keyrings")).unwrap();
         assert!(!has_gnome_login_keyring_for_uid(&h_mid, my_uid));
-        assert!(!oo7_keeps_keyrings_for_uid(&h_mid, my_uid));
+        assert_eq!(
+            oo7_status_for_uid(&h_mid, my_uid),
+            Oo7KeyringStatus::Rejected
+        );
         assert_eq!(
             detect_kind_for_uid(&h_mid, my_uid, false),
             SecretKind::LoginPassword
@@ -951,6 +683,7 @@ mod tests {
 
     #[test]
     fn unmapped_userns_root_parser_fails_closed_on_normal_hosts_and_malformed_maps() {
+        use irlume_common::helper_priv::home_keyrings::is_unmapped_userns_root_in_map;
         // Normal host mapping: host root (0) is mapped, so 65534 (nobody) is never trusted.
         assert!(!is_unmapped_userns_root_in_map(65534, "0 0 4294967295\n"));
         // Container/userns with identity-mapped root: never trust unmapped UIDs.
@@ -996,5 +729,235 @@ mod tests {
                 "malformed uid_map {bad:?} must fail closed"
             );
         }
+    }
+
+    #[test]
+    fn ostree_home_symlink_supports_all_backends_and_rejects_untrusted_links() {
+        use crate::envelope::SecretKind;
+        use irlume_common::helper_priv::home_keyrings::open_verified_keyrings_dir_from_root;
+        use std::ffi::CString;
+        use std::os::fd::{FromRawFd as _, OwnedFd};
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+        let open_dir_fd = |path: &Path| -> OwnedFd {
+            let c = CString::new(path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `c` is a valid NUL-terminated path and `O_PATH` takes no mode.
+            let raw = unsafe {
+                libc::open(
+                    c.as_ptr(),
+                    libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            assert!(raw >= 0, "open {}", path.display());
+            // SAFETY: `raw` is a newly created descriptor owned exclusively here.
+            unsafe { OwnedFd::from_raw_fd(raw) }
+        };
+
+        // SAFETY: `geteuid` reads this process's own credentials and cannot fail.
+        let my_uid = unsafe { libc::geteuid() };
+        let other_uid = my_uid.wrapping_add(1);
+
+        let base = std::path::PathBuf::from(crate::test_tmp_dir("kwallet-ostree-home"));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        for (case_name, link_target) in [("rel", "var/home"), ("abs", "/var/home")] {
+            let root = base.join(format!("root-{case_name}"));
+            let var_dir = root.join("var");
+            let var_home = var_dir.join("home");
+            std::fs::create_dir_all(&var_home).unwrap();
+            for sys_dir in [&root, &var_dir, &var_home] {
+                std::fs::set_permissions(sys_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            symlink(link_target, root.join("home")).unwrap();
+
+            // 1. KDE-only home (no `.local/share/keyrings`).
+            std::fs::create_dir_all(var_home.join("kde")).unwrap();
+            std::fs::set_permissions(var_home.join("kde"), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            let dir = |user: &str, root_uid: libc::uid_t| {
+                open_verified_keyrings_dir_from_root(
+                    open_dir_fd(&root),
+                    root_uid,
+                    Path::new(&format!("/home/{user}")),
+                    Some(my_uid),
+                )
+            };
+            assert_eq!(
+                detect_kind_in_dir(dir("kde", my_uid), true),
+                SecretKind::KdeWalletKey,
+                "{case_name}: KDE-only home under OSTree /home -> {link_target}"
+            );
+            assert_eq!(
+                oo7_status_in_dir(dir("kde", my_uid)),
+                Oo7KeyringStatus::Absent
+            );
+            assert!(!has_gnome_login_keyring_in_dir(dir("kde", my_uid)));
+
+            // 2. Legacy GNOME `login.keyring`.
+            let gnome_kr = var_home.join("gnome/.local/share/keyrings");
+            std::fs::create_dir_all(&gnome_kr).unwrap();
+            std::fs::write(gnome_kr.join("login.keyring"), b"x").unwrap();
+            assert!(has_gnome_login_keyring_in_dir(dir("gnome", my_uid)));
+            assert_eq!(
+                oo7_status_in_dir(dir("gnome", my_uid)),
+                Oo7KeyringStatus::Absent
+            );
+            assert_eq!(
+                detect_kind_in_dir(dir("gnome", my_uid), false),
+                SecretKind::GnomeKeyringToken,
+                "{case_name}: GNOME login.keyring under OSTree /home -> {link_target}"
+            );
+            assert_eq!(
+                detect_kind_in_dir(dir("gnome", my_uid), true),
+                SecretKind::LoginPassword,
+                "{case_name}: dual KDE+GNOME keeps LoginPassword"
+            );
+
+            // 3. oo7 `v1/` directory.
+            let oo7_v1 = var_home.join("oo7/.local/share/keyrings/v1");
+            std::fs::create_dir_all(&oo7_v1).unwrap();
+            assert_eq!(
+                oo7_status_in_dir(dir("oo7", my_uid)),
+                Oo7KeyringStatus::Present,
+                "{case_name}: oo7 v1/ under OSTree /home -> {link_target}"
+            );
+            assert!(!has_gnome_login_keyring_in_dir(dir("oo7", my_uid)));
+            assert_eq!(
+                detect_kind_in_dir(dir("oo7", my_uid), false),
+                SecretKind::LoginPassword
+            );
+            assert_eq!(
+                detect_kind_in_dir(dir("oo7", my_uid), true),
+                SecretKind::LoginPassword
+            );
+
+            // 4. Reject non-root-owned `/home` symlink (`accepted_root_uid != link owner`).
+            assert_eq!(
+                oo7_status_in_dir(dir("gnome", other_uid)),
+                Oo7KeyringStatus::Rejected,
+                "{case_name}: non-root /home symlink must be rejected"
+            );
+            assert!(!has_gnome_login_keyring_in_dir(dir("gnome", other_uid)));
+            assert_eq!(
+                detect_kind_in_dir(dir("kde", other_uid), true),
+                SecretKind::LoginPassword
+            );
+
+            // 5. Reject symlinked `<user>` beneath verified OSTree `/home`.
+            symlink(var_home.join("gnome"), var_home.join("link-user")).unwrap();
+            assert_eq!(
+                oo7_status_in_dir(dir("link-user", my_uid)),
+                Oo7KeyringStatus::Rejected,
+                "{case_name}: symlinked user dir under OSTree /home must be rejected"
+            );
+
+            // 6. Reject group-writable or world-writable `var` or `var/home`.
+            for target in [&var_dir, &var_home] {
+                for bad_mode in [0o775, 0o777] {
+                    std::fs::set_permissions(target, std::fs::Permissions::from_mode(bad_mode))
+                        .unwrap();
+                    assert_eq!(
+                        oo7_status_in_dir(dir("gnome", my_uid)),
+                        Oo7KeyringStatus::Rejected,
+                        "{case_name}: mode {bad_mode:o} on {} must be rejected",
+                        target.display()
+                    );
+                }
+                std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        // 7. Reject non-canonical `/home` symlink targets.
+        for (idx, bad_target) in [
+            "var/home/",
+            "/var/home/",
+            "./var/home",
+            "../var/home",
+            "var/other",
+            "/tmp/home",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let root = base.join(format!("bad-target-{idx}"));
+            let var_home = root.join("var/home/alice/.local/share/keyrings");
+            std::fs::create_dir_all(&var_home).unwrap();
+            std::fs::write(var_home.join("login.keyring"), b"x").unwrap();
+            for d in [&root, &root.join("var"), &root.join("var/home")] {
+                std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            symlink(bad_target, root.join("home")).unwrap();
+            let res = open_verified_keyrings_dir_from_root(
+                open_dir_fd(&root),
+                my_uid,
+                Path::new("/home/alice"),
+                Some(my_uid),
+            );
+            assert!(
+                matches!(res, KeyringsDir::Rejected),
+                "non-canonical /home -> {bad_target:?} must be rejected"
+            );
+        }
+
+        // 8. Reject symlinked `var` or `var/home`, and non-top-level `sub/home`.
+        {
+            let root = base.join("symlink-var-home");
+            std::fs::create_dir_all(root.join("real-var/real-home/alice/.local/share/keyrings"))
+                .unwrap();
+            std::fs::write(
+                root.join("real-var/real-home/alice/.local/share/keyrings/login.keyring"),
+                b"x",
+            )
+            .unwrap();
+            std::fs::create_dir_all(root.join("var")).unwrap();
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(root.join("var"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            symlink(root.join("real-var/real-home"), root.join("var/home")).unwrap();
+            symlink("var/home", root.join("home")).unwrap();
+            let res = open_verified_keyrings_dir_from_root(
+                open_dir_fd(&root),
+                my_uid,
+                Path::new("/home/alice"),
+                Some(my_uid),
+            );
+            assert!(
+                matches!(res, KeyringsDir::Rejected),
+                "symlinked var/home must be rejected"
+            );
+
+            let nested = base.join("nested-home-link");
+            std::fs::create_dir_all(nested.join("var/home/alice/.local/share/keyrings")).unwrap();
+            std::fs::write(
+                nested.join("var/home/alice/.local/share/keyrings/login.keyring"),
+                b"x",
+            )
+            .unwrap();
+            std::fs::create_dir_all(nested.join("sub")).unwrap();
+            for d in [
+                &nested,
+                &nested.join("var"),
+                &nested.join("var/home"),
+                &nested.join("sub"),
+            ] {
+                std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            symlink("../var/home", nested.join("sub/home")).unwrap();
+            let res = open_verified_keyrings_dir_from_root(
+                open_dir_fd(&nested),
+                my_uid,
+                Path::new("/sub/home/alice"),
+                Some(my_uid),
+            );
+            assert!(
+                matches!(res, KeyringsDir::Rejected),
+                "non-top-level /sub/home symlink must be rejected"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

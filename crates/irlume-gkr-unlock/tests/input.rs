@@ -157,3 +157,203 @@ fn hardens_process_before_reading_secret_from_stdin() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("no such user"));
 }
+
+fn current_non_root_username() -> Option<String> {
+    let uid_out = Command::new("id").arg("-u").output().ok()?;
+    if !uid_out.status.success() {
+        return None;
+    }
+    let uid: u32 = std::str::from_utf8(&uid_out.stdout)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    if uid == 0 {
+        return None;
+    }
+    let name_out = Command::new("id").arg("-un").output().ok()?;
+    if !name_out.status.success() {
+        return None;
+    }
+    let name = std::str::from_utf8(&name_out.stdout).ok()?.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+fn helper_with_env(args: &[&str], input: &[u8], envs: &[(&str, &std::path::Path)]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_irlume-gkr-unlock"));
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn pam_password_mode_skips_oo7_and_absent_cleanly_while_foreground_and_token_refuse() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Some(user) = current_non_root_username() else {
+        return;
+    };
+    let tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let base = tmp.join(format!("irlume-gkr-probe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(base.clone());
+
+    let missing_runtime = base.join("no-runtime-dir");
+    let present_runtime = base.join("runtime");
+    std::fs::create_dir_all(&present_runtime).unwrap();
+
+    let mk_home = |name: &str, files: &[&str], dirs: &[&str]| {
+        let home = base.join(name);
+        if files.is_empty() && dirs.is_empty() {
+            std::fs::create_dir_all(&home).unwrap();
+        } else {
+            let kr = home.join(".local/share/keyrings");
+            std::fs::create_dir_all(&kr).unwrap();
+            for d in dirs {
+                std::fs::create_dir_all(kr.join(d)).unwrap();
+            }
+            for f in files {
+                std::fs::write(kr.join(f), b"x").unwrap();
+            }
+        }
+        home
+    };
+
+    let oo7_v1_home = mk_home("oo7-v1", &["login.keyring"], &["v1"]);
+    let oo7_migrated_home = mk_home(
+        "oo7-migrated",
+        &["login.keyring", "login.keyring.migrated"],
+        &[],
+    );
+    let kde_only_home = mk_home("kde-only", &[], &[]);
+
+    // 1. PAM `--password` mode skips cleanly (exit 0, empty stderr) on oo7 and
+    //    KDE-only/absent accounts, even before XDG_RUNTIME_DIR exists.
+    for home in [&oo7_v1_home, &oo7_migrated_home, &kde_only_home] {
+        let out = helper_with_env(
+            &["--password", &user],
+            b"synthetic-login-password",
+            &[
+                ("IRLUME_GKR_HOME", home.as_path()),
+                ("IRLUME_GKR_RUNTIME_DIR", missing_runtime.as_path()),
+            ],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}: expected clean skip exit 0, stderr={}",
+            home.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
+        assert!(
+            out.stderr.is_empty(),
+            "{}: clean skip must not print warnings: {}",
+            home.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(
+        !kde_only_home
+            .join(".local/share/keyrings/login.keyring")
+            .exists(),
+        "skip path must never create login.keyring"
+    );
+
+    // 2. `--foreground --password` strictly refuses oo7 and absent keyrings.
+    for home in [&oo7_v1_home, &oo7_migrated_home] {
+        let out = helper_with_env(
+            &["--foreground", "--password", &user],
+            b"synthetic-login-password",
+            &[
+                ("IRLUME_GKR_HOME", home.as_path()),
+                ("IRLUME_GKR_RUNTIME_DIR", present_runtime.as_path()),
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("oo7"), "expected oo7 refusal: {stderr}");
+    }
+    let out = helper_with_env(
+        &["--foreground", "--password", &user],
+        b"synthetic-login-password",
+        &[
+            ("IRLUME_GKR_HOME", kde_only_home.as_path()),
+            ("IRLUME_GKR_RUNTIME_DIR", present_runtime.as_path()),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("refusing to UNLOCK"),
+        "foreground absent password must refuse: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 3. Default PAM token mode (no `--password`) still strictly refuses when
+    //    `login.keyring` is absent.
+    let out = helper_with_env(
+        &[&user],
+        b"synthetic-ascii-token-0123456789",
+        &[
+            ("IRLUME_GKR_HOME", kde_only_home.as_path()),
+            ("IRLUME_GKR_RUNTIME_DIR", present_runtime.as_path()),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("refusing to UNLOCK"),
+        "token mode must refuse absent login.keyring: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 4. Symlinked keyrings directory (`HomeKeyringProbe::Rejected`) fails
+    //    closed in both PAM `--password` and `--foreground --password` modes
+    //    rather than falling through to `keyring.exists()`.
+    let symlink_target = base.join("symlink-target-keyrings");
+    std::fs::create_dir_all(&symlink_target).unwrap();
+    std::fs::write(symlink_target.join("login.keyring"), b"dummy").unwrap();
+    let symlink_home = base.join("symlink-home");
+    std::fs::create_dir_all(symlink_home.join(".local/share")).unwrap();
+    std::os::unix::fs::symlink(&symlink_target, symlink_home.join(".local/share/keyrings"))
+        .unwrap();
+    for args in [
+        vec!["--password", user.as_str()],
+        vec!["--foreground", "--password", user.as_str()],
+    ] {
+        let out = helper_with_env(
+            &args,
+            b"synthetic-login-password",
+            &[
+                ("IRLUME_GKR_HOME", symlink_home.as_path()),
+                ("IRLUME_GKR_RUNTIME_DIR", present_runtime.as_path()),
+            ],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "rejected keyring tree must fail closed for {args:?}: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("failed ownership or symlink verification"),
+            "expected verification refusal for {args:?}, got: {stderr}"
+        );
+    }
+}

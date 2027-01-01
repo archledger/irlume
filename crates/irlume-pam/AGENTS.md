@@ -70,8 +70,11 @@ login or locks a person out. It is critical-tier
   authentication and account management succeeded (ADR-0003's 2026-10-06
   amendment). That session query is exempt from the warm rule: the session
   being opened needs its secret although logind already lists the account as
-  live. The reply is routed by kind (a login password and a GNOME token to
-  the keyring control socket, a wallet key to `irlume-kwallet-init`), and a
+  live. The reply is routed by kind (a GNOME token to the keyring control
+  socket, a wallet key to `irlume-kwallet-init`, and a login password to
+  `irlume-kwallet-init` when a KDE wallet salt is readable and
+  `PAM_KWALLET5_LOGIN` is unset plus `irlume-gkr-unlock --password` unless
+  legacy `login.keyring` is verified absent or superseded by `oo7`), and a
   transaction-local consumed state makes a handle deliver at most once per
   authentication attempt.
   Deferred credentials and reseal passwords are bound to the PAM user and

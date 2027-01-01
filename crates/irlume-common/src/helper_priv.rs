@@ -177,10 +177,18 @@ pub fn lookup_user(user: &str, uid0_refusal: &str) -> Result<User, String> {
 /// verify real/effective/saved/filesystem IDs, supplementary groups, and
 /// capabilities.
 ///
+/// Exact NSS supplementary-group equality is enforced only on the
+/// [`EnterUserAction::DropPrivileges`] branch right after `initgroups`. When
+/// the process is already running as the target user
+/// ([`EnterUserAction::AlreadyTarget`]), supplementary groups may lag NSS or
+/// include dynamic session groups, so only an unexpected `gid 0` supplementary
+/// group is rejected while UID/GID/fsuid/fsgid and zero-capability checks stay
+/// strict.
+///
 /// # Errors
 /// Returns an error if credentials are mixed or mismatched, dropping
 /// privileges fails, clearing capabilities fails, or post-drop verification
-/// detects any retained privilege or group mismatch.
+/// detects any retained privilege or forbidden supplementary group.
 pub fn enter_user(pw: &User) -> Result<(), String> {
     // SAFETY: `getuid`, `geteuid`, `getgid`, and `getegid` take no arguments,
     // read only this process's own IDs, and always succeed.
@@ -192,13 +200,17 @@ pub fn enter_user(pw: &User) -> Result<(), String> {
             libc::getegid(),
         )
     };
-    match classify_enter_user(ruid, euid, rgid, egid, pw.uid, pw.gid) {
-        EnterUserAction::DropPrivileges => drop_privileges(pw)?,
-        EnterUserAction::AlreadyTarget => {}
+    let action = classify_enter_user(ruid, euid, rgid, egid, pw.uid, pw.gid);
+    let group_check = match action {
+        EnterUserAction::DropPrivileges => {
+            drop_privileges(pw)?;
+            GroupCheck::ExactNss
+        }
+        EnterUserAction::AlreadyTarget => GroupCheck::NoUnexpectedRootGroup,
         EnterUserAction::Reject => return Err("mixed or wrong credentials".into()),
-    }
+    };
     clear_capabilities()?;
-    verify_credentials(pw)
+    verify_credentials_with_groups(pw, group_check)
 }
 
 /// Become the target user permanently: supplementary groups and gid before uid.
@@ -285,15 +297,30 @@ pub fn clear_capabilities() -> Result<(), String> {
     Ok(())
 }
 
-/// Verify that real, effective, saved, and filesystem UIDs/GIDs, supplementary
-/// groups, and all Linux capability sets match `pw` with zero retained
-/// privileges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupCheck {
+    /// Require the exact NSS supplementary group set (after `initgroups` on a
+    /// root-to-user privilege drop).
+    ExactNss,
+    /// Already running as the target user without `initgroups`: tolerate
+    /// drifted or dynamic non-root supplementary groups, rejecting only an
+    /// unexpected `gid 0`.
+    NoUnexpectedRootGroup,
+}
+
+/// Verify that real, effective, saved, and filesystem UIDs/GIDs and all Linux
+/// capability sets match `pw` with zero retained privileges, and that no
+/// unexpected `gid 0` supplementary group is held.
 ///
 /// # Errors
 /// Returns an error if any credential query fails, any UID/GID/fsuid/fsgid
-/// differs from `pw`, supplementary groups differ from NSS, or any effective,
-/// permitted, inheritable, or ambient capability remains set.
+/// differs from `pw`, an unexpected `gid 0` supplementary group is present, or
+/// any effective, permitted, inheritable, or ambient capability remains set.
 pub fn verify_credentials(pw: &User) -> Result<(), String> {
+    verify_credentials_with_groups(pw, GroupCheck::NoUnexpectedRootGroup)
+}
+
+fn verify_credentials_with_groups(pw: &User, group_check: GroupCheck) -> Result<(), String> {
     let mut uids = [0 as libc::uid_t; 3];
     let mut gids = [0 as libc::gid_t; 3];
     // SAFETY: `uids` points to three writable `uid_t` slots for `getresuid`.
@@ -311,7 +338,10 @@ pub fn verify_credentials(pw: &User) -> Result<(), String> {
     if fsuid as libc::uid_t != pw.uid || fsgid as libc::gid_t != pw.gid {
         return Err("filesystem credentials differ".into());
     }
-    verify_groups(pw)?;
+    match group_check {
+        GroupCheck::ExactNss => verify_groups(pw)?,
+        GroupCheck::NoUnexpectedRootGroup => verify_no_unexpected_root_group(pw)?,
+    }
     let mut header = CapHeader {
         version: LINUX_CAPABILITY_VERSION_3,
         pid: 0,
@@ -352,7 +382,23 @@ pub fn verify_credentials(pw: &User) -> Result<(), String> {
     Ok(())
 }
 
-fn verify_groups(pw: &User) -> Result<(), String> {
+fn current_process_groups() -> Result<Vec<libc::gid_t>, String> {
+    // SAFETY: a zero size queries the count and does not write through the null pointer.
+    let actual_count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    if actual_count < 0 {
+        return Err("process groups unavailable".into());
+    }
+    let mut actual = vec![0; actual_count as usize];
+    // SAFETY: `actual` has room for `actual_count` gids and stays live throughout the call.
+    let n = unsafe { libc::getgroups(actual_count, actual.as_mut_ptr()) };
+    if n < 0 {
+        return Err("process groups unavailable".into());
+    }
+    actual.truncate(n as usize);
+    Ok(actual)
+}
+
+fn account_nss_groups(pw: &User) -> Result<Vec<libc::gid_t>, String> {
     let mut count = 0;
     // SAFETY: `pw.name` is NUL-terminated; zero capacity asks for the group
     // count without writing through the null pointer.
@@ -368,26 +414,49 @@ fn verify_groups(pw: &User) -> Result<(), String> {
         return Err("account groups changed".into());
     }
     expected.truncate(count as usize);
-    // SAFETY: a zero size queries the count and does not write through the null pointer.
-    let actual_count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
-    if actual_count < 0 {
-        return Err("process groups unavailable".into());
+    Ok(expected)
+}
+
+fn check_group_lists(
+    actual: &[libc::gid_t],
+    expected: &[libc::gid_t],
+    mode: GroupCheck,
+) -> Result<(), String> {
+    match mode {
+        GroupCheck::ExactNss => {
+            let mut actual_sorted = actual.to_vec();
+            let mut expected_sorted = expected.to_vec();
+            actual_sorted.sort_unstable();
+            actual_sorted.dedup();
+            expected_sorted.sort_unstable();
+            expected_sorted.dedup();
+            if actual_sorted != expected_sorted {
+                return Err("supplementary groups differ".into());
+            }
+            Ok(())
+        }
+        GroupCheck::NoUnexpectedRootGroup => {
+            if actual.contains(&0) && !expected.contains(&0) {
+                return Err("unexpected root supplementary group".into());
+            }
+            Ok(())
+        }
     }
-    let mut actual = vec![0; actual_count as usize];
-    // SAFETY: `actual` has room for `actual_count` gids and stays live throughout the call.
-    let n = unsafe { libc::getgroups(actual_count, actual.as_mut_ptr()) };
-    if n < 0 {
-        return Err("process groups unavailable".into());
+}
+
+fn verify_groups(pw: &User) -> Result<(), String> {
+    let expected = account_nss_groups(pw)?;
+    let actual = current_process_groups()?;
+    check_group_lists(&actual, &expected, GroupCheck::ExactNss)
+}
+
+fn verify_no_unexpected_root_group(pw: &User) -> Result<(), String> {
+    let actual = current_process_groups()?;
+    if !actual.contains(&0) {
+        return Ok(());
     }
-    actual.truncate(n as usize);
-    expected.sort_unstable();
-    expected.dedup();
-    actual.sort_unstable();
-    actual.dedup();
-    if actual != expected {
-        return Err("supplementary groups differ".into());
-    }
-    Ok(())
+    let expected = account_nss_groups(pw)?;
+    check_group_lists(&actual, &expected, GroupCheck::NoUnexpectedRootGroup)
 }
 
 /// Snapshot of credentials and Linux capability masks used to decide whether a
@@ -494,6 +563,483 @@ pub fn current_process_privilege() -> Option<ProcessPrivilege> {
 #[must_use]
 pub fn privileged() -> bool {
     current_process_privilege().is_none_or(|state| is_privileged_state(&state))
+}
+
+/// Verified read-only directory walker for a user's `~/.local/share/keyrings`.
+///
+/// Walks `/` -> `home` -> `.local` -> `share` -> `keyrings` component by
+/// component with `O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, with one
+/// narrow verified exception for OSTree's root-owned top-level `/home` symlink
+/// targeting `var/home` or `/var/home`.
+pub mod home_keyrings {
+    use std::ffi::{CStr, CString, OsStr};
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::{Component, Path};
+
+    /// Outcome of opening and verifying `<home>/.local/share/keyrings`.
+    pub enum KeyringsDir {
+        /// Every ancestor, `home`, and `.local/share/keyrings` passed verification.
+        Verified(OwnedFd, libc::uid_t),
+        /// Every existing ancestor (and `home` once reached) passed verification,
+        /// and a subsequent component failed with `ENOENT`.
+        Absent,
+        /// Verification rejected a symlink, owner, mode, file type, path shape,
+        /// or non-`ENOENT` I/O error.
+        Rejected,
+    }
+
+    /// Outcome of inspecting one direct child inside a verified `keyrings` directory.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum EntryCheck {
+        /// Entry exists with the expected file type and owner UID.
+        Present,
+        /// Entry failed with `ENOENT`.
+        Absent,
+        /// Entry is a symlink, wrong type, wrong owner, or hit another I/O error.
+        Rejected,
+    }
+
+    /// Summary of legacy GNOME `login.keyring` vs oo7 markers under a user's home.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum HomeKeyringProbe {
+        /// Verified walk found `login.keyring` and confirmed oo7 markers are absent.
+        LegacyGnome,
+        /// Verified walk found oo7 (`v1/` directory or `login.keyring.migrated`).
+        Oo7,
+        /// Verified walk confirmed neither `login.keyring` nor oo7 markers exist
+        /// (including an absent `.local/share/keyrings`).
+        Absent,
+        /// Walk or entry check failed verification (symlink, wrong owner/mode,
+        /// `EACCES` on root-squashed NFS, or other I/O error).
+        Rejected,
+    }
+
+    fn fstat_fd(fd: libc::c_int) -> Option<libc::stat> {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `st` provides writable storage for `fstat` and is assumed
+        // initialized only when `fstat` returns 0.
+        if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        // SAFETY: `fstat` returned 0 and initialized `st`.
+        Some(unsafe { st.assume_init() })
+    }
+
+    /// Parse `/proc/self/uid_map` and return true ONLY when `uid` is unmapped in
+    /// the current user namespace AND identity-mapped root (`inside == 0` mapped to
+    /// `outside == 0`) is absent. Fails closed (`false`) on empty, malformed,
+    /// zero-length, or overflowing maps, so `nobody` (65534) is never trusted on
+    /// normal hosts (`0 0 4294967295`) or root-mapped containers (`0 0 65536`),
+    /// while allowing unmapped host `/` in both 1-level (`0 1000 1`) and 2-level
+    /// nested non-root user namespaces (`1000 0 1`, where `outside == 0` is the
+    /// intermediate setup userns rather than `init_user_ns`).
+    #[must_use]
+    pub fn is_unmapped_userns_root_in_map(uid: u32, uid_map: &str) -> bool {
+        let mut saw_entry = false;
+        let mut uid_is_mapped = false;
+        let mut identity_root_is_mapped = false;
+        for line in uid_map.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut fields = trimmed.split_whitespace();
+            let (Some(inside), Some(outside), Some(len), None) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                return false;
+            };
+            let (Ok(inside), Ok(outside), Ok(len)) = (
+                inside.parse::<u32>(),
+                outside.parse::<u32>(),
+                len.parse::<u32>(),
+            ) else {
+                return false;
+            };
+            if len == 0 {
+                return false;
+            }
+            let inside_end = u64::from(inside) + u64::from(len);
+            let outside_end = u64::from(outside) + u64::from(len);
+            if inside_end > u64::from(u32::MAX) + 1 || outside_end > u64::from(u32::MAX) + 1 {
+                return false;
+            }
+            saw_entry = true;
+            let uid64 = u64::from(uid);
+            if uid64 >= u64::from(inside) && uid64 < inside_end {
+                uid_is_mapped = true;
+            }
+            if inside == 0 && outside == 0 {
+                identity_root_is_mapped = true;
+            }
+        }
+        saw_entry && !uid_is_mapped && !identity_root_is_mapped
+    }
+
+    fn is_unmapped_userns_root(uid: libc::uid_t) -> bool {
+        let Ok(uid_map) = std::fs::read_to_string("/proc/self/uid_map") else {
+            return false;
+        };
+        is_unmapped_userns_root_in_map(uid, &uid_map)
+    }
+
+    fn verify_ancestors(
+        ancestors: &[(libc::uid_t, libc::mode_t)],
+        owner_uid: Option<libc::uid_t>,
+        accepted_root_uid: libc::uid_t,
+    ) -> bool {
+        for &(anc_uid, anc_mode) in ancestors {
+            let sticky = (anc_mode & libc::S_ISVTX) != 0;
+            if owner_uid == Some(anc_uid) {
+                if (anc_mode & 0o002) != 0 && !sticky {
+                    return false;
+                }
+            } else if anc_uid == accepted_root_uid {
+                if (anc_mode & 0o022) != 0 && !sticky {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Verify and traverse an OSTree top-level `/home -> var/home` (or
+    /// `/var/home`) symlink relative to `root_fd`.
+    ///
+    /// Opens the symlink inode itself (`O_PATH | O_NOFOLLOW | O_CLOEXEC`),
+    /// checks `S_IFLNK`, root ownership (`accepted_root_uid`), and exact
+    /// canonical target (`var/home` or `/var/home`) via `readlinkat(link_fd, "")`,
+    /// then walks `var` and `var/home` under `root_fd` with
+    /// `O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, root ownership, and
+    /// non-group/world-writable mode (`(mode & 0o022) == 0`).
+    fn open_verified_ostree_home(
+        root_fd: &OwnedFd,
+        accepted_root_uid: libc::uid_t,
+    ) -> Option<OwnedFd> {
+        // SAFETY: `root_fd` is an open directory fd and `c"home"` is a static
+        // NUL-terminated single filename. `O_PATH | O_NOFOLLOW` opens the
+        // symlink inode itself without dereferencing it.
+        let raw_link = unsafe {
+            libc::openat(
+                root_fd.as_raw_fd(),
+                c"home".as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw_link < 0 {
+            return None;
+        }
+        // SAFETY: `raw_link` is a newly created descriptor owned exclusively here.
+        let link_fd = unsafe { OwnedFd::from_raw_fd(raw_link) };
+        let link_st = fstat_fd(link_fd.as_raw_fd())?;
+        if (link_st.st_mode & libc::S_IFMT) != libc::S_IFLNK || link_st.st_uid != accepted_root_uid
+        {
+            return None;
+        }
+        let mut target_buf = [0u8; 32];
+        // SAFETY: `link_fd` is an `O_PATH | O_NOFOLLOW` symlink fd; Linux
+        // `readlinkat(fd, "", buf, len)` reads that exact symlink inode's target
+        // into `target_buf` without TOCTOU.
+        let len = unsafe {
+            libc::readlinkat(
+                link_fd.as_raw_fd(),
+                c"".as_ptr(),
+                target_buf.as_mut_ptr().cast::<libc::c_char>(),
+                target_buf.len(),
+            )
+        };
+        if len < 0 {
+            return None;
+        }
+        let len = usize::try_from(len).ok()?;
+        if len >= target_buf.len() || !matches!(&target_buf[..len], b"var/home" | b"/var/home") {
+            return None;
+        }
+        let mut cur_raw_dir = root_fd.as_raw_fd();
+        let mut owned_dir: Option<OwnedFd> = None;
+        for comp in [c"var", c"home"] {
+            // SAFETY: `cur_raw_dir` is an open directory fd (either `root_fd` or
+            // `owned_dir`, both live across the call) and `comp` is a static
+            // NUL-terminated single filename.
+            let raw_next = unsafe {
+                libc::openat(
+                    cur_raw_dir,
+                    comp.as_ptr(),
+                    libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if raw_next < 0 {
+                return None;
+            }
+            // SAFETY: `raw_next` is a newly created descriptor owned exclusively here.
+            let next_fd = unsafe { OwnedFd::from_raw_fd(raw_next) };
+            let st = fstat_fd(next_fd.as_raw_fd())?;
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+                || st.st_uid != accepted_root_uid
+                || (st.st_mode & 0o022) != 0
+            {
+                return None;
+            }
+            cur_raw_dir = next_fd.as_raw_fd();
+            owned_dir = Some(next_fd);
+        }
+        owned_dir
+    }
+
+    /// Walk `/` -> `home` -> `.local` -> `share` -> `keyrings` component by
+    /// component without following symlinks, except a verified root-owned
+    /// top-level OSTree `/home -> var/home` (or `/var/home`) symlink whose
+    /// `var` and `var/home` directories are non-symlink, root-owned, and not
+    /// group/world-writable.
+    #[must_use]
+    pub fn open_verified_keyrings_dir(home: &Path, expected_uid: Option<u32>) -> KeyringsDir {
+        // SAFETY: `c"/"` is a static NUL-terminated path and `O_PATH` takes no mode.
+        let raw_root = unsafe {
+            libc::open(
+                c"/".as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw_root < 0 {
+            return KeyringsDir::Rejected;
+        }
+        // SAFETY: `raw_root` is a newly created descriptor owned exclusively here.
+        let root_fd = unsafe { OwnedFd::from_raw_fd(raw_root) };
+        let Some(root_st) = fstat_fd(root_fd.as_raw_fd()) else {
+            return KeyringsDir::Rejected;
+        };
+        let accepted_root_uid = if root_st.st_uid == 0 {
+            0
+        } else if is_unmapped_userns_root(root_st.st_uid) {
+            root_st.st_uid
+        } else {
+            return KeyringsDir::Rejected;
+        };
+        open_verified_keyrings_dir_from_root(root_fd, accepted_root_uid, home, expected_uid)
+    }
+
+    /// Root-parameterized core of [`open_verified_keyrings_dir`].
+    ///
+    /// Walks `home` (which must be absolute without `..`) starting from
+    /// `root_fd`, treating `accepted_root_uid` as the trusted system/root owner
+    /// for root-owned ancestors and the OSTree `/home -> var/home` symlink.
+    ///
+    /// Callers MUST verify `root_fd`'s owner UID before calling this helper
+    /// (as [`open_verified_keyrings_dir`] does for `/`); this function checks
+    /// only `root_fd`'s directory type and non-group/world-writable mode so
+    /// tests can pass a synthetic unprivileged root directory.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn open_verified_keyrings_dir_from_root(
+        root_fd: OwnedFd,
+        accepted_root_uid: libc::uid_t,
+        home: &Path,
+        expected_uid: Option<u32>,
+    ) -> KeyringsDir {
+        if !home.is_absolute() {
+            return KeyringsDir::Rejected;
+        }
+        let mut parts = Vec::new();
+        for component in home.components() {
+            match component {
+                Component::RootDir | Component::CurDir => {}
+                Component::Normal(part) => parts.push(part),
+                Component::ParentDir | Component::Prefix(_) => return KeyringsDir::Rejected,
+            }
+        }
+        if parts.is_empty() {
+            return KeyringsDir::Rejected;
+        }
+
+        let Some(root_st) = fstat_fd(root_fd.as_raw_fd()) else {
+            return KeyringsDir::Rejected;
+        };
+        if (root_st.st_mode & libc::S_IFMT) != libc::S_IFDIR || (root_st.st_mode & 0o022) != 0 {
+            return KeyringsDir::Rejected;
+        }
+
+        let mut cur_fd = root_fd;
+        let last_idx = parts.len() - 1;
+        let mut ancestors = Vec::with_capacity(last_idx);
+        let mut home_st = None;
+        for (idx, part) in parts.into_iter().enumerate() {
+            let Ok(comp_c) = CString::new(part.as_bytes()) else {
+                return KeyringsDir::Rejected;
+            };
+            // SAFETY: `cur_fd` is an open directory fd and `comp_c` is a valid
+            // NUL-terminated single filename (no slashes or `..`).
+            let raw_next = unsafe {
+                libc::openat(
+                    cur_fd.as_raw_fd(),
+                    comp_c.as_ptr(),
+                    libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if raw_next < 0 {
+                let err = std::io::Error::last_os_error().raw_os_error();
+                if idx == 0
+                    && idx < last_idx
+                    && part == OsStr::new("home")
+                    && matches!(err, Some(libc::ELOOP | libc::ENOTDIR))
+                {
+                    let Some(ostree_home_fd) =
+                        open_verified_ostree_home(&cur_fd, accepted_root_uid)
+                    else {
+                        return KeyringsDir::Rejected;
+                    };
+                    cur_fd = ostree_home_fd;
+                    continue;
+                }
+                if err == Some(libc::ENOENT)
+                    && verify_ancestors(&ancestors, expected_uid, accepted_root_uid)
+                {
+                    return KeyringsDir::Absent;
+                }
+                return KeyringsDir::Rejected;
+            }
+            // SAFETY: `raw_next` is a newly created descriptor owned exclusively here.
+            let next_fd = unsafe { OwnedFd::from_raw_fd(raw_next) };
+            let Some(st) = fstat_fd(next_fd.as_raw_fd()) else {
+                return KeyringsDir::Rejected;
+            };
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+                return KeyringsDir::Rejected;
+            }
+            if idx == last_idx {
+                home_st = Some(st);
+            } else {
+                ancestors.push((st.st_uid, st.st_mode));
+            }
+            cur_fd = next_fd;
+        }
+
+        let Some(home_st) = home_st else {
+            return KeyringsDir::Rejected;
+        };
+        let owner_uid = match expected_uid {
+            Some(uid) => {
+                if home_st.st_uid != uid {
+                    return KeyringsDir::Rejected;
+                }
+                uid
+            }
+            None => home_st.st_uid,
+        };
+        if (home_st.st_mode & 0o002) != 0 {
+            return KeyringsDir::Rejected;
+        }
+        if !verify_ancestors(&ancestors, Some(owner_uid), accepted_root_uid) {
+            return KeyringsDir::Rejected;
+        }
+
+        for comp in [c".local", c"share", c"keyrings"] {
+            // SAFETY: `cur_fd` is an open directory fd and `comp` is a static
+            // NUL-terminated single filename.
+            let raw_next = unsafe {
+                libc::openat(
+                    cur_fd.as_raw_fd(),
+                    comp.as_ptr(),
+                    libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if raw_next < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+                    return KeyringsDir::Absent;
+                }
+                return KeyringsDir::Rejected;
+            }
+            // SAFETY: `raw_next` is a newly created descriptor owned exclusively here.
+            let next_fd = unsafe { OwnedFd::from_raw_fd(raw_next) };
+            let Some(st) = fstat_fd(next_fd.as_raw_fd()) else {
+                return KeyringsDir::Rejected;
+            };
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+                || st.st_uid != owner_uid
+                || (st.st_mode & 0o002) != 0
+            {
+                return KeyringsDir::Rejected;
+            }
+            cur_fd = next_fd;
+        }
+
+        KeyringsDir::Verified(cur_fd, owner_uid)
+    }
+
+    /// Inspect one direct child of a verified `keyrings` directory fd using
+    /// `O_PATH | O_NOFOLLOW | O_CLOEXEC`, so symlinks are never traversed and
+    /// FIFOs/devices are never opened, and confirm exact file type and owner UID.
+    #[must_use]
+    pub fn verified_keyring_entry(
+        keyrings_fd: &OwnedFd,
+        leaf: &CStr,
+        owner_uid: libc::uid_t,
+        want_type: libc::mode_t,
+    ) -> EntryCheck {
+        // SAFETY: `keyrings_fd` is a verified open directory fd and `leaf` is a
+        // NUL-terminated single filename.
+        let raw = unsafe {
+            libc::openat(
+                keyrings_fd.as_raw_fd(),
+                leaf.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+                return EntryCheck::Absent;
+            }
+            return EntryCheck::Rejected;
+        }
+        // SAFETY: `raw` is a newly created descriptor owned exclusively here.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let Some(st) = fstat_fd(fd.as_raw_fd()) else {
+            return EntryCheck::Rejected;
+        };
+        if (st.st_mode & libc::S_IFMT) == want_type && st.st_uid == owner_uid {
+            EntryCheck::Present
+        } else {
+            EntryCheck::Rejected
+        }
+    }
+
+    /// Classify a verified [`KeyringsDir`] into legacy GNOME `login.keyring`,
+    /// oo7 (`v1/` or `login.keyring.migrated`), genuinely absent, or rejected.
+    #[must_use]
+    pub fn probe_home_keyrings_in_dir(dir: KeyringsDir) -> HomeKeyringProbe {
+        let (dir_fd, owner_uid) = match dir {
+            KeyringsDir::Verified(dir_fd, owner_uid) => (dir_fd, owner_uid),
+            KeyringsDir::Absent => return HomeKeyringProbe::Absent,
+            KeyringsDir::Rejected => return HomeKeyringProbe::Rejected,
+        };
+        let v1 = verified_keyring_entry(&dir_fd, c"v1", owner_uid, libc::S_IFDIR);
+        let migrated =
+            verified_keyring_entry(&dir_fd, c"login.keyring.migrated", owner_uid, libc::S_IFREG);
+        if v1 == EntryCheck::Present || migrated == EntryCheck::Present {
+            return HomeKeyringProbe::Oo7;
+        }
+        let login = verified_keyring_entry(&dir_fd, c"login.keyring", owner_uid, libc::S_IFREG);
+        if login == EntryCheck::Rejected
+            || v1 == EntryCheck::Rejected
+            || migrated == EntryCheck::Rejected
+        {
+            return HomeKeyringProbe::Rejected;
+        }
+        if login == EntryCheck::Present {
+            HomeKeyringProbe::LegacyGnome
+        } else {
+            HomeKeyringProbe::Absent
+        }
+    }
+
+    /// Probe whether `home` (owned by `uid`) holds a legacy GNOME
+    /// `login.keyring`, an oo7 keyring, neither, or an unverifiable path.
+    #[must_use]
+    pub fn probe_home_keyrings_for_uid(home: &Path, uid: u32) -> HomeKeyringProbe {
+        probe_home_keyrings_in_dir(open_verified_keyrings_dir(home, Some(uid)))
+    }
 }
 
 #[cfg(test)]
@@ -632,5 +1178,39 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(String::from_utf8_lossy(&out.stdout).contains("helper-priv-harden-passed"));
+    }
+
+    #[test]
+    fn already_target_allows_drifted_non_root_groups_and_rejects_unexpected_gid_zero() {
+        // Exact NSS mode (used after root->user `initgroups`) requires an exact match.
+        assert!(check_group_lists(&[1000, 100], &[100, 1000], GroupCheck::ExactNss).is_ok());
+        assert!(check_group_lists(&[1000, 100, 100], &[100, 1000], GroupCheck::ExactNss).is_ok());
+        assert!(check_group_lists(&[1000], &[1000, 44], GroupCheck::ExactNss).is_err());
+        assert!(check_group_lists(&[1000, 999], &[1000], GroupCheck::ExactNss).is_err());
+        assert!(check_group_lists(&[1000, 0], &[1000], GroupCheck::ExactNss).is_err());
+
+        // AlreadyTarget mode tolerates newly added NSS groups not yet in the
+        // session and dynamic non-root supplementary groups, while rejecting
+        // unexpected gid 0.
+        assert!(
+            check_group_lists(&[1000], &[1000, 44], GroupCheck::NoUnexpectedRootGroup).is_ok(),
+            "newly added NSS group must not block unprivileged self-mode"
+        );
+        assert!(
+            check_group_lists(
+                &[1000, 999, 1050],
+                &[1000],
+                GroupCheck::NoUnexpectedRootGroup
+            )
+            .is_ok(),
+            "dynamic non-root supplementary groups must not block unprivileged self-mode"
+        );
+        assert!(
+            check_group_lists(&[1000, 0], &[1000, 0], GroupCheck::NoUnexpectedRootGroup).is_ok(),
+            "gid 0 explicitly in NSS list is permitted"
+        );
+        let err = check_group_lists(&[1000, 0], &[1000, 44], GroupCheck::NoUnexpectedRootGroup)
+            .expect_err("unexpected gid 0 must be rejected");
+        assert!(err.contains("root supplementary group"), "{err}");
     }
 }

@@ -464,8 +464,9 @@ fn unseal_secret_as(user: &str, account: &mut Account<'_>) -> Result<Unsealed> {
 
 /// Release `user`'s sealed secret, discarding what kind it is.
 ///
-/// Only for callers that genuinely do not route on the kind. Anything that
-/// delivers the secret somewhere must use [`unseal_secret`].
+/// Test-only helper for assertions that check the unsealed bytes without
+/// routing on the kind. Production callers use [`unseal_secret`].
+#[cfg(test)]
 #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
 pub fn unseal_password(user: &str) -> Result<Zeroizing<Vec<u8>>> {
     unseal_secret(user).map(|u| u.secret)
@@ -581,7 +582,7 @@ pub fn reseal_password(user: &str, password: &[u8], wallet_salt: Option<&[u8]>) 
     let password = secret.as_slice();
     // If the current envelope still unseals to the same secret, there is nothing
     // to reseal for correctness; don't churn the TPM on every single login.
-    if let Ok(current) = unseal_secret_as(user, &mut account).map(|u| u.secret) {
+    if let Ok(current) = tpm::unseal(&env) {
         if current.as_slice() == password {
             // One exception: if a strictly stronger policy is available than
             // the one this envelope was written under (pcrlock provisioned
@@ -592,27 +593,25 @@ pub fn reseal_password(user: &str, password: &[u8], wallet_salt: Option<&[u8]>) 
             // and only adopts the new envelope if it gains a stronger policy
             // or the DA-exempt key and unseals to the same secret, so a
             // machine with nothing to gain writes nothing.
-            if let Ok(env) = SealedEnvelope::load(&envelope_path(user)) {
-                // Without a uid to record, the move waits for a later login.
-                let upgrade = tpm::move_available(&env)
-                    .then(|| account.uid_to_record(record_for(kind), env.uid).ok())
-                    .flatten();
-                if let Some(uid) = upgrade {
-                    let mut candidate = tpm::seal(password)?;
-                    // Carry the kind across the upgrade. tpm::seal defaults it,
-                    // so without this a tier climb would rewrite a wallet-key
-                    // envelope as a login-password one and the next login would
-                    // hand 56 bytes of key to pam_gnome_keyring as an AUTHTOK.
-                    candidate.secret = kind;
-                    candidate.uid = uid;
-                    if let Some(gain) = tpm::move_gain(&candidate, &env) {
-                        check_round_trip(&candidate, password)?;
-                        publish_move(user, &candidate, gain)?;
-                        return Ok(Reseal::moved(gain));
-                    }
+            // Without a uid to record, the move waits for a later login.
+            let upgrade = tpm::move_available(&env)
+                .then(|| account.uid_to_record(record_for(kind), env.uid).ok())
+                .flatten();
+            if let Some(uid) = upgrade {
+                let mut candidate = tpm::seal(password)?;
+                // Carry the kind across the upgrade. tpm::seal defaults it,
+                // so without this a tier climb would rewrite a wallet-key
+                // envelope as a login-password one and the next login would
+                // hand 56 bytes of key to pam_gnome_keyring as an AUTHTOK.
+                candidate.secret = kind;
+                candidate.uid = uid;
+                if let Some(gain) = tpm::move_gain(&candidate, &env) {
+                    check_round_trip(&candidate, password)?;
+                    publish_move(user, &candidate, gain)?;
+                    return Ok(Reseal::moved(gain));
                 }
-                record_uid_on_unbound(user, env, &mut account)?;
             }
+            record_uid_on_unbound(user, env, &mut account)?;
             return Ok(Reseal::Unchanged);
         }
     }
@@ -865,8 +864,7 @@ pub fn forget_non_token(user: &str) -> Result<()> {
 
 /// Fallible presence check for `user`'s sealed password envelope.
 ///
-/// Unlike [`has_sealed_password`], metadata errors propagate rather than
-/// reading as unarmed.
+/// Metadata errors propagate rather than reading as unarmed.
 ///
 /// # Errors
 /// Returns [`Error::Io`] when metadata inspection fails for a reason other
@@ -879,7 +877,9 @@ pub fn sealed_password_present(user: &str) -> Result<bool> {
     }
 }
 
-/// Whether `user` has a sealed password armed.
+/// Whether `user` has a sealed password armed (test-support helper).
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
 pub fn has_sealed_password(user: &str) -> bool {
     matches!(sealed_password_present(user), Ok(true))
 }
@@ -888,18 +888,6 @@ pub fn has_sealed_password(user: &str) -> bool {
 #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
 pub fn forget_password(user: &str) -> Result<()> {
     let path = envelope_path(user);
-    let _ = crate::storage::remove_file_and_sync_dir(&path, &mut crate::storage::sync_directory)?;
-    Ok(())
-}
-
-/// [`forget_password`] against an explicit state root (the uninstaller's
-/// source-install sweep; same resolution rule as [`list_sealed_kinds_in`]).
-///
-/// # Errors
-/// The envelope exists and its removal fails (same conditions as
-/// [`forget_password`]).
-pub fn forget_password_in(state_root: &Path, user: &str) -> Result<()> {
-    let path = state_root.join("keyring").join(format!("{user}.json"));
     let _ = crate::storage::remove_file_and_sync_dir(&path, &mut crate::storage::sync_directory)?;
     Ok(())
 }
@@ -955,12 +943,8 @@ mod tests {
         std::fs::create_dir_all(&keyring).unwrap();
         std::fs::write(keyring.join("alice.json"), b"not an envelope").unwrap();
         assert!(list_sealed_kinds_in(&root).is_err());
-        // Disarm removes exactly the named root's envelope, and a named root
-        // without one stays a success.
-        forget_password_in(&root, "alice").unwrap();
+        std::fs::remove_file(keyring.join("alice.json")).unwrap();
         assert!(list_sealed_kinds_in(&root).unwrap().is_empty());
-        assert!(!keyring.join("alice.json").exists());
-        forget_password_in(&root, "alice").unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 

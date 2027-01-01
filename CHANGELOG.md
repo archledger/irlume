@@ -168,6 +168,21 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden PAM keyring session delivery, OSTree `/home -> var/home` wallet
+  detection, and unprivileged helper credential checks: block remote sessions
+  in `pam_irlume` `open_session` unconditionally (never issuing
+  `Request::UnsealKeyring` when `stashed` is absent); resolve verified
+  root-owned top-level OSTree `/home -> var/home` aliases in `home_keyrings`
+  and `kwallet.rs`; allow drifted non-root supplementary groups in
+  `helper_priv::enter_user` `AlreadyTarget` while still rejecting unexpected
+  `gid 0`; unlock KWallet alongside GNOME Keyring during `LoginPassword`
+  session delivery and skip `irlume-gkr-unlock` cleanly when `oo7` or absent
+  `login.keyring` is verified; keep `try_reseal_session` calling
+  `ResealPassword` with `wallet_salt_checked: false` when salt lookup fails;
+  share PID-reuse-safe `kill_bounded` in `irlume-common`; and remove redundant
+  envelope loads in `keyring::reseal_password` plus dead public keyring
+  helpers.
+
 - Harden core TPM 2.0 policy, handle, and endorsement handling: add balanced
   8-way nested `PolicyOR` tree support (up to 5 levels / 32,768 branches) to
   match systemd builds with nested `PolicyOR` `systemd-pcrlock` policies,

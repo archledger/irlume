@@ -901,6 +901,31 @@ pub fn local_graphical_session_in(sessions_root: &Path, uid: u32) -> Option<bool
     })
 }
 
+fn logind_sessions_root() -> PathBuf {
+    crate::client::secure_env("IRLUME_LOGIND_DIR").map_or_else(
+        || PathBuf::from("/run/systemd/sessions"),
+        |dir| PathBuf::from(dir).join("sessions"),
+    )
+}
+
+/// Whether `uid` currently owns a live local graphical session recorded in
+/// `sessions_root`: the desktop a lock screen would unlock. Fails closed to
+/// `false` (cold login) if `sessions_root` is missing or unreadable.
+#[must_use]
+pub fn user_has_live_session_for_uid_in(sessions_root: &Path, uid: u32) -> bool {
+    local_graphical_session_in(sessions_root, uid) == Some(true)
+}
+
+/// Whether `uid` already has a live local graphical session: the desktop a
+/// lock screen would unlock. Same regular-file logind check as
+/// [`user_has_live_session`], taking a pre-resolved numeric UID so `pam_irlume`
+/// never performs an NSS lookup on the `kr` hot path when the daemon already
+/// supplied the account UID.
+#[must_use]
+pub fn user_has_live_session_for_uid(uid: u32) -> bool {
+    user_has_live_session_for_uid_in(&logind_sessions_root(), uid)
+}
+
 /// Whether `user` currently owns a live local graphical session recorded in
 /// `sessions_root`: the desktop a lock screen would unlock. Fails closed to
 /// `false` (cold login) if `user` cannot be resolved or `sessions_root` is
@@ -910,14 +935,16 @@ pub fn user_has_live_session_in(sessions_root: &Path, user: &str) -> bool {
     let Some(uid) = uid_for_name(user) else {
         return false;
     };
-    local_graphical_session_in(sessions_root, uid) == Some(true)
+    user_has_live_session_for_uid_in(sessions_root, uid)
 }
 
 /// Does `user` already have a live local graphical session: the desktop a lock
-/// screen would unlock? The PAM module uses this on `kr` face lines to
-/// distinguish a COLD login (let the auth stack continue so `pam_gnome_keyring`
-/// or `pam_kwallet5` unlocks the login keyring) from a WARM lock-screen unlock
-/// (keyring already open: short-circuit).
+/// screen would unlock? The PAM module uses this on `kr` face lines when
+/// talking to an older daemon that omitted the account UID (newer daemons
+/// supply `uid`, letting PAM call [`user_has_live_session_for_uid`] with zero
+/// NSS lookups) to distinguish a COLD login (let the auth stack continue so
+/// `pam_gnome_keyring` or `pam_kwallet5` unlocks the login keyring) from a
+/// WARM lock-screen unlock (keyring already open: short-circuit).
 ///
 /// Reads logind's regular session files under `/run/systemd/sessions` (or
 /// `$IRLUME_LOGIND_DIR/sessions` via [`crate::client::secure_env`] in
@@ -927,11 +954,7 @@ pub fn user_has_live_session_in(sessions_root: &Path, user: &str) -> bool {
 /// directory all fail closed to `false` (cold login).
 #[must_use]
 pub fn user_has_live_session(user: &str) -> bool {
-    let sessions_root = crate::client::secure_env("IRLUME_LOGIND_DIR").map_or_else(
-        || PathBuf::from("/run/systemd/sessions"),
-        |dir| PathBuf::from(dir).join("sessions"),
-    );
-    user_has_live_session_in(&sessions_root, user)
+    user_has_live_session_in(&logind_sessions_root(), user)
 }
 
 /// Does this name resolve to a real account on this system (via NSS, so
@@ -947,28 +970,50 @@ pub fn user_exists(name: &str) -> bool {
     uid_for_name(name).is_some()
 }
 
+const PASSWD_INITIAL_BUF_LEN: usize = 4096;
+const PASSWD_MAX_BUF_LEN: usize = 65536;
+
+/// Resolve a user name to its uid via a `getpwnam_r`-shaped probe, retrying on
+/// `EINTR` and doubling the scratch buffer on `ERANGE` up to
+/// `PASSWD_MAX_BUF_LEN`.
+fn uid_for_name_with<F>(mut probe: F) -> Option<u32>
+where
+    F: FnMut(&mut libc::passwd, &mut [libc::c_char], &mut *mut libc::passwd) -> libc::c_int,
+{
+    // SAFETY: `libc::passwd` is a C plain-old-data struct; all-zero bytes are
+    // a valid initial representation overwritten by `getpwnam_r`.
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0 as libc::c_char; PASSWD_INITIAL_BUF_LEN];
+    loop {
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let rc = probe(&mut pwd, &mut buf, &mut result);
+        if rc == libc::EINTR {
+            continue;
+        }
+        if rc == libc::ERANGE {
+            let next_len = buf
+                .len()
+                .checked_mul(2)
+                .filter(|&n| n <= PASSWD_MAX_BUF_LEN)?;
+            buf.resize(next_len, 0);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        return Some(pwd.pw_uid);
+    }
+}
+
 /// Resolve a user name to its uid via NSS (`getpwnam_r`). `None` if absent.
 fn uid_for_name(name: &str) -> Option<u32> {
     let cname = std::ffi::CString::new(name).ok()?;
-    #[expect(clippy::undocumented_unsafe_blocks, reason = "doc backlog")]
-    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut buf = vec![0 as libc::c_char; 4096];
-    let mut result: *mut libc::passwd = std::ptr::null_mut();
-    // SAFETY: all pointers are valid for the call; `buf` is sized and owned here;
-    // on success `result` points into `pwd`, from which we copy the uid out.
-    let rc = unsafe {
-        libc::getpwnam_r(
-            cname.as_ptr(),
-            &mut pwd,
-            buf.as_mut_ptr(),
-            buf.len(),
-            &mut result,
-        )
-    };
-    if rc != 0 || result.is_null() {
-        return None;
-    }
-    Some(pwd.pw_uid)
+    uid_for_name_with(|pwd, buf, result| {
+        // SAFETY: `cname` is NUL-terminated, `pwd` and `result` are valid
+        // writable out-parameters, and `buf` provides `buf.len()` writable
+        // `c_char` elements for the duration of the call.
+        unsafe { libc::getpwnam_r(cname.as_ptr(), pwd, buf.as_mut_ptr(), buf.len(), result) }
+    })
 }
 
 #[cfg(test)]
@@ -1300,11 +1345,67 @@ mod tests {
             "active local graphical session must return true"
         );
 
+        // `user_has_live_session_for_uid` checks arbitrary UIDs directly from
+        // logind session files with zero NSS lookup.
+        let synthetic_uid = 42_424;
+        assert!(!user_has_live_session_for_uid(synthetic_uid));
+        std::fs::write(
+            sessions.join("s-remote"),
+            format!("UID={synthetic_uid}\nCLASS=user\nSTATE=active\nTYPE=wayland\nREMOTE=1\n"),
+        )
+        .unwrap();
+        assert!(!user_has_live_session_for_uid(synthetic_uid));
+        std::fs::write(
+            sessions.join("s-local"),
+            format!("UID={synthetic_uid}\nCLASS=user\nSTATE=active\nTYPE=wayland\nREMOTE=0\n"),
+        )
+        .unwrap();
+        assert!(user_has_live_session_for_uid(synthetic_uid));
+
         match prev {
             Some(v) => std::env::set_var("IRLUME_LOGIND_DIR", v),
             None => std::env::remove_var("IRLUME_LOGIND_DIR"),
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn uid_for_name_grows_buffer_on_erange_and_retries_eintr() {
+        // Large NSS passwd entry: EINTR retries at the same size, ERANGE
+        // doubles until the entry fits, and returns the resolved UID.
+        let mut sizes = Vec::new();
+        let mut saw_eintr = false;
+        let uid = uid_for_name_with(|pwd, buf, result| {
+            sizes.push(buf.len());
+            if !saw_eintr && buf.len() == 4096 {
+                saw_eintr = true;
+                return libc::EINTR;
+            }
+            if buf.len() < 16384 {
+                return libc::ERANGE;
+            }
+            pwd.pw_uid = 12_345;
+            *result = std::ptr::from_mut(pwd);
+            0
+        });
+        assert_eq!(uid, Some(12_345));
+        assert_eq!(sizes, vec![4096, 4096, 8192, 16384]);
+
+        // Unbounded ERANGE stops at PASSWD_MAX_BUF_LEN and fails closed.
+        let mut capped_sizes = Vec::new();
+        let capped = uid_for_name_with(|_, buf, _| {
+            capped_sizes.push(buf.len());
+            libc::ERANGE
+        });
+        assert_eq!(capped, None);
+        assert_eq!(capped_sizes, vec![4096, 8192, 16384, 32768, 65536]);
+
+        // Absent user (`rc == 0`, null result) fails closed to None.
+        let absent = uid_for_name_with(|_, _, result| {
+            *result = std::ptr::null_mut();
+            0
+        });
+        assert_eq!(absent, None);
     }
 
     #[test]

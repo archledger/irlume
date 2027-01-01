@@ -94,7 +94,9 @@ login or locks a person out. It is critical-tier
   at hostile scripts: the `keyring` auth line may never run an account probe
   again, and a re-introduced one that reads the fixture overrides fails the
   inert-line test on time. `kr`'s cold-login check on a face line
-  (`user_has_live_session`, after a released password) is separate.
+  (`user_has_live_session_for_uid` from the daemon-supplied
+  `PasswordUnsealed.uid`, falling back to `user_has_live_session` only for
+  older daemons, after a released password) is separate.
 - It runs in setuid stacks with the caller's environment: read socket and
   helper paths only through `irlume_common::client::secure_env` (`socket_path`,
   `secure_helper_path`). Anything else that environment can change, such as

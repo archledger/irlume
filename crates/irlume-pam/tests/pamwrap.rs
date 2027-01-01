@@ -921,6 +921,7 @@ fn unsealed(pw: &str) -> Response {
     Response::PasswordUnsealed {
         kind: irlume_common::KeyringSecretKind::LoginPassword,
         secret: irlume_common::SecretBytes::new(pw.as_bytes().to_vec()),
+        uid: None,
     }
 }
 
@@ -2914,6 +2915,7 @@ fn pamwrap_nul_poisoned_secret_is_ignore_fail_closed() {
         Request::UnsealPassword { .. } => Response::PasswordUnsealed {
             kind: irlume_common::KeyringSecretKind::LoginPassword,
             secret: irlume_common::SecretBytes::new(b"hun\0ter".to_vec()),
+            uid: None,
         },
         _ => Response::Error("unexpected request".into()),
     });
@@ -3569,6 +3571,62 @@ fn pamwrap_kr_cold_login_continues_instead_of_short_circuiting() {
     assert!(ok, "without kr a sufficient grant short-circuits: {out}");
 }
 
+/// When the daemon supplies the resolved account `uid` on `PasswordUnsealed`,
+/// `kr` checks logind session files directly by UID with zero NSS lookup in
+/// the PAM thread. Synthetic PAM user `"tester"` does not exist in NSS, so a
+/// live local graphical session for `UID=4242` short-circuits (`PAM_SUCCESS`),
+/// while a remote (`REMOTE=1`) or absent session stays cold (`PAM_IGNORE`).
+#[test]
+#[ignore = "needs pam_wrapper + pamtester (CI installs them; see this file's header)"]
+fn pamwrap_kr_warm_session_uses_daemon_uid_without_nss_lookup() {
+    let Some(h) = Harness::try_new("kr-warm-uid") else {
+        return;
+    };
+    let _server = serve(&h.socket, |req| match req {
+        Request::UnsealPassword { .. } => Response::PasswordUnsealed {
+            kind: irlume_common::KeyringSecretKind::LoginPassword,
+            secret: irlume_common::SecretBytes::new(b"hunter2".to_vec()),
+            uid: Some(4242),
+        },
+        _ => Response::Error("unexpected request".into()),
+    });
+    h.write_service(
+        "irlume-kr-uid",
+        &[
+            h.auth_line("sufficient", "unseal kr"),
+            "auth required pam_deny.so".into(),
+        ],
+    );
+
+    let sessions = h.root.join("logind/sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+
+    // Active local graphical session for UID 4242 -> warm -> PAM_SUCCESS
+    // short-circuits before pam_deny even though "tester" is absent from NSS.
+    std::fs::write(
+        sessions.join("c1"),
+        "UID=4242\nCLASS=user\nSTATE=active\nTYPE=wayland\nREMOTE=0\n",
+    )
+    .unwrap();
+    let (ok, out) = h.run("irlume-kr-uid", &["authenticate"], "\n", None);
+    assert!(
+        ok,
+        "kr with daemon-supplied uid and active local graphical session must short-circuit: {out}"
+    );
+
+    // Remote graphical session (REMOTE=1) -> cold -> PAM_IGNORE -> pam_deny.
+    std::fs::write(
+        sessions.join("c1"),
+        "UID=4242\nCLASS=user\nSTATE=active\nTYPE=wayland\nREMOTE=1\n",
+    )
+    .unwrap();
+    let (ok, out) = h.run("irlume-kr-uid", &["authenticate"], "\n", None);
+    assert!(
+        !ok,
+        "kr with REMOTE=1 session must continue as cold login: {out}"
+    );
+}
+
 /// The `reseal` self-heal, whole transaction: the AUTH line only STASHES the
 /// (pam_set_items-provided, i.e. verified-by-the-stack) password and must not
 /// contact the daemon; the SESSION line, which PAM only reaches after auth
@@ -3782,6 +3840,7 @@ fn gnome_token() -> Response {
     Response::PasswordUnsealed {
         kind: irlume_common::KeyringSecretKind::GnomeKeyringToken,
         secret: irlume_common::SecretBytes::new(FAKE_GKR_TOKEN.as_bytes().to_vec()),
+        uid: None,
     }
 }
 
@@ -4077,6 +4136,7 @@ fn pamwrap_other_keyring_replies_never_run_the_gnome_helper() {
                     0x42;
                     irlume_common::kwallet_wire::KEY_LEN
                 ]),
+                uid: None,
             },
             _ => Response::Error("unexpected request".into()),
         });
@@ -4429,6 +4489,7 @@ fn kde_wallet_service(
                 irlume_common::kwallet_wire::KEY_LEN
             ]),
             kind: irlume_common::KeyringSecretKind::KdeWalletKey,
+            uid: None,
         },
         _ => Response::Error("unexpected request".into()),
     });
@@ -5379,6 +5440,7 @@ fn pamwrap_deferred_wallet_survives_session_data_failure_without_requery() {
         Request::UnsealPassword { .. } => Response::PasswordUnsealed {
             secret: irlume_common::SecretBytes::new(vec![0x42; 56]),
             kind: irlume_common::KeyringSecretKind::KdeWalletKey,
+            uid: None,
         },
         _ => Response::Error("unexpected second request".into()),
     });
@@ -5448,6 +5510,7 @@ fn pamwrap_kde_wallet_face_cold_login_delivers_in_session() {
                     irlume_common::kwallet_wire::KEY_LEN
                 ]),
                 kind: irlume_common::KeyringSecretKind::KdeWalletKey,
+                uid: None,
             },
             _ => Response::Error("unexpected second request".into()),
         });
@@ -5576,6 +5639,7 @@ fn pamwrap_kde_wallet_deferred_key_is_bound_to_pam_identity() {
             Request::UnsealPassword { .. } => Response::PasswordUnsealed {
                 secret: irlume_common::SecretBytes::new(vec![0x42; 56]),
                 kind: irlume_common::KeyringSecretKind::KdeWalletKey,
+                uid: None,
             },
             _ => Response::Error("unexpected second request".into()),
         });
@@ -5620,6 +5684,7 @@ fn pamwrap_kde_wallet_deferred_key_is_bound_to_pam_identity() {
     let reqs = serve(&h.socket, |_| Response::PasswordUnsealed {
         secret: irlume_common::SecretBytes::new(vec![0x42; 56]),
         kind: irlume_common::KeyringSecretKind::KdeWalletKey,
+        uid: None,
     });
     let log = h.root.join("deliveries.log");
     let counter = h.root.join("deliveries.count");
@@ -5676,6 +5741,7 @@ fn pamwrap_kde_wallet_deferred_key_is_cleared_on_reauthentication() {
         Request::UnsealPassword { .. } if first.replace(false) => Response::PasswordUnsealed {
             secret: irlume_common::SecretBytes::new(vec![0x42; 56]),
             kind: irlume_common::KeyringSecretKind::KdeWalletKey,
+            uid: None,
         },
         _ => Response::Error("no release on second attempt".into()),
     });
@@ -5722,6 +5788,7 @@ fn pamwrap_kde_wallet_deferred_key_stands_down_for_vendor_wallet() {
         Request::UnsealPassword { .. } => Response::PasswordUnsealed {
             secret: irlume_common::SecretBytes::new(vec![0x42; 56]),
             kind: irlume_common::KeyringSecretKind::KdeWalletKey,
+            uid: None,
         },
         _ => Response::Error("unexpected second request".into()),
     });
@@ -5765,6 +5832,7 @@ fn pamwrap_kde_wallet_deferred_key_is_not_delivered_after_account_denial() {
         Request::UnsealPassword { .. } => Response::PasswordUnsealed {
             secret: irlume_common::SecretBytes::new(vec![0x42; 56]),
             kind: irlume_common::KeyringSecretKind::KdeWalletKey,
+            uid: None,
         },
         _ => Response::Error("unexpected request".into()),
     });
@@ -5804,6 +5872,7 @@ fn pamwrap_legacy_wallet_helper_cannot_authorize_strict_deferral() {
         Request::UnsealPassword { .. } => Response::PasswordUnsealed {
             secret: irlume_common::SecretBytes::new(vec![0x42; 56]),
             kind: irlume_common::KeyringSecretKind::KdeWalletKey,
+            uid: None,
         },
         _ => Response::Error("unexpected request".into()),
     });
@@ -5842,6 +5911,7 @@ fn pamwrap_kde_wallet_defer_option_does_not_accept_delivery_failure() {
             Request::UnsealPassword { .. } => Response::PasswordUnsealed {
                 secret: irlume_common::SecretBytes::new(vec![0x42; length]),
                 kind: irlume_common::KeyringSecretKind::KdeWalletKey,
+                uid: None,
             },
             _ => Response::Error("unexpected request".into()),
         });
@@ -5884,6 +5954,7 @@ fn pamwrap_kde_wallet_face_unseal_is_not_deferred() {
                 irlume_common::kwallet_wire::KEY_LEN
             ]),
             kind: irlume_common::KeyringSecretKind::KdeWalletKey,
+            uid: None,
         },
         _ => Response::Error("unexpected request".into()),
     });
@@ -5956,6 +6027,7 @@ fn pamwrap_kde_wallet_face_then_keyring_starts_one_daemon() {
                 irlume_common::kwallet_wire::KEY_LEN
             ]),
             kind: irlume_common::KeyringSecretKind::KdeWalletKey,
+            uid: None,
         },
         // The session query arrives flagged with the running-wallet
         // evidence; a real daemon skips the release for it.
@@ -5968,6 +6040,7 @@ fn pamwrap_kde_wallet_face_then_keyring_starts_one_daemon() {
                 irlume_common::kwallet_wire::KEY_LEN
             ]),
             kind: irlume_common::KeyringSecretKind::KdeWalletKey,
+            uid: None,
         },
         _ => Response::Error("unexpected request".into()),
     });

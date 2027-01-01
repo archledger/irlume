@@ -6012,6 +6012,7 @@ fn unseal_keyring(
             Response::PasswordUnsealed {
                 kind: crate::users::core_to_wire_kind(unsealed.kind),
                 secret: irlume_common::SecretBytes::new(unsealed.secret.to_vec()),
+                uid: resolved,
             }
         }
         Err(e) => {
@@ -11843,8 +11844,7 @@ struct VerifyReplyInputs {
     /// The client asked for typed errors (ADR-0030 §5): a grant lost at
     /// the completion boundary is then typed too.
     structured_errors: bool,
-    account_uid: Option<u32>,
-    retry_attempt: Option<retry_throttle::FaceAttempt>,
+    retry_attempt: retry_throttle::FaceAttempt,
     shared_unlock: Option<std::sync::Arc<shared_unlock::Binding>>,
     window: irlume_auth::AuthenticationWindow,
     convenience: bool,
@@ -12266,7 +12266,6 @@ fn verify_reply(
 ) -> Response {
     let VerifyReplyInputs {
         structured_errors,
-        account_uid,
         retry_attempt,
         shared_unlock,
         window,
@@ -12334,13 +12333,10 @@ fn verify_reply(
         },
         || {
             if o.granted {
-                let Some(attempt) = retry_attempt else {
-                    return Err(retry_throttle::UNAVAILABLE);
-                };
                 *completion = Some(FaceCompletion {
                     written: None,
                     face_publication: FacePublicationBoundary::for_user(user),
-                    attempt,
+                    attempt: retry_attempt,
                     window,
                     shared_unlock: shared_unlock.clone(),
                     withheld_line: journals_face_decisions(convenience).then(|| WithheldLine {
@@ -12350,11 +12346,7 @@ fn verify_reply(
                 });
                 Ok(())
             } else {
-                match retry_attempt {
-                    Some(attempt) => attempt.denied(o),
-                    None => retry_throttle::FaceAttempt::for_account(account_uid)
-                        .and_then(|attempt| attempt.denied(o)),
-                }
+                retry_attempt.denied(o)
             }
         },
         retry_verify_refusal,
@@ -13056,29 +13048,26 @@ fn dispatch_after_authorization(
             // enrollment and key loads of this request check the uid each
             // record was written for against it.
             let account_uid = request_account_uid(peer, scope.owner());
-            // On fixed-camera hosts the route is already admitted above, so
-            // reserve the retry budget before entering the engine. On
-            // automatic-camera hosts defer the reservation until `admission`
-            // admits the selected route so pre-camera refusals never burn
-            // retry budget or leave unsettled pending strikes.
-            let retry_attempt = if !automatic {
-                match retry_throttle::FaceAttempt::for_account(account_uid) {
-                    Ok(attempt) => Some(attempt),
-                    Err(reason) => {
-                        journal_retry_refusal(
-                            &format!("irlumed: face auth '{user}': "),
-                            retry_label,
-                            peer.uid,
-                            &user,
-                            reason,
-                            &mut failure_lines(),
-                            std::time::Instant::now(),
-                        );
-                        return retry_verify_refusal(reason);
-                    }
+            // Reserve retry accounting BEFORE engine preparation on both
+            // fixed-camera and automatic-camera hosts so already-throttled
+            // accounts fail immediately before serial enrollment/TPM loads and
+            // errors or cancellations before `admission` stay durably charged.
+            // If automatic post-selection refuses pre-camera, `admission`
+            // explicitly releases only this pending reservation.
+            let retry_attempt = match retry_throttle::FaceAttempt::for_account(account_uid) {
+                Ok(attempt) => attempt,
+                Err(reason) => {
+                    journal_retry_refusal(
+                        &format!("irlumed: face auth '{user}': "),
+                        retry_label,
+                        peer.uid,
+                        &user,
+                        reason,
+                        &mut failure_lines(),
+                        std::time::Instant::now(),
+                    );
+                    return retry_verify_refusal(reason);
                 }
-            } else {
-                None
             };
             let convenience = tier == irlume_core::biopolicy::Tier::Convenience;
             let t = std::time::Instant::now();
@@ -13088,7 +13077,6 @@ fn dispatch_after_authorization(
             // attempt and the completion binding move into whichever runs.
             let reply_inputs = std::cell::RefCell::new(Some(VerifyReplyInputs {
                 structured_errors,
-                account_uid,
                 retry_attempt,
                 shared_unlock: shared_unlock.clone(),
                 window,
@@ -13111,14 +13099,16 @@ fn dispatch_after_authorization(
                     early = Some(response);
                 };
                 let mut admission = |selected: &irlume_auth::Engine, final_window| {
-                    let mut inputs = reply_inputs.borrow_mut();
-                    let inputs = inputs
-                        .as_mut()
-                        .expect("reply not delivered before preparation");
-                    inputs.window = final_window;
-                    inputs.convenience = face_tier(sensor_policy, selected.tier())
-                        == irlume_core::biopolicy::Tier::Convenience;
-                    inputs.tier_selected = true;
+                    {
+                        let mut guard = reply_inputs.borrow_mut();
+                        let inputs = guard
+                            .as_mut()
+                            .expect("reply not delivered before preparation");
+                        inputs.window = final_window;
+                        inputs.convenience = face_tier(sensor_policy, selected.tier())
+                            == irlume_core::biopolicy::Tier::Convenience;
+                        inputs.tier_selected = true;
+                    }
                     if automatic {
                         match admit_selected_verify(
                             selected,
@@ -13128,28 +13118,25 @@ fn dispatch_after_authorization(
                             sensor_policy,
                             enforce_service_policy,
                         ) {
-                            Ok(binding) => inputs.shared_unlock = binding,
+                            Ok(binding) => {
+                                reply_inputs
+                                    .borrow_mut()
+                                    .as_mut()
+                                    .expect("reply not delivered before preparation")
+                                    .shared_unlock = binding;
+                            }
                             Err(response) => {
+                                if let Some(taken) = reply_inputs.borrow_mut().take() {
+                                    if let Err(reason) = taken.retry_attempt.release_reservation() {
+                                        jout_warn!(
+                                            "irlumed: face auth '{user}': failed to release pre-camera retry reservation ({reason})"
+                                        );
+                                    }
+                                }
                                 admission_refusal = Some(*response);
                                 return Err(irlume_common::Error::Policy(
                                     "face authentication refused before capture".into(),
                                 ));
-                            }
-                        }
-                        match retry_throttle::FaceAttempt::for_account(account_uid) {
-                            Ok(attempt) => inputs.retry_attempt = Some(attempt),
-                            Err(reason) => {
-                                journal_retry_refusal(
-                                    &format!("irlumed: face auth '{user}': "),
-                                    retry_label,
-                                    peer.uid,
-                                    &user,
-                                    reason,
-                                    &mut failure_lines(),
-                                    std::time::Instant::now(),
-                                );
-                                admission_refusal = Some(retry_verify_refusal(reason));
-                                return Err(irlume_common::Error::Policy(reason.into()));
                             }
                         }
                     }
@@ -14103,6 +14090,7 @@ fn dispatch_after_authorization(
                     Response::PasswordUnsealed {
                         kind: irlume_common::KeyringSecretKind::GnomeKeyringToken,
                         secret: irlume_common::SecretBytes::new(token.to_vec()),
+                        uid: None,
                     }
                 }
                 Err(e) => {
@@ -15318,8 +15306,9 @@ fn admit_verify_biopolicy(service: Option<&str>) -> Result<(), Box<Response>> {
 }
 
 /// Check request purpose against the selected verification route before camera
-/// ownership and before reserving retry budget. Shared by both fixed-camera
-/// pre-selection and automatic-camera post-selection admission.
+/// ownership. Shared by fixed-camera pre-selection (before reserving retry
+/// budget) and automatic-camera post-selection (which releases the pre-reserved
+/// retry attempt on refusal).
 fn admit_selected_verify(
     engine: &irlume_auth::Engine,
     user: &str,
@@ -15420,8 +15409,9 @@ fn admit_credential_service(service: Option<&str>) -> Result<(), Box<Response>> 
 }
 
 /// Check credential-release admission against the selected route before camera
-/// ownership and before reserving retry budget. Shared by both fixed-camera
-/// pre-selection and automatic-camera post-selection admission.
+/// ownership. Shared by fixed-camera pre-selection (before reserving retry
+/// budget) and automatic-camera post-selection (which releases the pre-reserved
+/// retry attempt on refusal).
 fn admit_selected_credential(
     engine: &irlume_auth::Engine,
     user: &str,
@@ -15524,17 +15514,24 @@ fn do_unseal_password(
     )
 }
 
-/// Verify that `user` has an armed sealed-password envelope before touching
-/// retry accounting or the camera.
-fn check_unseal_envelope_present(user: &str) -> Result<(), Box<Response>> {
+/// Admit one `UnsealPassword` request (envelope presence + durable retry
+/// accounting). Pre-admission requests log only at debug level so legacy wait
+/// loops retrying against an unarmed or throttled account never spam INFO
+/// lines ahead of the rate-limited refusal notice.
+fn admit_unseal_password_request(
+    user: &str,
+    account_uid: Option<u32>,
+    limiter: &mut FailureLineLimiter,
+    now: std::time::Instant,
+) -> Result<retry_throttle::FaceAttempt, Box<Response>> {
     irlume_common::dlog!("UnsealPassword: request for '{}'", journal_safe(user));
     match irlume_core::keyring::sealed_password_present(user) {
-        Ok(true) => Ok(()),
+        Ok(true) => {}
         Ok(false) => {
             note_pre_camera(irlume_common::OutcomeCause::Configuration);
-            Err(Box::new(Response::UnsealUnavailable {
+            return Err(Box::new(Response::UnsealUnavailable {
                 reason: format!("no sealed password for '{user}': run `irlume keyring arm`"),
-            }))
+            }));
         }
         Err(e) => {
             jout_warn!(
@@ -15542,20 +15539,11 @@ fn check_unseal_envelope_present(user: &str) -> Result<(), Box<Response>> {
                 format_keyring_presence_failure("UnsealPassword", user, &e)
             );
             note_pre_camera(irlume_common::OutcomeCause::SetupUnavailable);
-            Err(Box::new(Response::UnsealUnavailable {
+            return Err(Box::new(Response::UnsealUnavailable {
                 reason: e.to_string(),
-            }))
+            }));
         }
     }
-}
-
-/// Reserve durable retry accounting for an admitted `UnsealPassword` attempt.
-fn reserve_unseal_retry_attempt(
-    user: &str,
-    account_uid: Option<u32>,
-    limiter: &mut FailureLineLimiter,
-    now: std::time::Instant,
-) -> Result<retry_throttle::FaceAttempt, Box<Response>> {
     let retry_attempt = match retry_throttle::FaceAttempt::for_account(account_uid) {
         Ok(attempt) => attempt,
         Err(reason) => {
@@ -15576,20 +15564,6 @@ fn reserve_unseal_retry_attempt(
     Ok(retry_attempt)
 }
 
-/// Admit one `UnsealPassword` request (envelope presence + durable retry
-/// accounting). Pre-admission requests log only at debug level so legacy wait
-/// loops retrying against an unarmed or throttled account never spam INFO
-/// lines ahead of the rate-limited refusal notice.
-fn admit_unseal_password_request(
-    user: &str,
-    account_uid: Option<u32>,
-    limiter: &mut FailureLineLimiter,
-    now: std::time::Instant,
-) -> Result<retry_throttle::FaceAttempt, Box<Response>> {
-    check_unseal_envelope_present(user)?;
-    reserve_unseal_retry_attempt(user, account_uid, limiter, now)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn do_unseal_password_scoped(
     user: &str,
@@ -15608,29 +15582,24 @@ fn do_unseal_password_scoped(
     // worker holds ([`worker_account_uid`]): the enrollment, key and
     // sealed-secret loads of this request check the uid each record was
     // written for against it.
-    // On fixed-camera hosts the camera route was already admitted above, so
-    // check envelope presence and reserve retry budget before engine entry.
-    // On automatic-camera hosts check envelope presence now, and defer
-    // `FaceAttempt::for_account` until `admission` admits the selected route
-    // so pre-camera refusals never burn retry budget or leave `pending = true`.
-    let initial_attempt = if !automatic {
+    // Always verify envelope presence and reserve durable retry accounting
+    // BEFORE engine preparation on both fixed-camera and automatic-camera
+    // hosts so already-throttled accounts fail immediately before serial
+    // enrollment/TPM loads and crashes/cancellations stay durably charged.
+    // On automatic-camera pre-camera refusals, `admission` explicitly releases
+    // only this pending reservation.
+    let initial_attempt =
         match admit_unseal_password_request(user, account_uid, &mut failure_lines(), t) {
-            Ok(attempt) => Some(attempt),
+            Ok(attempt) => attempt,
             Err(response) => return *response,
-        }
-    } else {
-        if let Err(response) = check_unseal_envelope_present(user) {
-            return *response;
-        }
-        None
-    };
+        };
     let window = irlume_auth::AuthenticationWindow::for_service(service);
     // ADR-0027, same shape as the Authenticate arm: one reply builder, run by
     // the engine's decision hook before the concurrent pair is released, or
     // by the ordinary return path. The credential itself is prepared inside
     // (a TPM unseal, ~0.1 s on the raw device), so cold login gains the same
     // second as verification does.
-    let retry_attempt = std::cell::RefCell::new(initial_attempt);
+    let retry_attempt = std::cell::RefCell::new(Some(initial_attempt));
     let final_window = std::cell::Cell::new(window);
     let mut early: Option<Response> = None;
     let mut admission_refusal: Option<Response> = None;
@@ -15639,10 +15608,9 @@ fn do_unseal_password_scoped(
         let lid = lid_state::observe();
         let mut lid_scope = engine.with_lid_state(lid);
         let mut deliver = |engine: &irlume_auth::Engine, outcome: &irlume_auth::Outcome| {
-            let attempt = retry_attempt.borrow_mut().take();
-            if early.is_some() {
+            let Some(attempt) = retry_attempt.borrow_mut().take() else {
                 return;
-            }
+            };
             let mut completed = None;
             let response = unseal_reply(
                 engine,
@@ -15665,19 +15633,17 @@ fn do_unseal_password_scoped(
                 if let Err(response) =
                     admit_selected_credential(selected, user, service, sensor_policy)
                 {
+                    if let Some(attempt) = retry_attempt.borrow_mut().take() {
+                        if let Err(reason) = attempt.release_reservation() {
+                            jout_warn!(
+                                "irlumed: UnsealPassword: '{user}': failed to release pre-camera retry reservation ({reason})"
+                            );
+                        }
+                    }
                     admission_refusal = Some(*response);
                     return Err(irlume_common::Error::Policy(
                         "credential release refused before capture".into(),
                     ));
-                }
-                match reserve_unseal_retry_attempt(user, account_uid, &mut failure_lines(), t) {
-                    Ok(attempt) => *retry_attempt.borrow_mut() = Some(attempt),
-                    Err(response) => {
-                        admission_refusal = Some(*response);
-                        return Err(irlume_common::Error::Policy(
-                            "credential release refused by retry accounting".into(),
-                        ));
-                    }
                 }
             }
             Ok(())
@@ -15730,7 +15696,9 @@ fn do_unseal_password_scoped(
             return authentication_error(e, structured_errors);
         }
     };
-    let attempt = retry_attempt.into_inner();
+    let attempt = retry_attempt
+        .into_inner()
+        .expect("the retry reservation is consumed exactly once");
     unseal_reply(
         engine,
         &outcome,
@@ -15755,23 +15723,20 @@ fn unseal_reply(
     account_uid: Option<u32>,
     structured_errors: bool,
     window: irlume_auth::AuthenticationWindow,
-    retry_attempt: Option<retry_throttle::FaceAttempt>,
+    retry_attempt: retry_throttle::FaceAttempt,
     t: std::time::Instant,
     completion: &mut Option<FaceCompletion>,
 ) -> Response {
     bounded_face_response(
         outcome.granted,
         || engine.check_authentication_completion(window),
-        || finish_unseal_password(engine, user, outcome, structured_errors, t),
+        || finish_unseal_password(engine, user, account_uid, outcome, structured_errors, t),
         || {
             if outcome.granted {
-                let Some(attempt) = retry_attempt else {
-                    return Err(retry_throttle::UNAVAILABLE);
-                };
                 *completion = Some(FaceCompletion {
                     written: None,
                     face_publication: FacePublicationBoundary::for_user(user),
-                    attempt,
+                    attempt: retry_attempt,
                     window,
                     shared_unlock: None,
                     withheld_line: Some(WithheldLine {
@@ -15781,11 +15746,7 @@ fn unseal_reply(
                 });
                 Ok(())
             } else {
-                match retry_attempt {
-                    Some(attempt) => attempt.denied(outcome),
-                    None => retry_throttle::FaceAttempt::for_account(account_uid)
-                        .and_then(|attempt| attempt.denied(outcome)),
-                }
+                retry_attempt.denied(outcome)
             }
         },
         retry_unseal_refusal,
@@ -15799,6 +15760,7 @@ fn unseal_reply(
 fn finish_unseal_password(
     engine: &irlume_auth::Engine,
     user: &str,
+    account_uid: Option<u32>,
     outcome: &irlume_auth::Outcome,
     structured_errors: bool,
     t: std::time::Instant,
@@ -15849,6 +15811,7 @@ fn finish_unseal_password(
             Response::PasswordUnsealed {
                 kind: crate::users::core_to_wire_kind(unsealed.kind),
                 secret: irlume_common::SecretBytes::new(unsealed.secret.to_vec()),
+                uid: account_uid,
             }
         }
         // Face matched but keyring secret release failed (envelope load,
@@ -16445,6 +16408,7 @@ mod tests {
                     Response::PasswordUnsealed {
                         kind: irlume_common::KeyringSecretKind::LoginPassword,
                         secret: irlume_common::SecretBytes::new(b"synthetic-secret".to_vec()),
+                        uid: None,
                     }
                 },
                 || {
@@ -26577,14 +26541,16 @@ mod tests {
             &Response::PasswordUnsealed {
                 kind: irlume_common::KeyringSecretKind::LoginPassword,
                 secret: irlume_common::SecretBytes::new(b"hunter2".to_vec()),
+                uid: Some(1000),
             },
         )
         .unwrap();
         let mut line = String::new();
         BufReader::new(&theirs).read_line(&mut line).unwrap();
         match serde_json::from_str::<Response>(line.trim()).unwrap() {
-            Response::PasswordUnsealed { secret, .. } => {
-                assert_eq!(secret.expose(), b"hunter2")
+            Response::PasswordUnsealed { secret, uid, .. } => {
+                assert_eq!(secret.expose(), b"hunter2");
+                assert_eq!(uid, Some(1000));
             }
             other => panic!("expected PasswordUnsealed, got {other:?}"),
         }
@@ -34591,6 +34557,26 @@ mod tests {
         write_enrollment(&sb.dir, &enrollment_with(&user, &["Face Scan 1"]));
         plant_fake_envelope(&user);
         let retry_record = sb.dir.join("retry/0.json");
+        let assert_retry_state = |expected_count: u64, expected_strikes: u64, ctx: &str| {
+            let saved: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&retry_record).unwrap()).unwrap();
+            assert_eq!(
+                saved["budget"]["unsuccessful_requests"], expected_count,
+                "{ctx}: unsuccessful_requests drifted: {saved}"
+            );
+            assert_eq!(
+                saved["budget"]["pending"], false,
+                "{ctx}: pending reservation was not released: {saved}"
+            );
+            assert_eq!(
+                saved["strikes"], expected_strikes,
+                "{ctx}: strikes drifted: {saved}"
+            );
+            assert!(
+                saved["cooldown"].is_null(),
+                "{ctx}: cooldown must stay clear: {saved}"
+            );
+        };
 
         for (label, rgb, ir, expected_unseal_substr, expected_auth_cause) in [
             (
@@ -34637,10 +34623,7 @@ mod tests {
                         "{label} attempt {attempt}: automatic-camera UnsealPassword refusal must return UnsealUnavailable, got {other:?}"
                     ),
                 }
-                assert!(
-                    !retry_record.exists(),
-                    "{label} attempt {attempt}: UnsealPassword pre-camera refusal must not write retry budget or pending strike"
-                );
+                assert_retry_state(0, 0, &format!("{label} unseal attempt {attempt}"));
 
                 let auth = dispatch(
                     Request::Authenticate {
@@ -34672,12 +34655,120 @@ mod tests {
                         "{label} attempt {attempt}: automatic-camera Authenticate refusal must return policy AuthResult, got {other:?}"
                     ),
                 }
-                assert!(
-                    !retry_record.exists(),
-                    "{label} attempt {attempt}: Authenticate pre-camera refusal must not write retry budget or pending strike"
-                );
+                assert_retry_state(0, 0, &format!("{label} auth attempt {attempt}"));
             }
         }
+
+        // Prior retry history (unsuccessful requests + strikes) must be
+        // preserved intact across automatic-camera pre-camera refusals.
+        let prior_history = serde_json::json!({
+            "version": 2,
+            "uid": 0,
+            "account": user,
+            "strikes": 2,
+            "cooldown": null,
+            "budget": {
+                "unsuccessful_requests": 3,
+                "pending": false
+            }
+        });
+        std::fs::write(&retry_record, serde_json::to_vec(&prior_history).unwrap()).unwrap();
+        guarded.0.set_devices("/dev/irlume-auto-rgb-only", "");
+        assert!(matches!(
+            dispatch(
+                Request::UnsealPassword {
+                    user: user.clone(),
+                    service: Some("plasmalogin".into()),
+                    structured_errors: true,
+                },
+                &peer(0),
+                guarded.0,
+            ),
+            Response::UnsealUnavailable { .. }
+        ));
+        assert_retry_state(3, 2, "prior-history unseal");
+        assert!(matches!(
+            dispatch(
+                Request::Authenticate {
+                    guidance: false,
+                    extended_guidance: false,
+                    brightness_boost_opt_in: false,
+                    structured_errors: true,
+                    user: user.clone(),
+                    service: Some("plasmalogin".into()),
+                    intent_confirmation: None,
+                },
+                &peer(0),
+                guarded.0,
+            ),
+            Response::AuthResult {
+                granted: false,
+                refused_by_policy: true,
+                cause: Some(irlume_common::OutcomeCause::Policy),
+                ..
+            }
+        ));
+        assert_retry_state(3, 2, "prior-history auth");
+
+        // An already-throttled account on an automatic-camera host must be
+        // refused with LIMITED BEFORE engine/enrollment preparation runs: even
+        // with the enrollment removed, neither Authenticate nor UnsealPassword
+        // may reach `load_request_enrollment` or `admission`.
+        std::fs::remove_file(guarded.0.enrollment_store().primary_path(&user)).unwrap();
+        let exhausted = serde_json::json!({
+            "version": 2,
+            "uid": 0,
+            "account": user,
+            "strikes": 0,
+            "cooldown": null,
+            "budget": {
+                "unsuccessful_requests": 50,
+                "pending": false
+            }
+        });
+        std::fs::write(&retry_record, serde_json::to_vec(&exhausted).unwrap()).unwrap();
+        let throttled_auth = dispatch(
+            Request::Authenticate {
+                guidance: false,
+                extended_guidance: false,
+                brightness_boost_opt_in: false,
+                structured_errors: true,
+                user: user.clone(),
+                service: Some("plasmalogin".into()),
+                intent_confirmation: None,
+            },
+            &peer(0),
+            guarded.0,
+        );
+        assert!(
+            matches!(
+                throttled_auth,
+                Response::AuthResult {
+                    granted: false,
+                    refused_by_policy: true,
+                    cause: Some(irlume_common::OutcomeCause::RetryThrottled),
+                    ref reason,
+                    ..
+                } if reason == retry_throttle::LIMITED
+            ),
+            "already-throttled Authenticate on automatic host must fail before enrollment prep: {throttled_auth:?}"
+        );
+        let throttled_unseal = dispatch(
+            Request::UnsealPassword {
+                user: user.clone(),
+                service: Some("plasmalogin".into()),
+                structured_errors: true,
+            },
+            &peer(0),
+            guarded.0,
+        );
+        assert!(
+            matches!(
+                throttled_unseal,
+                Response::Error(ref reason) if reason == retry_throttle::LIMITED
+            ),
+            "already-throttled UnsealPassword on automatic host must fail before enrollment prep: {throttled_unseal:?}"
+        );
     }
 
     #[test]

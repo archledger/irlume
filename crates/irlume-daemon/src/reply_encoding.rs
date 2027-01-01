@@ -275,10 +275,13 @@ mod tests {
             irlume_common::KeyringSecretKind::GnomeKeyringToken,
         ] {
             for bytes in byte_payloads() {
-                assert_existing_wire(&Response::PasswordUnsealed {
-                    secret: irlume_common::SecretBytes::new(bytes),
-                    kind,
-                });
+                for uid in [None, Some(1000)] {
+                    assert_existing_wire(&Response::PasswordUnsealed {
+                        secret: irlume_common::SecretBytes::new(bytes.clone()),
+                        kind,
+                        uid,
+                    });
+                }
             }
         }
         for minted in [false, true] {

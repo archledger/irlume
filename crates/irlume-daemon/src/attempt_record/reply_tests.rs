@@ -66,6 +66,7 @@ impl ReplyState {
             crate::Response::PasswordUnsealed {
                 secret: irlume_common::SecretBytes::new(b"synthetic dropped reply".to_vec()),
                 kind: irlume_common::KeyringSecretKind::LoginPassword,
+                uid: None,
             }
         } else {
             crate::Response::AuthResult {

@@ -366,6 +366,7 @@ fn prepared_secret_output_never_reallocates() {
         Response::PasswordUnsealed {
             secret: SecretBytes::new(vec![255; 4096]),
             kind: KeyringSecretKind::LoginPassword,
+            uid: Some(1000),
         },
         Response::TokenSealed {
             token: SecretBytes::new(vec![255; 4096]),

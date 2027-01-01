@@ -141,8 +141,7 @@ mod credentials {
                             &user,
                             VerifyReplyInputs {
                                 structured_errors: false,
-                                account_uid: None,
-                                retry_attempt: Some(retry_attempt),
+                                retry_attempt,
                                 shared_unlock: None,
                                 window,
                                 convenience: false,
@@ -159,7 +158,7 @@ mod credentials {
                             None,
                             false,
                             window,
-                            Some(retry_attempt),
+                            retry_attempt,
                             started,
                             &mut completion,
                         ),
@@ -290,7 +289,7 @@ mod credentials {
     }
 
     pub(super) fn assert_credential(response: &Response, expected: &irlume_common::SecretBytes) {
-        let Response::PasswordUnsealed { kind, secret } = response else {
+        let Response::PasswordUnsealed { kind, secret, .. } = response else {
             panic!("expected one actually unsealed credential response");
         };
         assert_eq!(*kind, irlume_common::KeyringSecretKind::LoginPassword);

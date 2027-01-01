@@ -633,6 +633,25 @@ impl FaceAttempt {
         self.store.commit(&dir, &record, self.writer)
     }
 
+    /// Undo only this attempt's pending reservation when a pre-camera route or
+    /// policy gate refuses the request after preparation started. Preserves
+    /// all prior unsuccessful counts, strikes, and cooldown state.
+    pub(crate) fn release_reservation(self) -> Result<(), &'static str> {
+        self.release_reservation_inner().map_err(|_| UNAVAILABLE)
+    }
+
+    fn release_reservation_inner(&self) -> io::Result<()> {
+        let dir = self.store.lock()?;
+        let mut record = self.store.read(&dir, &self.account)?;
+        let budget = record.budget.as_mut().ok_or_else(invalid)?;
+        if !budget.pending || budget.unsuccessful_requests == 0 {
+            return Err(invalid());
+        }
+        budget.pending = false;
+        budget.unsuccessful_requests -= 1;
+        self.store.commit(&dir, &record, self.writer)
+    }
+
     /// Called only after the daemon admitted and wrote the complete grant.
     pub(crate) fn delivered(self) -> Result<(), &'static str> {
         let reset = || -> io::Result<()> {

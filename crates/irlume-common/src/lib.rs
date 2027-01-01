@@ -2992,6 +2992,12 @@ pub enum Response {
         /// ever sealed login passwords, so the default is correct for it.
         #[serde(default)]
         kind: KeyringSecretKind,
+        /// Daemon-resolved numeric UID for the account whose secret was
+        /// unsealed. Absent from older daemons (and omitted when unknown) so
+        /// `pam_irlume` can check logind session files directly by UID without
+        /// calling NSS inside the PAM thread.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uid: Option<u32>,
     },
     /// Whether a sealed password exists (`HasSealedPassword`).
     HasPassword(bool),
@@ -7457,5 +7463,64 @@ mod live_status_request_tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn password_unsealed_wire_compat_with_and_without_uid() {
+        use crate::{KeyringSecretKind, Response, SecretBytes};
+
+        // Older daemon omits `uid` (and even `kind`): new client decodes with
+        // `uid: None` and default `LoginPassword`.
+        let legacy_json = r#"{"PasswordUnsealed":{"secret":[104,105]}}"#;
+        match serde_json::from_str::<Response>(legacy_json).unwrap() {
+            Response::PasswordUnsealed { secret, kind, uid } => {
+                assert_eq!(secret.expose(), b"hi");
+                assert_eq!(kind, KeyringSecretKind::LoginPassword);
+                assert_eq!(uid, None);
+            }
+            other => panic!("expected PasswordUnsealed, got {other:?}"),
+        }
+
+        // `uid: None` stays absent on the wire.
+        let without_uid = serde_json::to_string(&Response::PasswordUnsealed {
+            secret: SecretBytes::new(b"hi".to_vec()),
+            kind: KeyringSecretKind::LoginPassword,
+            uid: None,
+        })
+        .unwrap();
+        assert!(
+            !without_uid.contains("\"uid\""),
+            "None uid must be omitted from the wire: {without_uid}"
+        );
+
+        // `uid: Some(1000)` round-trips for new clients and is ignored by an
+        // older client whose `PasswordUnsealed` variant predates `uid`.
+        let with_uid = serde_json::to_string(&Response::PasswordUnsealed {
+            secret: SecretBytes::new(b"hi".to_vec()),
+            kind: KeyringSecretKind::LoginPassword,
+            uid: Some(1000),
+        })
+        .unwrap();
+        match serde_json::from_str::<Response>(&with_uid).unwrap() {
+            Response::PasswordUnsealed { secret, kind, uid } => {
+                assert_eq!(secret.expose(), b"hi");
+                assert_eq!(kind, KeyringSecretKind::LoginPassword);
+                assert_eq!(uid, Some(1000));
+            }
+            other => panic!("expected PasswordUnsealed with uid, got {other:?}"),
+        }
+
+        #[derive(serde::Deserialize)]
+        enum LegacyResponse {
+            PasswordUnsealed {
+                secret: SecretBytes,
+                #[serde(default)]
+                kind: KeyringSecretKind,
+            },
+        }
+        let LegacyResponse::PasswordUnsealed { secret, kind } =
+            serde_json::from_str::<LegacyResponse>(&with_uid).unwrap();
+        assert_eq!(secret.expose(), b"hi");
+        assert_eq!(kind, KeyringSecretKind::LoginPassword);
     }
 }

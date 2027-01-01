@@ -1085,11 +1085,20 @@ impl Authentication for IrlumePam {
                     // verified face into a password prompt; those kinds unlock
                     // through their own channels (the ksecretd pipe, the
                     // session helper) after this SUCCESS ends the auth phase.
-                    if kr
-                        && delivered == Released::AuthtokSet
-                        && !irlume_common::platform::user_has_live_session(&user)
-                    {
-                        return PamError::IGNORE;
+                    if kr {
+                        if let Released::AuthtokSet(uid) = delivered {
+                            // Prefer the daemon-resolved UID so the PAM thread
+                            // reads logind session files directly with zero NSS
+                            // calls; fall back to `user_has_live_session(&user)`
+                            // only for older daemons that omit `uid`.
+                            let warm = uid.map_or_else(
+                                || irlume_common::platform::user_has_live_session(&user),
+                                irlume_common::platform::user_has_live_session_for_uid,
+                            );
+                            if !warm {
+                                return PamError::IGNORE;
+                            }
+                        }
                     }
                     PamError::SUCCESS
                 },
@@ -1278,7 +1287,7 @@ fn deliver_keyring_secret(
                 have_password,
                 auth_phase: false,
             }) {
-                Ok(Response::PasswordUnsealed { secret, kind }) => (secret, kind),
+                Ok(Response::PasswordUnsealed { secret, kind, .. }) => (secret, kind),
                 // Not needed, an error, or a reply shape this hook cannot
                 // act on: the vendor password path keeps whatever it had.
                 _ => return,
@@ -1835,8 +1844,8 @@ fn try_unseal(
         },
         deadline,
     ) {
-        Ok(Response::PasswordUnsealed { secret, kind }) => {
-            UnsealAttempt::Delivered(release_secret(pamh, user, &secret, kind, defer_wallet))
+        Ok(Response::PasswordUnsealed { secret, kind, uid }) => {
+            UnsealAttempt::Delivered(release_secret(pamh, user, &secret, kind, uid, defer_wallet))
         }
         Ok(Response::UnsealUnavailable { .. }) => UnsealAttempt::Unavailable,
         Ok(Response::UnsealDenied {
@@ -1870,7 +1879,7 @@ fn try_unseal(
 /// someone states which of the two it is.
 fn code_for(delivered: Released) -> PamError {
     match delivered {
-        Released::AuthtokSet
+        Released::AuthtokSet(_)
         | Released::WalletStarted
         | Released::WalletStashed
         | Released::TokenStashed => PamError::SUCCESS,
@@ -1883,8 +1892,9 @@ fn code_for(delivered: Released) -> PamError {
 /// authenticate with, so only it may continue the stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Released {
-    /// The login password is in `PAM_AUTHTOK`.
-    AuthtokSet,
+    /// The login password is in `PAM_AUTHTOK`, carrying the daemon-resolved
+    /// numeric UID when the daemon supplied one.
+    AuthtokSet(Option<u32>),
     /// The KDE wallet daemon was started with the wallet key.
     WalletStarted,
     /// A KDE wallet key was stashed for this login's reseal session hook.
@@ -1908,6 +1918,7 @@ fn release_secret(
     user: &str,
     secret: &irlume_common::SecretBytes,
     kind: irlume_common::KeyringSecretKind,
+    uid: Option<u32>,
     defer_wallet: bool,
 ) -> Released {
     use irlume_common::KeyringSecretKind as K;
@@ -1922,7 +1933,7 @@ fn release_secret(
                 return Released::Failed;
             };
             if pamh.ctx.borrow_mut().set_token(&tok).is_ok() {
-                Released::AuthtokSet
+                Released::AuthtokSet(uid)
             } else {
                 Released::Failed
             }
@@ -2640,7 +2651,8 @@ mod tests {
     fn only_a_real_delivery_continues_the_stack() {
         use super::{code_for, Released};
         for delivered in [
-            Released::AuthtokSet,
+            Released::AuthtokSet(None),
+            Released::AuthtokSet(Some(1000)),
             Released::WalletStarted,
             Released::WalletStashed,
             Released::TokenStashed,
@@ -2865,9 +2877,9 @@ mod tests {
                     gap,
                     || t0,
                     |_| slept = true,
-                    |_| (PamError::SUCCESS, Released::AuthtokSet, false),
+                    |_| (PamError::SUCCESS, Released::AuthtokSet(Some(1000)), false),
                     |delivered| {
-                        assert_eq!(delivered, Released::AuthtokSet);
+                        assert_eq!(delivered, Released::AuthtokSet(Some(1000)));
                         PamError::SUCCESS
                     },
                 ),

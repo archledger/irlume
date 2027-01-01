@@ -216,7 +216,7 @@ fn detection_home() -> Option<PathBuf> {
 ///
 /// When running as root, resolves `getent` strictly from fixed system prefixes
 /// via [`SystemCommand::Getent`], never through `PATH`.
-pub(crate) fn passwd_home(user: &str) -> Option<PathBuf> {
+fn passwd_home(user: &str) -> Option<PathBuf> {
     let mut cmd = if crate::is_root() {
         SystemCommand::Getent.command().ok()?
     } else {

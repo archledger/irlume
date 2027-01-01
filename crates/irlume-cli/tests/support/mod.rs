@@ -311,6 +311,7 @@ fn rebuild_parent(
     parent: &Path,
     missing: &[&str],
     later: &[PathBuf],
+    file_destinations: &[PathBuf],
 ) {
     assert!(parent != Path::new("/"), "a destination below a directory");
     let below_root = parent.strip_prefix("/").expect("an absolute destination");
@@ -325,18 +326,22 @@ fn rebuild_parent(
     let built = root.join("namespace-parents").join(below_root);
     let _ = std::fs::remove_dir_all(&built);
     std::fs::create_dir_all(&built).expect("create the rebuilt parent");
-    let mut real_dirs: Vec<std::ffi::OsString> = missing
-        .iter()
-        .map(|destination| {
-            Path::new(destination)
-                .file_name()
-                .expect("a named destination")
-                .to_owned()
-        })
-        .collect();
+    let mut real_entries: Vec<std::ffi::OsString> = Vec::new();
+    for destination in missing {
+        let name = Path::new(destination)
+            .file_name()
+            .expect("a named destination")
+            .to_owned();
+        if !real_entries.contains(&name) {
+            real_entries.push(name);
+        }
+    }
     for mount in later {
         if mount.parent() == Some(parent) {
-            real_dirs.push(mount.file_name().expect("a named mount").to_owned());
+            let name = mount.file_name().expect("a named mount").to_owned();
+            if !real_entries.contains(&name) {
+                real_entries.push(name);
+            }
         }
     }
     let entries = match std::fs::read_dir(parent) {
@@ -364,15 +369,20 @@ fn rebuild_parent(
     for entry in entries.into_iter().flatten() {
         let entry = entry.expect("a directory entry");
         let name = entry.file_name();
-        if !real_dirs.contains(&name) {
+        if !real_entries.contains(&name) {
             let target =
                 std::fs::read_link(entry.path()).unwrap_or_else(|_| relative_view.join(&name));
             std::os::unix::fs::symlink(target, built.join(&name))
                 .expect("link a host entry into the rebuilt parent");
         }
     }
-    for name in &real_dirs {
-        std::fs::create_dir_all(built.join(name)).expect("create a mount point");
+    for name in &real_entries {
+        let mount_target = parent.join(name);
+        if file_destinations.iter().any(|p| p == &mount_target) {
+            std::fs::File::create(built.join(name)).expect("create a file mount point");
+        } else {
+            std::fs::create_dir_all(built.join(name)).expect("create a mount point");
+        }
     }
     command.args([
         "--ro-bind",
@@ -454,9 +464,13 @@ fn namespace_command(
     // bind below that parent. Those parents go first, then hidden tmpfs
     // layers, then all explicit binds so a caller's bind onto or inside a
     // hidden directory always lands on top.
-    let (missing, present): (Vec<_>, Vec<_>) = binds
-        .iter()
-        .partition(|(_, destination)| !Path::new(destination).is_dir());
+    let (missing, present): (Vec<_>, Vec<_>) = binds.iter().partition(|(source, destination)| {
+        if source.is_file() {
+            !Path::new(destination).is_file()
+        } else {
+            !Path::new(destination).is_dir()
+        }
+    });
     // Same canonical spelling rule as the tool prefixes below; a directory the
     // host lacks is already absent under the read-only root. Installed host
     // irlume directories and unreadable account homes (whose owners sit outside
@@ -531,11 +545,23 @@ fn namespace_command(
         .chain(masked.iter().cloned())
         .chain(parents.iter().map(|(parent, _)| parent.clone()))
         .collect();
+    let file_destinations: Vec<PathBuf> = binds
+        .iter()
+        .filter(|(source, _)| source.is_file())
+        .map(|(_, destination)| PathBuf::from(destination))
+        .collect();
     if !parents.is_empty() {
         command.args(["--ro-bind", "/", HOST_VIEW]);
     }
     for (parent, names) in &parents {
-        rebuild_parent(&mut command, root, parent, names, &later);
+        rebuild_parent(
+            &mut command,
+            root,
+            parent,
+            names,
+            &later,
+            &file_destinations,
+        );
     }
     for dir in &hidden {
         command.args(["--tmpfs", dir.to_str().unwrap()]);
@@ -950,6 +976,7 @@ mod parent_tests {
                 parent,
                 &[destination.to_str().unwrap()],
                 &[],
+                &[],
             );
             self.0
                 .join("namespace-parents")
@@ -974,6 +1001,37 @@ mod parent_tests {
         let built = fixture.build(&fixture.0.join("absent/deeper"));
         assert!(built.join("child").is_dir());
         assert!(!built.join("child").is_symlink());
+    }
+
+    #[test]
+    fn rebuild_parent_creates_file_mount_points_for_file_binds() {
+        let fixture = Fixture::new();
+        let parent = fixture.0.join("etc-like");
+        std::fs::create_dir(&parent).unwrap();
+        let missing_dir = parent.join("pam.d");
+        let missing_file = parent.join("custom.conf");
+        let present_file = parent.join("passwd");
+        std::fs::write(&present_file, "root:x:0:0::/root:/bin/sh\n").unwrap();
+
+        rebuild_parent(
+            &mut Command::new("/usr/bin/bwrap"),
+            &fixture.0,
+            &parent,
+            &[
+                missing_dir.to_str().unwrap(),
+                missing_file.to_str().unwrap(),
+            ],
+            std::slice::from_ref(&present_file),
+            &[missing_file.clone(), present_file.clone()],
+        );
+        let built = fixture
+            .0
+            .join("namespace-parents")
+            .join(parent.strip_prefix("/").unwrap());
+        assert!(built.join("pam.d").is_dir());
+        assert!(built.join("custom.conf").is_file());
+        assert!(built.join("passwd").is_file());
+        assert!(!built.join("passwd").is_symlink());
     }
 
     #[test]

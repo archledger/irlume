@@ -171,6 +171,7 @@ fn c6_overview_hero_tiles_click_navigation_reflow_and_states() {
         ("sudo".into(), true, false),
     ];
     app.keyring_armed = Some(true);
+    app.keyring_kind = Some(irlume_common::KeyringSecretKind::LoginPassword);
     app.keyring_policy = Some("pcrlock NV 0x1a2b (Tier 2)".into());
     app.repair = vec![
         check_row("Daemon", Sev::Ok, Fix::None),

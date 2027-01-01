@@ -863,16 +863,20 @@ inspect_greeter_markers() {
 }
 
 render_greeter() {
-    local source_file="$1" marker="$2" out_file="$3" with_hash="${4:-0}"
+    local source_file="$1" marker="$2" out_file="$3" with_hash="${4:-0}" legacy="${5:-0}"
     local body_file="" body_sha=""
     make_staged_file body_file
-    awk -v service="$(basename "$PAM_GREETER")" '
+    awk -v service="$(basename "$PAM_GREETER")" -v legacy="$legacy" '
         /^-?auth[[:space:]]/ && !bdone {
             print "auth        optional      pam_irlume.so begin reseal service=" service
             bdone=1
         }
         /^auth[[:space:]]+substack[[:space:]]+password-auth/ && !adone {
-            print "auth     [success=1 default=ignore]   pam_irlume.so unseal defer_wallet"
+            if (legacy == 1) {
+                print "auth     [success=1 default=ignore]   pam_irlume.so unseal defer_wallet"
+            } else {
+                print "auth     [success=1 default=ignore]   pam_irlume.so unseal ondemand defer_wallet"
+            }
             print                                              # the substack password-auth line
             # Landing target for the success=1 jump. A numeric jump does NOT
             # itself authenticate; without an explicit success here the face
@@ -880,8 +884,13 @@ render_greeter() {
             # IGNORE, postlogin has no auth lines) and PAM defaults to
             # PAM_PERM_DENIED. optional pam_permit supplies that success and
             # is safe: it cannot override a prior password FAILURE (which sets
-            # a negative impression first).
-            print "auth        optional      pam_permit.so"
+            # a negative impression first). Tagged with `# irlume-landing` so
+            # `irlume login disable` / `uninstall` strips our landing cleanly.
+            if (legacy == 1) {
+                print "auth        optional      pam_permit.so"
+            } else {
+                print "auth        optional      pam_permit.so   # irlume-landing"
+            }
             # STASH half of the self-heal: copies PAM_AUTHTOK into PAM data for
             # the session line below. Pure read, no TPM write, no daemon call,
             # so running it after a FAILED password attempt is harmless.
@@ -981,6 +990,7 @@ if [[ "$ACTION" == "revert" ]]; then
     inspect_greeter_markers "$PAM_GREETER"
 
     expected_greeter=""
+    expected_greeter_legacy=""
     expected_lock=""
     expected_lock_legacy=""
     live_body=""
@@ -993,8 +1003,10 @@ if [[ "$ACTION" == "revert" ]]; then
             exit 1
         else
             make_staged_file expected_greeter
-            render_greeter "$GREETER_BACKUP" "$MARKER_BACKUP" "$expected_greeter" 0
-            if ! cmp -s "$expected_greeter" "$PAM_GREETER"; then
+            make_staged_file expected_greeter_legacy
+            render_greeter "$GREETER_BACKUP" "$MARKER_BACKUP" "$expected_greeter" 0 0
+            render_greeter "$GREETER_BACKUP" "$MARKER_BACKUP" "$expected_greeter_legacy" 0 1
+            if ! cmp -s "$expected_greeter" "$PAM_GREETER" && ! cmp -s "$expected_greeter_legacy" "$PAM_GREETER"; then
                 echo "ERROR: $PAM_GREETER drifted after deploy; refusing to overwrite administrator edits with $GREETER_BACKUP." >&2
                 exit 1
             fi
@@ -1019,8 +1031,10 @@ if [[ "$ACTION" == "revert" ]]; then
             fi
         else
             make_staged_file expected_greeter
-            render_greeter "$VENDOR_GREETER" "$MARKER_VENDOR" "$expected_greeter" 0
-            if ! cmp -s "$expected_greeter" "$PAM_GREETER"; then
+            make_staged_file expected_greeter_legacy
+            render_greeter "$VENDOR_GREETER" "$MARKER_VENDOR" "$expected_greeter" 0 0
+            render_greeter "$VENDOR_GREETER" "$MARKER_VENDOR" "$expected_greeter_legacy" 0 1
+            if ! cmp -s "$expected_greeter" "$PAM_GREETER" && ! cmp -s "$expected_greeter_legacy" "$PAM_GREETER"; then
                 echo "ERROR: $PAM_GREETER drifted from vendor-generated wiring; refusing to delete $PAM_GREETER." >&2
                 exit 1
             fi

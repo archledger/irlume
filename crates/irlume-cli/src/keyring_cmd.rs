@@ -294,16 +294,12 @@ pub(crate) fn keyring_metadata_with(
         user: user.to_string(),
     });
     match &reply {
-        Ok(irlume_common::Response::Error(msg))
-            if msg == "bad request" || msg == "no such request" =>
-        {
-            (
-                ask(&irlume_common::Request::KeyringInfo {
-                    user: user.to_string(),
-                }),
-                false,
-            )
-        }
+        Ok(irlume_common::Response::Error(msg)) if is_legacy_unknown_request(msg) => (
+            ask(&irlume_common::Request::KeyringInfo {
+                user: user.to_string(),
+            }),
+            false,
+        ),
         _ => (reply, true),
     }
 }
@@ -380,6 +376,12 @@ pub(crate) fn seal_storage_advice(user: &str) -> Option<seal_storage::SealAdvice
         pcrlock_seals: irlume_core::tpm::pcrlock_for_sealing().is_some(),
     };
     seal_storage::state_dir_guidance(&sealed)
+}
+
+/// Whether a daemon error message is an exact legacy unknown-request refusal
+/// from an older `irlumed` that predates a newer request variant.
+pub(crate) fn is_legacy_unknown_request(message: &str) -> bool {
+    matches!(message, "bad request" | "no such request")
 }
 
 /// Human-readable label for a sealed keyring secret kind.
@@ -489,9 +491,15 @@ fn format_armed_keyring_status(
             lines.push(drift_remedy.into());
         }
         Some(false) => {
-            lines.push(format!(
-                "[keyring] '{user}': ARMED \u{2705} ({kind_label}{tier}; PCRs match seal)"
-            ));
+            if kind.is_some() {
+                lines.push(format!(
+                    "[keyring] '{user}': ARMED \u{2705} ({kind_label}{tier}; PCRs match seal)"
+                ));
+            } else {
+                lines.push(format!(
+                    "[keyring] '{user}': ARMED ({kind_label}{tier}; PCRs match seal)"
+                ));
+            }
         }
         None => {
             lines.push(format!(
@@ -780,9 +788,9 @@ pub(crate) fn keyring(sub: Option<&str>, args: &[String]) -> std::process::ExitC
 }
 
 /// Query `irlume keyring status`, falling back once to `HasSealedPassword` ONLY
-/// on an exact legacy `Response::Error("bad request")` while keeping secret
-/// kind and PCR drift explicitly unverified. Never masks refusals, timeouts, or
-/// store errors from current daemons.
+/// on an exact legacy `"bad request"` / `"no such request"` reply while keeping
+/// secret kind and PCR drift explicitly unverified. Never masks refusals,
+/// timeouts, or store errors from current daemons.
 fn query_keyring_status_with(
     user: &str,
     mut send: impl FnMut(&irlume_common::Request) -> Result<irlume_common::Response, String>,
@@ -791,7 +799,7 @@ fn query_keyring_status_with(
     let reply = match send(&Request::KeyringInfo {
         user: user.to_string(),
     }) {
-        Ok(Response::Error(ref message)) if message == "bad request" => {
+        Ok(Response::Error(ref message)) if is_legacy_unknown_request(message) => {
             send(&Request::HasSealedPassword {
                 user: user.to_string(),
             })
@@ -886,15 +894,21 @@ mod keyring_status_tests {
                 }
             }
 
-            // 2. Drift checked and clear: checkmark and explicit match notice.
+            // 2. Drift checked and clear: green checkmark only when secret kind is identified.
             let clean =
                 format_armed_keyring_status("alice", Some("Tier 2"), Some(false), kind).join("\n");
             assert!(
-                clean.contains("ARMED \u{2705}")
-                    && clean.contains("PCRs match seal")
-                    && !clean.contains("PCR DRIFT"),
+                clean.contains("PCRs match seal") && !clean.contains("PCR DRIFT"),
                 "kind={kind:?}: {clean}"
             );
+            if kind.is_some() {
+                assert!(clean.contains("ARMED \u{2705}"), "kind={kind:?}: {clean}");
+            } else {
+                assert!(
+                    clean.contains("ARMED (kind unknown") && !clean.contains('\u{2705}'),
+                    "unknown kind must not print an unqualified green checkmark: {clean}"
+                );
+            }
 
             // 3. Drift unverified: no green checkmark, explicitly says unverified.
             let unverified = format_armed_keyring_status("alice", None, None, kind).join("\n");
@@ -987,35 +1001,37 @@ mod keyring_status_tests {
 
     #[test]
     fn keyring_status_falls_back_once_only_on_exact_legacy_bad_request() {
-        for armed in [true, false] {
-            let mut calls = Vec::new();
-            let (lines, is_token) = query_keyring_status_with("alice", |req| {
-                calls.push(match req {
-                    Request::KeyringInfo { .. } => "KeyringInfo",
-                    Request::HasSealedPassword { .. } => "HasSealedPassword",
-                    _ => "other",
-                });
-                match req {
-                    Request::KeyringInfo { .. } => Ok(Response::Error("bad request".into())),
-                    Request::HasSealedPassword { user } => {
-                        assert_eq!(user, "alice");
-                        Ok(Response::HasPassword(armed))
+        for legacy_err in ["bad request", "no such request"] {
+            for armed in [true, false] {
+                let mut calls = Vec::new();
+                let (lines, is_token) = query_keyring_status_with("alice", |req| {
+                    calls.push(match req {
+                        Request::KeyringInfo { .. } => "KeyringInfo",
+                        Request::HasSealedPassword { .. } => "HasSealedPassword",
+                        _ => "other",
+                    });
+                    match req {
+                        Request::KeyringInfo { .. } => Ok(Response::Error(legacy_err.into())),
+                        Request::HasSealedPassword { user } => {
+                            assert_eq!(user, "alice");
+                            Ok(Response::HasPassword(armed))
+                        }
+                        _ => unreachable!(),
                     }
-                    _ => unreachable!(),
+                })
+                .expect("legacy fallback succeeds");
+                assert_eq!(calls, vec!["KeyringInfo", "HasSealedPassword"]);
+                assert!(!is_token);
+                let joined = lines.join("\n");
+                if armed {
+                    assert!(
+                        joined.contains("ARMED (kind and PCR drift unverified)")
+                            && !joined.contains('\u{2705}'),
+                        "{legacy_err}: {joined}"
+                    );
+                } else {
+                    assert!(joined.contains("not armed"), "{legacy_err}: {joined}");
                 }
-            })
-            .expect("legacy fallback succeeds");
-            assert_eq!(calls, vec!["KeyringInfo", "HasSealedPassword"]);
-            assert!(!is_token);
-            let joined = lines.join("\n");
-            if armed {
-                assert!(
-                    joined.contains("ARMED (kind and PCR drift unverified)")
-                        && !joined.contains('\u{2705}'),
-                    "{joined}"
-                );
-            } else {
-                assert!(joined.contains("not armed"), "{joined}");
             }
         }
 

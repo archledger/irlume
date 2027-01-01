@@ -226,7 +226,9 @@ fn overview_leads_with_the_surface_camera_name_and_plain_cause() {
         .position(|row| row.contains("Irlume needs attention") || row.contains("Checking"))
         .expect("headline");
     assert!((2..=3).contains(&headline), "{rows:#?}");
-    assert!(rows.iter().any(|row| row.contains("Faces") || row.contains("Health & Help")));
+    assert!(rows
+        .iter()
+        .any(|row| row.contains("Faces") || row.contains("Health & Help")));
     assert_no_matcher_vocabulary(&rows);
 }
 
@@ -512,7 +514,9 @@ fn long_overview_lines_end_in_an_ellipsis_and_rows_stay_clickable() {
                 && rect.y > 2)
                 .then_some(*rect)
         })
-        .expect("the recommended action is clickable on its exact chip+label rect in the Hero Card");
+        .expect(
+            "the recommended action is clickable on its exact chip+label rect in the Hero Card",
+        );
     assert!(screen[usize::from(chip.y)].contains(action), "{text}");
     assert!(
         chip.right() < 116,
@@ -1144,6 +1148,7 @@ fn light_polls_request_metadata_and_only_cheap_compatibility_fallback() {
                         drifted: None,
                         kind: Some(irlume_common::KeyringSecretKind::LoginPassword),
                     },
+                    Request::KeyringMetadata { .. } => Response::Error("bad request".into()),
                     Request::HasSealedPassword { .. } => Response::HasPassword(true),
                     _ => Response::Error("unsupported".into()),
                 };

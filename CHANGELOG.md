@@ -182,6 +182,24 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden TUI wallet/TPM observations, CLI `reseal`/`keyring status`/`recovery status`,
+  shared CLI/TUI keyring helpers, and the Fedora Plasma keyring deploy script:
+  restrict TUI `LightState::gather` `HasSealedPassword` fallback to exact legacy
+  `"bad request"` / `"no such request"` replies and render armed `kind: None`
+  envelopes with warning styling instead of green armed labels or blaming daemon
+  age alone; keep TUI `tpm_presence()` at `Unknown` rather than `Absent` when no
+  local `/dev/tpm*` node exists and daemon `RecoveryStatus` is unavailable;
+  include `ondemand` and `# irlume-landing` in `scripts/deploy-keyring-unlock.sh`'s
+  rendered `plasmalogin` PAM stack while keeping legacy revert compatibility;
+  drop the redundant `HasSealedPassword` pre-probe in `irlume reseal` so
+  authorization and NSS errors surface directly instead of `daemon unreachable`,
+  and switch `reseal` to `prompt_login_password_for_reseal()` so terminal read I/O
+  errors exit `1` while input errors exit `2`; deduplicate `keyring_metadata_with`,
+  `secrets::provider_name`, and in-process `nixos::home_for_name` across
+  `seal_storage`, `tui/observations`, and `gkr_session`; suppress the green
+  checkmark in `irlume keyring status` when `kind` is `None`; and format
+  `Response::Error` cleanly in `irlume recovery status`.
+
 - Harden camera measurement validation, batch deadlines, rate gating, census
   probing, qualification caching, profile loading, multi-camera helpers,
   legacy trace FourCC compatibility, and grouped/identify auth paths: fail

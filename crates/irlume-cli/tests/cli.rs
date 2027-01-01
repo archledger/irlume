@@ -120,18 +120,23 @@ impl Sandbox {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// A real passwd home with no keyring, so arms in unrelated CLI tests
-    /// select the login-password path on hosts without a login manager too.
-    fn fake_tester_home_without_keyring(&self) {
-        let home = self.path("home");
-        std::fs::create_dir_all(&home).unwrap();
-        self.fake_tool(
-            "getent",
-            &format!(
-                "[ \"$*\" = \"passwd -- tester\" ] || exit 2\nprintf '%s\\n' 'tester:x:4242:4242::{}:/bin/sh'",
-                home.display()
-            ),
-        );
+    /// Build a synthetic `/etc/passwd` that appends a `tester` entry pointing
+    /// at `home`, for `bwrap` integration tests where in-process `getpwnam_r`
+    /// resolves `tester` without invoking `getent`.
+    fn fake_passwd_for_tester(&self, home: &std::path::Path) -> PathBuf {
+        std::fs::create_dir_all(home).unwrap();
+        let existing = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+        let mut passwd = String::with_capacity(existing.len() + 64);
+        for line in existing.lines() {
+            if !line.starts_with("tester:") {
+                passwd.push_str(line);
+                passwd.push('\n');
+            }
+        }
+        passwd.push_str(&format!("tester:x:4242:4242::{}:/bin/sh\n", home.display()));
+        let path = self.path("etc-passwd");
+        std::fs::write(&path, passwd).unwrap();
+        path
     }
 
     /// A Command for the irlume binary, isolated from the host system.
@@ -1381,7 +1386,6 @@ fn enrollment_approval_notice_is_only_shown_to_non_root_callers() {
 #[test]
 fn keyring_usage_and_daemon_failures() {
     let sb = Sandbox::new("keyring");
-    sb.fake_tester_home_without_keyring();
     let (code, _, err) = run(&mut sb.cmd(&["keyring"]));
     assert_eq!(code, 2);
     assert!(
@@ -1390,21 +1394,18 @@ fn keyring_usage_and_daemon_failures() {
     );
 
     // Piped empty stdin: the arm aborts before any request is built.
-    let (code, _, err) = run_stdin(
-        &mut sb.cmd_with_fakes(&["keyring", "arm", "--user", "tester"]),
-        "",
-    );
+    let (code, _, err) = run_stdin(&mut sb.cmd(&["keyring", "arm", "--user", "nobody"]), "");
     assert_eq!(code, 2);
     assert!(err.contains("empty password; aborted"), "{err}");
 
     // A piped password reaches the (dead) socket and reports the failure.
     let (code, out, err) = run_stdin(
-        &mut sb.cmd_with_fakes(&["keyring", "arm", "--user", "tester"]),
+        &mut sb.cmd(&["keyring", "arm", "--user", "nobody"]),
         "sekrit\n",
     );
     assert_eq!(code, 1);
     assert!(
-        out.contains("Arming face-driven keyring unlock for 'tester'"),
+        out.contains("Arming face-driven keyring unlock for 'nobody'"),
         "{out}"
     );
     assert!(
@@ -1516,7 +1517,11 @@ fn reseal_requires_a_reachable_daemon() {
     let sb = Sandbox::new("reseal");
     let (code, _, err) = run(&mut sb.cmd(&["reseal", "--user", "tester"]));
     assert_eq!(code, 1);
-    assert!(err.contains("[reseal] daemon unreachable"), "{err}");
+    assert!(
+        err.contains("[reseal] failed to inspect armed secret:")
+            && err.contains("irlumed is not running"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -3366,7 +3371,6 @@ fn wallet_forget_stale_non_token_snapshot_cannot_bypass_daemon_refusal() {
 #[test]
 fn keyring_success_paths_with_a_live_daemon() {
     let sb = Sandbox::new("keyringok");
-    sb.fake_tester_home_without_keyring();
     let log = serve(&sock(&sb), |req| match req {
         Request::SealPassword { .. } => Response::PasswordSealed,
         Request::HasSealedPassword { .. } => Response::HasPassword(true),
@@ -3384,7 +3388,7 @@ fn keyring_success_paths_with_a_live_daemon() {
     });
 
     let (code, out, _) = run_stdin(
-        &mut sb.cmd_with_fakes(&["keyring", "arm", "--user", "tester"]),
+        &mut sb.cmd(&["keyring", "arm", "--user", "nobody"]),
         "hunter2\n",
     );
     assert_eq!(code, 0);
@@ -3394,11 +3398,11 @@ fn keyring_success_paths_with_a_live_daemon() {
         "the re-arm note must be shown: {out}"
     );
 
-    let (code, out, _) = run(&mut sb.cmd(&["keyring", "status", "--user", "tester"]));
+    let (code, out, _) = run(&mut sb.cmd(&["keyring", "status", "--user", "nobody"]));
     assert_eq!(code, 0);
     assert!(out.contains("ARMED"), "{out}");
 
-    let (code, out, _) = run(&mut sb.cmd(&["keyring", "forget", "--user", "tester"]));
+    let (code, out, _) = run(&mut sb.cmd(&["keyring", "forget", "--user", "nobody"]));
     assert_eq!(code, 0);
     assert!(
         out.contains("sealed secret erased; keyring unlock disarmed"),
@@ -3416,7 +3420,7 @@ fn keyring_success_paths_with_a_live_daemon() {
             _ => None,
         })
         .expect("a SealPassword request was sent");
-    assert_eq!(sealed.0, "tester");
+    assert_eq!(sealed.0, "nobody");
     assert_eq!(sealed.1, b"hunter2");
 }
 
@@ -3471,7 +3475,6 @@ fn a_token_arm_on_fedora_43_or_44_is_told_to_retain_before_upgrading_to_45() {
     // off the host's package database.
     let sandbox = |tag: &str, os_release: &str, armed: bool, kind: Option<K>| {
         let sb = Sandbox::new(tag);
-        sb.fake_tester_home_without_keyring();
         for tool in ["rpm", "dnf", "dpkg-query", "apt-cache", "pacman"] {
             sb.fake_tool(tool, "exit 1");
         }
@@ -3536,7 +3539,7 @@ fn a_token_arm_on_fedora_43_or_44_is_told_to_retain_before_upgrading_to_45() {
     let runtime_dir = sb.path("run");
     serve_keyring_control(&runtime_dir);
     let (code, out, err) = run_stdin(
-        command(&sb, &["keyring", "arm", "--user", "tester"]).env("XDG_RUNTIME_DIR", &runtime_dir),
+        command(&sb, &["keyring", "arm", "--user", "nobody"]).env("XDG_RUNTIME_DIR", &runtime_dir),
         "hunter2\n",
     );
     assert_eq!(code, 0, "{out} {err}");
@@ -3756,7 +3759,6 @@ fn sealed_secrets_off_encrypted_storage_are_told_the_remedies() {
                    metadata: Metadata,
                    encrypted: bool| {
         let sb = Sandbox::new(tag);
-        sb.fake_tester_home_without_keyring();
         for tool in ["rpm", "dnf", "dpkg-query", "apt-cache", "pacman"] {
             sb.fake_tool(tool, "exit 1");
         }
@@ -3803,7 +3805,7 @@ fn sealed_secrets_off_encrypted_storage_are_told_the_remedies() {
     let sealed_storage: fn(&Request) -> bool = |request| matches!(request, Request::SealedStorage);
     let arm = |sb: &Sandbox| -> String {
         let (code, out, err) = run_stdin(
-            &mut sb.cmd_with_fakes(&["keyring", "arm", "--user", "tester"]),
+            &mut sb.cmd_with_fakes(&["keyring", "arm", "--user", "nobody"]),
             "hunter2\n",
         );
         assert_eq!(code, 0, "{out} {err}");
@@ -4113,10 +4115,9 @@ fn keyring_arm_asks_for_the_login_password_where_oo7_provides_secrets() {
                 &format!("arm-kind-{provider}-{}", command.join("-")),
                 provider,
             );
-            sb.fake_tester_home_without_keyring();
+            let passwd = sb.fake_passwd_for_tester(&sb.path("home"));
             let log = serve(&sock(&sb), |req| match req {
                 Request::SealPassword { .. } => Response::PasswordSealed,
-                Request::HasSealedPassword { .. } => Response::HasPassword(true),
                 Request::KeyringMetadata { .. } | Request::KeyringInfo { .. } => {
                     Response::KeyringInfo {
                         armed: true,
@@ -4133,9 +4134,9 @@ fn keyring_arm_asks_for_the_login_password_where_oo7_provides_secrets() {
                 &sb.root,
                 BIN,
                 &args,
-                &["busctl", "getent"],
+                &["busctl"],
                 &sb.hidden,
-                &[],
+                &[(&passwd, "/etc/passwd")],
             );
             cmd.env("IRLUME_SOCKET", sock(&sb))
                 .env("IRLUME_OS_RELEASE", sb.path("no-os-release"))
@@ -4166,7 +4167,7 @@ fn keyring_arm_asks_for_the_login_password_where_oo7_provides_secrets() {
 #[test]
 fn keyring_arm_keeps_an_armed_token_where_oo7_provides_secrets() {
     let sb = secret_service_sandbox("arm-oo7-token", "oo7-daemon");
-    sb.fake_tester_home_without_keyring();
+    let passwd = sb.fake_passwd_for_tester(&sb.path("home"));
     let log = serve(&sock(&sb), |req| match req {
         Request::SealPassword { .. } => Response::PasswordSealed,
         Request::KeyringMetadata { .. } => Response::KeyringInfo {
@@ -4182,9 +4183,9 @@ fn keyring_arm_keeps_an_armed_token_where_oo7_provides_secrets() {
         &sb.root,
         BIN,
         &["keyring", "arm", "--user", "tester"],
-        &["busctl", "getent"],
+        &["busctl"],
         &sb.hidden,
-        &[],
+        &[(&passwd, "/etc/passwd")],
     );
     cmd.env("IRLUME_SOCKET", sock(&sb))
         .env("IRLUME_OS_RELEASE", sb.path("no-os-release"))
@@ -4438,8 +4439,8 @@ fn reseal_on_nixos_keeps_to_the_login_password() {
     assert!(out.contains("re-bound to current PCRs"), "{out}");
     assert_eq!(sealed(&log), [(Some(K::LoginPassword), false)]);
 
-    // Off NixOS: unchanged. A token re-binds itself, and the only questions
-    // are the two reseal always asked.
+    // Off NixOS: unchanged. A token re-binds itself, and reseal asks only
+    // KeyringMetadata (without a redundant HasSealedPassword probe).
     let sb = Sandbox::new("reseal-fedora-gt");
     let log = daemon(&sb, Some(K::GnomeKeyringToken));
     let (code, out, err) = run_stdin(&mut reseal(&sb, fedora), "hunter2\n");
@@ -4447,13 +4448,7 @@ fn reseal_on_nixos_keeps_to_the_login_password() {
     assert!(out.contains("re-binds itself"), "{out}");
     let asked = log.lock().unwrap().clone();
     assert!(
-        matches!(
-            asked.as_slice(),
-            [
-                Request::HasSealedPassword { .. },
-                Request::KeyringMetadata { .. }
-            ]
-        ),
+        matches!(asked.as_slice(), [Request::KeyringMetadata { .. }]),
         "{asked:?}"
     );
 }
@@ -6620,13 +6615,7 @@ fn a_token_arm_is_refused_before_sealing_where_gnome_keyring_was_never_initializ
     let home = sb.path("home");
     let keyrings = home.join(".local/share/keyrings");
     std::fs::create_dir_all(&keyrings).unwrap();
-    sb.fake_tool(
-        "getent",
-        &format!(
-            "[ \"$*\" = \"passwd -- tester\" ] || exit 2\necho 'tester:x:4242:4242::{}:/bin/sh'",
-            home.display()
-        ),
-    );
+    let passwd = sb.fake_passwd_for_tester(&home);
     // org.gnome.keyring has an owner only when the test says so. Any other
     // bus call fails: the oo7 probe of `keyring arm` then finds no
     // oo7-daemon, and any other call fails the arm loudly.
@@ -6694,9 +6683,13 @@ fn a_token_arm_is_refused_before_sealing_where_gnome_keyring_was_never_initializ
                 &sb.root,
                 BIN,
                 &["keyring", "arm", "--user", "tester"],
-                &["getent", "busctl", "systemctl"],
+                &["busctl", "systemctl"],
                 &["/etc/gdm", "/etc/gdm3", "/usr/lib/pam.d"],
-                &[(&pam, "/etc/pam.d"), (&units, "/etc/systemd/system")],
+                &[
+                    (&pam, "/etc/pam.d"),
+                    (&units, "/etc/systemd/system"),
+                    (&passwd, "/etc/passwd"),
+                ],
             )
             .env("IRLUME_KWALLET_INIT", sb.path("wallet-salt-helper"))
             .env("IRLUME_OS_RELEASE", sb.path("no-os-release"))
@@ -8585,8 +8578,7 @@ fn status_renders_the_full_dashboard_from_daemon_answers() {
 #[test]
 fn reseal_rebinds_when_armed_and_refuses_when_not() {
     let sb = Sandbox::new("resealok");
-    serve(&sock(&sb), |req| match req {
-        Request::HasSealedPassword { .. } => Response::HasPassword(true),
+    let log = serve(&sock(&sb), |req| match req {
         Request::KeyringMetadata { .. } => Response::KeyringInfo {
             armed: true,
             policy: None,
@@ -8600,9 +8592,25 @@ fn reseal_rebinds_when_armed_and_refuses_when_not() {
     let (code, out, _) = run_stdin(&mut sb.cmd(&["reseal", "--user", "tester"]), "pw\n");
     assert_eq!(code, 0);
     assert!(out.contains("re-bound to current PCRs"), "{out}");
+    assert!(
+        !log.lock()
+            .unwrap()
+            .iter()
+            .any(|r| matches!(r, Request::HasSealedPassword { .. })),
+        "reseal must not issue a redundant HasSealedPassword probe"
+    );
 
     let sb2 = Sandbox::new("resealnone");
-    serve(&sock(&sb2), |_| Response::HasPassword(false));
+    serve(&sock(&sb2), |req| match req {
+        Request::KeyringMetadata { .. } => Response::KeyringInfo {
+            armed: false,
+            policy: None,
+            pcrs: Vec::new(),
+            drifted: None,
+            kind: None,
+        },
+        _ => Response::Error("unexpected request".into()),
+    });
     let (code, _, err) = run(&mut sb2.cmd(&["reseal", "--user", "tester"]));
     assert_eq!(code, 2, "nothing sealed = usage-class refusal");
     assert!(err.contains("has no sealed secret"), "{err}");
@@ -8610,12 +8618,34 @@ fn reseal_rebinds_when_armed_and_refuses_when_not() {
         err.contains("keyring arm"),
         "must name the setup command: {err}"
     );
+
+    // Authorization / NSS errors from KeyringMetadata must surface directly,
+    // never masquerading as "daemon unreachable".
+    let sb3 = Sandbox::new("resealautherr");
+    let log3 = serve(&sock(&sb3), |req| match req {
+        Request::KeyringMetadata { .. } => Response::Error("not authorized to inspect bob".into()),
+        _ => Response::Error("unexpected request".into()),
+    });
+    let (code, out, err) = run_stdin(&mut sb3.cmd(&["reseal", "--user", "bob"]), "pw\n");
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(
+        err.contains("not authorized to inspect bob") && !err.contains("daemon unreachable"),
+        "{err}"
+    );
+    assert!(
+        matches!(
+            log3.lock().unwrap().as_slice(),
+            [Request::KeyringMetadata { .. }]
+        ),
+        "{:?}",
+        log3.lock().unwrap()
+    );
 }
 
 #[test]
 fn reseal_aborts_on_transient_metadata_failure_without_sealing_or_prompting() {
     use irlume_common::KeyringSecretKind as K;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader};
     use std::os::unix::net::UnixListener;
 
     // 1. Non-legacy error from KeyringMetadata must fail immediately, without
@@ -8623,7 +8653,6 @@ fn reseal_aborts_on_transient_metadata_failure_without_sealing_or_prompting() {
     //    SealPassword { kind: None }.
     let sb_err = Sandbox::new("reseal-meta-busy");
     let log_err = serve(&sock(&sb_err), |req| match req {
-        Request::HasSealedPassword { .. } => Response::HasPassword(true),
         Request::KeyringMetadata { .. } => Response::Error("daemon busy".into()),
         Request::SealPassword { .. } => Response::PasswordSealed,
         _ => Response::Error("unexpected request".into()),
@@ -8649,21 +8678,11 @@ fn reseal_aborts_on_transient_metadata_failure_without_sealing_or_prompting() {
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Request>::new()));
     let seen_srv = std::sync::Arc::clone(&seen);
     let server = std::thread::spawn(move || {
-        for _ in 0..2 {
-            let Ok((mut stream, _)) = listener.accept() else {
-                break;
-            };
+        if let Ok((stream, _)) = listener.accept() {
             let mut line = String::new();
             let _ = BufReader::new(&stream).read_line(&mut line);
             let req: Request = serde_json::from_str(&line).unwrap();
-            seen_srv.lock().unwrap().push(req.clone());
-            if matches!(req, Request::HasSealedPassword { .. }) {
-                let _ = writeln!(
-                    stream,
-                    "{}",
-                    serde_json::to_string(&Response::HasPassword(true)).unwrap()
-                );
-            }
+            seen_srv.lock().unwrap().push(req);
             // Drop KeyringMetadata connection with no reply (transport failure).
         }
     });
@@ -8686,7 +8705,6 @@ fn reseal_aborts_on_transient_metadata_failure_without_sealing_or_prompting() {
     for legacy_err in ["bad request", "no such request"] {
         let sb_leg = Sandbox::new(&format!("reseal-leg-{}", legacy_err.replace(' ', "-")));
         let log_leg = serve(&sock(&sb_leg), move |req| match req {
-            Request::HasSealedPassword { .. } => Response::HasPassword(true),
             Request::KeyringMetadata { .. } => Response::Error(legacy_err.into()),
             Request::KeyringInfo { .. } => Response::KeyringInfo {
                 armed: true,
@@ -8705,7 +8723,6 @@ fn reseal_aborts_on_transient_metadata_failure_without_sealing_or_prompting() {
             matches!(
                 sent.as_slice(),
                 [
-                    Request::HasSealedPassword { .. },
                     Request::KeyringMetadata { .. },
                     Request::KeyringInfo { .. },
                     Request::SealPassword {
@@ -8721,7 +8738,6 @@ fn reseal_aborts_on_transient_metadata_failure_without_sealing_or_prompting() {
 
     let sb_leg_fail = Sandbox::new("reseal-leg-fail");
     let log_leg_fail = serve(&sock(&sb_leg_fail), |req| match req {
-        Request::HasSealedPassword { .. } => Response::HasPassword(true),
         Request::KeyringMetadata { .. } => Response::Error("bad request".into()),
         Request::KeyringInfo { .. } => Response::Error("tpm busy".into()),
         Request::SealPassword { .. } => Response::PasswordSealed,
@@ -8748,7 +8764,6 @@ fn reseal_aborts_on_transient_metadata_failure_without_sealing_or_prompting() {
     //    BEFORE prompting and send zero KeyringInfo or SealPassword requests.
     let sb_unreadable = Sandbox::new("reseal-meta-unreadable");
     let log_unreadable = serve(&sock(&sb_unreadable), |req| match req {
-        Request::HasSealedPassword { .. } => Response::HasPassword(true),
         Request::KeyringMetadata { .. } => Response::KeyringInfo {
             armed: true,
             policy: None,
@@ -8790,10 +8805,9 @@ fn reseal_aborts_on_transient_metadata_failure_without_sealing_or_prompting() {
     if !is_root() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let sb_oo7 = secret_service_sandbox("reseal-oo7-fail-before-prompt", "oo7-daemon");
-        sb_oo7.fake_tester_home_without_keyring();
+        let passwd = sb_oo7.fake_passwd_for_tester(&sb_oo7.path("home"));
         let info_calls = AtomicUsize::new(0);
         let log_oo7 = serve(&sock(&sb_oo7), move |req| match req {
-            Request::HasSealedPassword { .. } => Response::HasPassword(true),
             Request::KeyringMetadata { .. } => Response::Error("bad request".into()),
             Request::KeyringInfo { .. } => {
                 let n = info_calls.fetch_add(1, Ordering::SeqCst);
@@ -8817,9 +8831,9 @@ fn reseal_aborts_on_transient_metadata_failure_without_sealing_or_prompting() {
             &sb_oo7.root,
             BIN,
             &["reseal", "--user", "tester"],
-            &["busctl", "getent"],
+            &["busctl"],
             &sb_oo7.hidden,
-            &[],
+            &[(&passwd, "/etc/passwd")],
         );
         cmd.env("IRLUME_SOCKET", sock(&sb_oo7))
             .env("IRLUME_OS_RELEASE", sb_oo7.path("no-os-release"))
@@ -8906,7 +8920,6 @@ fn set_cameras_and_ir_setup_success_paths() {
 #[test]
 fn setup_walks_every_step_noninteractively() {
     let sb = Sandbox::new("setupok");
-    sb.fake_tester_home_without_keyring();
     serve(&sock(&sb), |req| match req {
         Request::Ping => Response::Pong,
         Request::Health => Response::Health {
@@ -8950,7 +8963,7 @@ fn setup_walks_every_step_noninteractively() {
     // Piped stdin: yes/no prompts take their defaults (enroll: yes, arm: yes),
     // and the keyring arm reads this line as the login password.
     let (code, out, _) = run_stdin(
-        &mut sb.cmd_with_fakes(&["setup", "--user", "tester"]),
+        &mut sb.cmd_with_fakes(&["setup", "--user", "nobody"]),
         "pw\n",
     );
     assert_eq!(code, 0);
@@ -9027,7 +9040,6 @@ fn setup_capture_blocked_suppresses_enroll_and_rgb_only_limits_scope() {
     // PAM guidance to live-session lock-screen scope without promising login
     // or wallet unlock.
     let sb_rgb = Sandbox::new("setuprgb");
-    sb_rgb.fake_tester_home_without_keyring();
     serve(&sock(&sb_rgb), |req| match req {
         Request::Ping => Response::Pong,
         Request::Health => Response::Health {
@@ -9066,7 +9078,7 @@ fn setup_capture_blocked_suppresses_enroll_and_rgb_only_limits_scope() {
         _ => Response::Error("unexpected request".into()),
     });
     let (code, out, _) = run_stdin(
-        &mut sb_rgb.cmd_with_fakes(&["setup", "--user", "tester"]),
+        &mut sb_rgb.cmd_with_fakes(&["setup", "--user", "nobody"]),
         "n\n",
     );
     assert_eq!(code, 0, "{out}");
@@ -9083,7 +9095,6 @@ fn setup_capture_blocked_suppresses_enroll_and_rgb_only_limits_scope() {
 #[test]
 fn setup_fingerprint_only_without_camera_succeeds() {
     let sb = Sandbox::new("setupfponly");
-    sb.fake_tester_home_without_keyring();
     std::fs::create_dir_all(sb.path("cfg")).unwrap();
     std::fs::write(sb.path("cfg/method"), "fingerprint\n").unwrap();
     serve(&sock(&sb), |req| match req {
@@ -9117,7 +9128,7 @@ fn setup_fingerprint_only_without_camera_succeeds() {
         _ => Response::Error("unexpected request".into()),
     });
     let (code, out, err) = run_stdin(
-        &mut sb.cmd_with_fakes(&["setup", "--user", "tester"]),
+        &mut sb.cmd_with_fakes(&["setup", "--user", "nobody"]),
         "pw\n",
     );
     assert_eq!(

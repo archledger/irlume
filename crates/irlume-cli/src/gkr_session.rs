@@ -192,8 +192,8 @@ pub(crate) fn token_arm_refusal(
     wallet_salt: Option<&irlume_common::WalletSalt>,
 ) -> Option<String> {
     // A KDE wallet salt never arms a token, so skip the passwd lookup.
-    let token = wallet_salt.is_none()
-        && arms_a_token(crate::bitwarden::passwd_home(user).as_deref(), false);
+    let token =
+        wallet_salt.is_none() && arms_a_token(crate::nixos::home_for_name(user).as_deref(), false);
     token_arm_refusal_in(
         token,
         || crate::pamwire::token_delivery_refusal(user),

@@ -356,7 +356,9 @@ impl App {
         use crate::commands::DaemonReach as R;
         let unknown = match self.screen {
             // The wallet's state and binding, or the TPM row.
-            SC_KEYRING => self.keyring_armed.is_none() || !self.source_usable(Source::Machine),
+            SC_KEYRING => {
+                self.keyring_armed.is_none() || self.tpm_presence() == TpmPresence::Unknown
+            }
             SC_RECOVERY => self.recovery.is_none(),
             _ => false,
         };
@@ -738,7 +740,7 @@ impl App {
             widgets::CardTone::Neutral
         } else if !tpm {
             widgets::CardTone::Err
-        } else if armed && self.keyring_drift == Some(true) {
+        } else if armed && (self.keyring_drift == Some(true) || self.keyring_kind.is_none()) {
             widgets::CardTone::Warn
         } else if armed {
             widgets::CardTone::Ok
@@ -798,16 +800,24 @@ impl App {
         let (n3_txt, n3_style) = match self.keyring_armed {
             Some(true) => {
                 use irlume_common::KeyringSecretKind as K;
-                let lbl = match self.keyring_kind {
-                    Some(K::LoginPassword) => "● Login Password",
-                    Some(K::KdeWalletKey) => "● KDE Wallet Key",
-                    Some(K::GnomeKeyringToken) => "● GNOME Token",
-                    None => "● Wallet Armed",
-                };
-                (
-                    lbl.to_string(),
-                    Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
-                )
+                match self.keyring_kind {
+                    Some(K::LoginPassword) => (
+                        "● Login Password".to_string(),
+                        Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
+                    ),
+                    Some(K::KdeWalletKey) => (
+                        "● KDE Wallet Key".to_string(),
+                        Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
+                    ),
+                    Some(K::GnomeKeyringToken) => (
+                        "● GNOME Token".to_string(),
+                        Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
+                    ),
+                    None => (
+                        "⚠ Kind Unknown".to_string(),
+                        Style::new().fg(theme.warn).add_modifier(Modifier::BOLD),
+                    ),
+                }
             }
             Some(false) => ("○ Not Armed".to_string(), theme.muted_style()),
             None => ("◐ Unknown".to_string(), Style::new().fg(theme.warn)),
@@ -879,6 +889,10 @@ impl App {
 
         let mut targets = Vec::new();
         let status = match self.keyring_armed {
+            Some(true) if self.keyring_kind.is_none() => Span::styled(
+                "⚠ armed (kind unknown)",
+                Style::new().fg(theme.warn).add_modifier(Modifier::BOLD),
+            ),
             Some(true) => Span::styled(
                 "● armed",
                 Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
@@ -896,19 +910,28 @@ impl App {
         ];
         if armed {
             use irlume_common::KeyringSecretKind as K;
-            let (what, note) = match self.keyring_kind {
-                Some(K::LoginPassword) => ("login password", ""),
-                Some(K::KdeWalletKey) => ("KDE wallet key", " (a typed password still opens it)"),
+            let (what, what_style, note) = match self.keyring_kind {
+                Some(K::LoginPassword) => ("login password", Style::new(), ""),
+                Some(K::KdeWalletKey) => (
+                    "KDE wallet key",
+                    Style::new(),
+                    " (a typed password still opens it)",
+                ),
                 Some(K::GnomeKeyringToken) => (
                     "GNOME keyring token",
+                    Style::new(),
                     " (after a completed arm your password alone does not open it; token disarm \
                      is currently unavailable)",
                 ),
-                None => ("unreported by this daemon", ""),
+                None => (
+                    crate::keyring_kind_label(None),
+                    Style::new().fg(theme.warn),
+                    "",
+                ),
             };
             lines.push(Line::from(vec![
                 Span::raw("  sealed    "),
-                Span::raw(what.to_string()),
+                Span::styled(what.to_string(), what_style),
                 Span::styled(note.to_string(), theme.muted_style()),
             ]));
             if let Some(notice) = self.token_upgrade_notice() {
@@ -954,7 +977,10 @@ impl App {
                 format!("◐ unknown ({})", self.unanswered_reason(Source::Wallet)),
                 Style::new().fg(theme.warn),
             ),
-            (None, Some(true)) => Span::styled("policy unreported by daemon", theme.muted_style()),
+            (None, Some(true)) => Span::styled(
+                "policy unavailable (older irlumed or unreadable envelope)",
+                Style::new().fg(theme.warn),
+            ),
             (None, Some(false)) => {
                 Span::styled("not armed; tier decided at arm time", theme.muted_style())
             }
@@ -966,11 +992,15 @@ impl App {
                     .observation(Source::Machine)
                     .last_request_failed()
                 {
-                    "◐ unknown (system checks did not finish)"
-                } else if self.probes_landed {
-                    "◐ unknown (system checks out of date)"
+                    "◐ unknown (system checks did not finish)".to_string()
+                } else if !self.source_usable(Source::Machine) {
+                    if self.probes_landed {
+                        "◐ unknown (system checks out of date)".to_string()
+                    } else {
+                        "◐ unknown (system checks pending)".to_string()
+                    }
                 } else {
-                    "◐ unknown (system checks pending)"
+                    format!("◐ unknown ({})", self.unanswered_reason(Source::Recovery))
                 },
                 Style::new().fg(theme.warn),
             ),
@@ -1013,6 +1043,12 @@ impl App {
                     (_, Some(K::GnomeKeyringToken)) => {
                         lines.push(Line::from(Span::styled(
                             "  GNOME keyring token: resealing re-binds password or KDE wallet seals only, not a GNOME token. If PCRs drift, sign in once with your typed password on a wired login screen (keeping the existing envelope) and re-check PCRs.",
+                            Style::new().fg(theme.warn),
+                        )));
+                    }
+                    (_, None) => {
+                        lines.push(Line::from(Span::styled(
+                            "  ⚠ Sealed secret kind is unknown (older irlumed or unreadable envelope); inspect with `irlume diag` before repairing and do not erase the envelope.",
                             Style::new().fg(theme.warn),
                         )));
                     }
@@ -1158,7 +1194,17 @@ impl App {
             InspectorItem::Blank,
             InspectorItem::Section("Seal Tiers & Maintenance".into()),
         ];
-        if armed && tier2 {
+        if armed && self.keyring_kind.is_none() {
+            items.push(InspectorItem::Text {
+                line: Line::from(Span::styled(
+                    "  Sealed secret kind is unknown (older irlumed or unreadable envelope); inspect with `irlume diag` before repairing and keep the envelope intact.",
+                    Style::new().fg(theme.warn),
+                )),
+                indent: 2,
+                action: None,
+                required: false,
+            });
+        } else if armed && tier2 {
             items.push(InspectorItem::Text {
                 line: Line::from(Span::styled(
                     "  Tier 2 pcrlock seal survives kernel updates automatically. After a firmware/dbx update, refreshing the pcrlock policy keeps automatic unlock working without re-arming.",
@@ -1563,7 +1609,7 @@ impl App {
                     } else if !self.daemon_up {
                         "unknown (observation unavailable)".to_string()
                     } else if self.keyring_armed == Some(true) {
-                        "unreported by this daemon".to_string()
+                        "unavailable (older irlumed or unreadable envelope)".to_string()
                     } else if self.keyring_armed == Some(false) {
                         "not armed; tier decided at arm time".to_string()
                     } else {
@@ -2614,6 +2660,9 @@ impl App {
             lines.push(section("Wallet & recovery"));
             if show_wallet {
                 let wallet_state = match self.keyring_armed {
+                    Some(true) if self.keyring_kind.is_none() => {
+                        Span::styled("⚠ armed (kind unknown)", Style::new().fg(theme.warn))
+                    }
                     Some(true) => Span::styled("● armed", Style::new().fg(theme.ok)),
                     Some(false) => Span::styled("○ not armed", theme.muted_style()),
                     None => Span::styled("◐ unknown", Style::new().fg(theme.warn)),

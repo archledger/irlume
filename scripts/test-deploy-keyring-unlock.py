@@ -278,7 +278,8 @@ class DeployKeyringUnlockTests(unittest.TestCase):
         self.assertTrue(backup.is_file())
         self.assertEqual(backup.read_text(), CUSTOM_ADMIN_PLASMALOGIN)
         wired = greeter.read_text()
-        self.assertIn("pam_irlume.so unseal defer_wallet", wired)
+        self.assertIn("pam_irlume.so unseal ondemand defer_wallet", wired)
+        self.assertIn("auth        optional      pam_permit.so   # irlume-landing", wired)
         self.assertIn("pam_custom_audit.so", wired)
         self.assertIn("# custom admin hardening", wired)
 
@@ -480,7 +481,9 @@ class DeployKeyringUnlockTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertTrue(greeter.is_file())
         self.assertFalse(backup.exists())
-        self.assertIn("pam_irlume.so unseal defer_wallet", greeter.read_text())
+        wired = greeter.read_text()
+        self.assertIn("pam_irlume.so unseal ondemand defer_wallet", wired)
+        self.assertIn("auth        optional      pam_permit.so   # irlume-landing", wired)
 
         rev = self._run(root, repo, fs, "--revert")
         self.assertEqual(rev.returncode, 0, rev.stdout + rev.stderr)
@@ -643,7 +646,8 @@ class DeployKeyringUnlockTests(unittest.TestCase):
         res2 = self._run(root2, repo2, fs2)
         self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
         self.assertEqual(greeter_backup2.read_text(), CUSTOM_ADMIN_PLASMALOGIN)
-        self.assertIn("pam_irlume.so unseal defer_wallet", greeter2.read_text())
+        self.assertIn("pam_irlume.so unseal ondemand defer_wallet", greeter2.read_text())
+        self.assertIn("auth        optional      pam_permit.so   # irlume-landing", greeter2.read_text())
         self.assertEqual(lock_backup2.read_text(), LOCK_PAM)
         self.assertIn("pam_irlume.so wait", lock2.read_text())
 
@@ -684,6 +688,59 @@ class DeployKeyringUnlockTests(unittest.TestCase):
         rev2 = self._run(root2, repo2, fs2, "--revert")
         self.assertEqual(rev2.returncode, 0, rev2.stdout + rev2.stderr)
         self.assertFalse(greeter2.exists())
+
+    def test_legacy_pre_ondemand_greeter_reverts_cleanly_and_rejects_drift(self):
+        # 1. Backup-backed pre-ondemand greeter (without `ondemand` or `# irlume-landing`)
+        #    reverts cleanly via the legacy=1 fallback and restores the backup byte-for-byte.
+        root, repo, fs = self._setup_env()
+        greeter = fs / "etc/pam.d/plasmalogin"
+        backup = fs / "etc/pam.d/plasmalogin.pre-irlume"
+        greeter.write_text(CUSTOM_ADMIN_PLASMALOGIN)
+        self.assertEqual(self._run(root, repo, fs).returncode, 0)
+        legacy_body = (
+            greeter.read_text()
+            .replace("pam_irlume.so unseal ondemand defer_wallet", "pam_irlume.so unseal defer_wallet")
+            .replace("auth        optional      pam_permit.so   # irlume-landing", "auth        optional      pam_permit.so")
+        )
+        greeter.write_text(legacy_body)
+        rev = self._run(root, repo, fs, "--revert")
+        self.assertEqual(rev.returncode, 0, rev.stdout + rev.stderr)
+        self.assertEqual(greeter.read_text(), CUSTOM_ADMIN_PLASMALOGIN)
+        self.assertFalse(backup.exists())
+
+        # 2. Unhashed vendor-backed pre-ondemand greeter reverts cleanly via vendor legacy=1.
+        root2, repo2, fs2 = self._setup_env()
+        greeter2 = fs2 / "etc/pam.d/plasmalogin"
+        self.assertEqual(self._run(root2, repo2, fs2).returncode, 0)
+        lines2 = greeter2.read_text().splitlines(keepends=True)
+        lines2[0] = "# irlume: face-unlock wiring; delete this file to restore the vendor copy\n"
+        legacy_vendor = (
+            "".join(lines2)
+            .replace("pam_irlume.so unseal ondemand defer_wallet", "pam_irlume.so unseal defer_wallet")
+            .replace("auth        optional      pam_permit.so   # irlume-landing", "auth        optional      pam_permit.so")
+        )
+        greeter2.write_text(legacy_vendor)
+        rev2 = self._run(root2, repo2, fs2, "--revert")
+        self.assertEqual(rev2.returncode, 0, rev2.stdout + rev2.stderr)
+        self.assertFalse(greeter2.exists())
+
+        # 3. A drifted pre-ondemand greeter (admin appended a custom rule) still aborts revert.
+        root3, repo3, fs3 = self._setup_env()
+        greeter3 = fs3 / "etc/pam.d/plasmalogin"
+        backup3 = fs3 / "etc/pam.d/plasmalogin.pre-irlume"
+        greeter3.write_text(CUSTOM_ADMIN_PLASMALOGIN)
+        self.assertEqual(self._run(root3, repo3, fs3).returncode, 0)
+        drifted_legacy = (
+            greeter3.read_text()
+            .replace("pam_irlume.so unseal ondemand defer_wallet", "pam_irlume.so unseal defer_wallet")
+            .replace("auth        optional      pam_permit.so   # irlume-landing", "auth        optional      pam_permit.so")
+            + "auth optional pam_admin_custom_drift.so\n"
+        )
+        greeter3.write_text(drifted_legacy)
+        rev3 = self._run(root3, repo3, fs3, "--revert")
+        self.assertNotEqual(rev3.returncode, 0)
+        self.assertEqual(greeter3.read_text(), drifted_legacy)
+        self.assertEqual(backup3.read_text(), CUSTOM_ADMIN_PLASMALOGIN)
 
     def test_atomic_pam_publication_preserves_live_stack_on_failure_and_leaves_no_temp_files(self):
         root, repo, fs = self._setup_env()
@@ -854,7 +911,12 @@ class DeployKeyringUnlockTests(unittest.TestCase):
         # Deploy must wire both stacks (not skip them!) and back up original comments.
         res = self._run(root, repo, fs)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertIn("auth     [success=1 default=ignore]   pam_irlume.so unseal defer_wallet", greeter.read_text())
+        wired_greeter = greeter.read_text()
+        self.assertIn(
+            "auth     [success=1 default=ignore]   pam_irlume.so unseal ondemand defer_wallet",
+            wired_greeter,
+        )
+        self.assertIn("auth        optional      pam_permit.so   # irlume-landing", wired_greeter)
         self.assertIn("auth        sufficient    pam_irlume.so wait", lock.read_text())
         self.assertEqual((fs / "etc/pam.d/plasmalogin.pre-irlume").read_text(), commented_greeter)
         self.assertEqual((fs / "etc/pam.d/kde-fingerprint.pre-irlume").read_text(), commented_lock)

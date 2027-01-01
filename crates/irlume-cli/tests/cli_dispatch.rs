@@ -90,20 +90,6 @@ impl Sandbox {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// Give unrelated keyring-arm dispatch tests a known home without a
-    /// keyring, so they test daemon replies on headless runners too.
-    fn fake_tester_home_without_keyring(&self) {
-        let home = self.path("home");
-        std::fs::create_dir_all(&home).unwrap();
-        self.fake_tool(
-            "getent",
-            &format!(
-                "[ \"$*\" = \"passwd -- tester\" ] || exit 2\nprintf '%s\\n' 'tester:x:4242:4242::{}:/bin/sh'",
-                home.display()
-            ),
-        );
-    }
-
     /// A Command for the irlume binary, isolated from the host system.
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(BIN);
@@ -1036,7 +1022,6 @@ fn reseal_aborts_on_empty_password_and_flags_unexpected_response() {
     };
     let sb = Sandbox::new("resealempty");
     serve(&sb.sock(), move |req| match req {
-        Request::HasSealedPassword { .. } => Response::HasPassword(true),
         Request::KeyringMetadata { .. } => metadata_ok(),
         Request::SealPassword { .. } => Response::PasswordSealed,
         _ => Response::Error("unexpected request".into()),
@@ -1048,7 +1033,6 @@ fn reseal_aborts_on_empty_password_and_flags_unexpected_response() {
 
     let sb2 = Sandbox::new("resealbad");
     serve(&sb2.sock(), move |req| match req {
-        Request::HasSealedPassword { .. } => Response::HasPassword(true),
         Request::KeyringMetadata { .. } => metadata_ok(),
         _ => Response::Pong, // wrong answer to SealPassword
     });
@@ -1063,7 +1047,6 @@ fn reseal_aborts_on_empty_password_and_flags_unexpected_response() {
     // A daemon refusal is shown as its text, which says what to do next.
     let sb3 = Sandbox::new("resealrefused");
     serve(&sb3.sock(), move |req| match req {
-        Request::HasSealedPassword { .. } => Response::HasPassword(true),
         Request::KeyringMetadata { .. } => metadata_ok(),
         Request::SealPassword { .. } => Response::Error("refused; run this".into()),
         _ => Response::Error("unexpected request".into()),
@@ -1085,7 +1068,6 @@ fn reseal_aborts_on_empty_password_and_flags_unexpected_response() {
 #[test]
 fn setup_already_enrolled_skips_reenroll_and_reports_arm_failure() {
     let sb = Sandbox::new("setupenrolled");
-    sb.fake_tester_home_without_keyring();
     serve(&sb.sock(), |req| match req {
         Request::Ping => Response::Pong,
         Request::Health => Response::Health {
@@ -1116,11 +1098,7 @@ fn setup_already_enrolled_skips_reenroll_and_reports_arm_failure() {
         Request::SealPassword { .. } => Response::Error("tpm busy".into()),
         _ => Response::Error("unexpected request".into()),
     });
-    let (code, out, err) = run_stdin(
-        &mut sb.cmd_with_fakes(&["setup", "--user", "tester"]),
-        "pw\n",
-        "setup",
-    );
+    let (code, out, err) = run_stdin(&mut sb.cmd(&["setup", "--user", "nobody"]), "pw\n", "setup");
     assert_eq!(
         code, 1,
         "a failed keyring arm during setup must exit non-zero: out={out} err={err}"
@@ -1132,8 +1110,8 @@ fn setup_already_enrolled_skips_reenroll_and_reports_arm_failure() {
     );
     assert!(out.contains("[failed] Keyring unlock"), "{out}");
     assert!(
-        out.contains("irlume keyring arm --user 'tester'")
-            && out.contains("irlume recovery setup --user 'tester'"),
+        out.contains("irlume keyring arm --user 'nobody'")
+            && out.contains("irlume recovery setup --user 'nobody'"),
         "setup follow-up commands must preserve --user: {out}"
     );
     assert!(
@@ -1144,7 +1122,7 @@ fn setup_already_enrolled_skips_reenroll_and_reports_arm_failure() {
         err.contains("arm failed: tpm busy")
             && !err.contains("Error(")
             && err.contains("setup incomplete")
-            && err.contains("irlume status --user 'tester'"),
+            && err.contains("irlume status --user 'nobody'"),
         "the SealPassword error and incomplete verdict must surface cleanly: {err}"
     );
 }
@@ -1155,7 +1133,6 @@ fn setup_already_enrolled_skips_reenroll_and_reports_arm_failure() {
 #[test]
 fn setup_enroll_merge_and_enroll_failure_paths() {
     let sb = Sandbox::new("setupmerge");
-    sb.fake_tester_home_without_keyring();
     serve(&sb.sock(), |req| match req {
         Request::Ping => Response::Pong,
         Request::Health => Response::Health {
@@ -1196,11 +1173,7 @@ fn setup_enroll_merge_and_enroll_failure_paths() {
         Request::SealPassword { .. } => Response::PasswordSealed,
         _ => Response::Error("unexpected request".into()),
     });
-    let (code, out, err) = run_stdin(
-        &mut sb.cmd_with_fakes(&["setup", "--user", "tester"]),
-        "pw\n",
-        "setup",
-    );
+    let (code, out, err) = run_stdin(&mut sb.cmd(&["setup", "--user", "nobody"]), "pw\n", "setup");
     assert_eq!(code, 0, "stdout={out} stderr={err}");
     assert!(
         out.contains("this face is already enrolled as 'Face Profile 1'"),
@@ -1209,7 +1182,6 @@ fn setup_enroll_merge_and_enroll_failure_paths() {
     assert!(out.contains("8 total"), "{out}");
 
     let sb2 = Sandbox::new("setupfail");
-    sb2.fake_tester_home_without_keyring();
     serve(&sb2.sock(), |req| match req {
         Request::Ping => Response::Pong,
         Request::Health => Response::Health {
@@ -1242,7 +1214,7 @@ fn setup_enroll_merge_and_enroll_failure_paths() {
         _ => Response::Error("unexpected request".into()),
     });
     let (code, out, err) = run_stdin(
-        &mut sb2.cmd_with_fakes(&["setup", "--user", "tester"]),
+        &mut sb2.cmd(&["setup", "--user", "nobody"]),
         "pw\n",
         "setup",
     );
@@ -1256,7 +1228,7 @@ fn setup_enroll_merge_and_enroll_failure_paths() {
     );
     assert!(
         out.contains("[failed] Face enrollment")
-            && out.contains("irlume enroll --user 'tester'")
+            && out.contains("irlume enroll --user 'nobody'")
             && !out.contains("setup complete"),
         "failed enrollment must report partial completion and scoped retry command: {out}"
     );
@@ -1301,7 +1273,6 @@ fn setup_handles_starting_daemon_and_unknown_enrollment_truthfully() {
     // 2. A failed `ListProfiles` keeps enrollment unknown instead of assuming
     // not-enrolled and firing a blind `Enroll`, and exits non-zero.
     let sb_unk = Sandbox::new("setupunk");
-    sb_unk.fake_tester_home_without_keyring();
     let saw_enroll = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let saw_enroll_srv = Arc::clone(&saw_enroll);
     serve(&sb_unk.sock(), move |req| match req {
@@ -1330,7 +1301,7 @@ fn setup_handles_starting_daemon_and_unknown_enrollment_truthfully() {
         _ => Response::Error("unexpected request".into()),
     });
     let (code, out, err) = run_stdin(
-        &mut sb_unk.cmd_with_fakes(&["setup", "--user", "tester"]),
+        &mut sb_unk.cmd(&["setup", "--user", "nobody"]),
         "pw\n",
         "setup",
     );
@@ -1350,8 +1321,8 @@ fn setup_handles_starting_daemon_and_unknown_enrollment_truthfully() {
     assert!(
         out.contains("enrollment status is unknown")
             && out.contains("[failed] Face enrollment")
-            && out.contains("irlume profiles list --user 'tester'")
-            && out.contains("irlume enroll --user 'tester'")
+            && out.contains("irlume profiles list --user 'nobody'")
+            && out.contains("irlume enroll --user 'nobody'")
             && !out.contains("setup complete"),
         "{out}"
     );
@@ -1391,7 +1362,6 @@ fn setup_handles_starting_daemon_and_unknown_enrollment_truthfully() {
 #[test]
 fn daemon_error_responses_surface_per_command() {
     let sb = Sandbox::new("allerr");
-    sb.fake_tester_home_without_keyring();
     serve(&sb.sock(), |_| Response::Error("nope".into()));
 
     // (argv, stdin, needle in stderr)
@@ -1419,9 +1389,14 @@ fn daemon_error_responses_surface_per_command() {
             "forget failed: nope",
         ),
         (
-            &["keyring", "arm", "--user", "tester"],
+            &["keyring", "arm", "--user", "nobody"],
             "pw\n",
             "arm failed: nope",
+        ),
+        (
+            &["recovery", "status", "--user", "tester"],
+            "",
+            "status failed: nope",
         ),
         (
             &["recovery", "restore", "--user", "tester"],
@@ -1511,10 +1486,9 @@ fn forget_model_sends_the_resolved_space_over_the_wire() {
 #[test]
 fn unexpected_responses_for_keyring_and_recovery_writes() {
     let sb = Sandbox::new("pongwrites");
-    sb.fake_tester_home_without_keyring();
     serve(&sb.sock(), |_| Response::Pong);
     let cases: &[(&[&str], &str)] = &[
-        (&["keyring", "arm", "--user", "tester"], "pw\n"),
+        (&["keyring", "arm", "--user", "nobody"], "pw\n"),
         (&["keyring", "forget", "--user", "tester"], ""),
         // Must clear the 12-character floor, or the CLI refuses it before the
         // daemon is asked and this case stops testing the response handling.

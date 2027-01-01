@@ -2635,7 +2635,7 @@ pub fn status(args: &[String]) -> ExitCode {
                 )
             );
         }
-        Ok(Response::Error(ref e)) if e == "bad request" || e == "no such request" => {
+        Ok(Response::Error(ref e)) if crate::is_legacy_unknown_request(e) => {
             match daemon_request(&Request::HasSealedPassword { user: user.clone() }) {
                 Ok(Response::HasPassword(armed)) => println!(
                     "  keyring unlock: {}",
@@ -3787,7 +3787,7 @@ struct ResealHooks<'a> {
         crate::nixos::SealKind,
         &str,
     ) -> std::io::Result<crate::nixos::SealFields>,
-    prompt: &'a mut dyn FnMut() -> Option<zeroize::Zeroizing<String>>,
+    prompt: &'a mut dyn FnMut() -> Result<zeroize::Zeroizing<String>, ExitCode>,
     print_storage_note: &'a mut dyn FnMut(&str),
 }
 
@@ -3807,7 +3807,7 @@ pub fn reseal(args: &[String]) -> ExitCode {
     let mut stderr = std::io::stderr();
     let mut seal_kind = crate::nixos::seal_kind;
     let mut request_fields = |seal: crate::nixos::SealKind, u: &str| seal.request_fields(u);
-    let mut prompt = prompt_login_password;
+    let mut prompt = prompt_login_password_for_reseal;
     let mut print_storage_note = crate::print_seal_storage_note;
     let mut hooks = ResealHooks {
         seal_kind: &mut seal_kind,
@@ -3825,23 +3825,6 @@ fn reseal_with(
     out: &mut dyn std::io::Write,
     err: &mut dyn std::io::Write,
 ) -> ExitCode {
-    // Only meaningful if already armed (we never auto-arm from here).
-    match send(&Request::HasSealedPassword {
-        user: user.to_string(),
-    }) {
-        Ok(Response::HasPassword(false)) => {
-            let _ = writeln!(
-                err,
-                "[reseal] '{user}' has no sealed secret; nothing to re-bind. Run `irlume keyring arm` to set one up."
-            );
-            return ExitCode::from(2);
-        }
-        Ok(Response::HasPassword(true)) => {}
-        _ => {
-            let _ = writeln!(err, "[reseal] daemon unreachable");
-            return ExitCode::FAILURE;
-        }
-    }
     // On NixOS the token early return below would promise a session line the
     // module does not write, so the NixOS decision comes first.
     let seal = match (hooks.seal_kind)(user) {
@@ -3851,13 +3834,14 @@ fn reseal_with(
             return ExitCode::FAILURE;
         }
     };
-    // What is armed, which this command re-binds as it is.
-    // Query cheap KeyringMetadata first (envelope-only, no TPM probe), falling
-    // back to legacy KeyringInfo only on exact legacy unknown-request replies.
-    // Any transport/daemon failure or unidentified armed envelope (whether from
-    // KeyringMetadata or fallback KeyringInfo) aborts before prompting or
-    // sealing so an older daemon or unreadable envelope can never fall back to
-    // `kind: None`, overwrite a GNOME keyring token, or mint a stranded token.
+    // Only meaningful if already armed (we never auto-arm from here). Query
+    // cheap KeyringMetadata first (envelope-only, no TPM probe), falling back
+    // to legacy KeyringInfo only on exact legacy unknown-request replies. Any
+    // transport/daemon/authorization/NSS failure or unidentified armed envelope
+    // (whether from KeyringMetadata or fallback KeyringInfo) aborts before
+    // prompting or sealing so an older daemon or unreadable envelope can never
+    // fall back to `kind: None`, overwrite a GNOME keyring token, or mint a
+    // stranded token.
     let (armed_reply, _from_metadata) = crate::keyring_metadata_with(user, &mut send);
     let armed = match armed_reply {
         Ok(Response::KeyringInfo { armed: false, .. }) => {
@@ -3948,8 +3932,9 @@ fn reseal_with(
         out,
         "[reseal] Re-binding '{user}'s sealed secret to the current TPM/PCR state."
     );
-    let Some(pw) = (hooks.prompt)() else {
-        return ExitCode::from(2);
+    let pw = match (hooks.prompt)() {
+        Ok(pw) => pw,
+        Err(code) => return code,
     };
     let reply = send(&Request::SealPassword {
         kind: Some(kind),
@@ -4017,13 +4002,19 @@ pub(crate) fn prompt_login_password_checked(
     // Sampled once, and used only to decide whether a confirm prompt makes
     // sense; `read_password` makes the same terminal/pipe split itself.
     let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin());
-    let pw = crate::read_password("Login password: ").map_err(PasswordPromptError::Read)?;
+    prompt_login_password_checked_with(interactive, crate::read_password)
+}
+
+fn prompt_login_password_checked_with(
+    interactive: bool,
+    mut read: impl FnMut(&str) -> Result<zeroize::Zeroizing<String>, String>,
+) -> Result<zeroize::Zeroizing<String>, PasswordPromptError> {
+    let pw = read("Login password: ").map_err(PasswordPromptError::Read)?;
     // Confirm only on a terminal. On a pipe there is nothing to retype: a
     // second read would consume the NEXT line of the script's stdin and
     // compare the password against whatever happened to follow it.
     if interactive {
-        let again =
-            crate::read_password("Confirm login password: ").map_err(PasswordPromptError::Read)?;
+        let again = read("Confirm login password: ").map_err(PasswordPromptError::Read)?;
         if pw != again {
             return Err(PasswordPromptError::Mismatch);
         }
@@ -4039,9 +4030,9 @@ mod reseal_tests {
     use super::*;
     use irlume_common::{KeyringSecretKind, SecretBytes};
 
-    fn run_reseal_case(
+    fn run_reseal_case_result(
         send: impl FnMut(&Request) -> Result<Response, String>,
-        password: Option<&str>,
+        password: Result<&str, ExitCode>,
     ) -> (ExitCode, String, String, bool) {
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -4068,6 +4059,13 @@ mod reseal_tests {
         )
     }
 
+    fn run_reseal_case(
+        send: impl FnMut(&Request) -> Result<Response, String>,
+        password: Option<&str>,
+    ) -> (ExitCode, String, String, bool) {
+        run_reseal_case_result(send, password.ok_or_else(|| ExitCode::from(2)))
+    }
+
     #[test]
     fn reseal_refuses_unidentified_armed_envelope_on_legacy_keyring_info_fallback() {
         for legacy_err in ["bad request", "no such request"] {
@@ -4076,7 +4074,6 @@ mod reseal_tests {
                 |req| {
                     seen.push(req.clone());
                     Ok(match req {
-                        Request::HasSealedPassword { .. } => Response::HasPassword(true),
                         Request::KeyringMetadata { .. } => Response::Error(legacy_err.into()),
                         Request::KeyringInfo { .. } => Response::KeyringInfo {
                             armed: true,
@@ -4123,7 +4120,6 @@ mod reseal_tests {
             |req| {
                 seen.push(req.clone());
                 Ok(match req {
-                    Request::HasSealedPassword { .. } => Response::HasPassword(true),
                     Request::KeyringMetadata { .. } => Response::KeyringInfo {
                         armed: true,
                         policy: None,
@@ -4158,7 +4154,6 @@ mod reseal_tests {
             let (code, out, err, prompted) = run_reseal_case(
                 |req| {
                     Ok(match req {
-                        Request::HasSealedPassword { .. } => Response::HasPassword(true),
                         Request::KeyringMetadata { .. } => Response::KeyringInfo {
                             armed: true,
                             policy: None,
@@ -4208,7 +4203,6 @@ mod reseal_tests {
         let (code, out, err, prompted) = run_reseal_case(
             |req| {
                 Ok(match req {
-                    Request::HasSealedPassword { .. } => Response::HasPassword(true),
                     Request::KeyringMetadata { .. } => Response::Error("bad request".into()),
                     Request::KeyringInfo { .. } => Response::KeyringInfo {
                         armed: true,
@@ -4231,32 +4225,173 @@ mod reseal_tests {
         assert_eq!(sealed_kind, Some(KeyringSecretKind::LoginPassword));
         assert!(out.contains("re-bound to current PCRs"), "{out}");
     }
+
+    #[test]
+    fn reseal_skips_has_sealed_password_and_surfaces_auth_and_nss_errors() {
+        for msg in [
+            "not authorized to inspect bob",
+            "could not resolve user 'bob'",
+        ] {
+            let mut seen = Vec::new();
+            let (code, out, err, prompted) = run_reseal_case(
+                |req| {
+                    seen.push(req.clone());
+                    Ok(match req {
+                        Request::KeyringMetadata { .. } => Response::Error(msg.into()),
+                        _ => Response::Error("unexpected request".into()),
+                    })
+                },
+                Some("pw"),
+            );
+            assert_eq!(code, ExitCode::FAILURE, "{msg}: {out}\n{err}");
+            assert!(!prompted, "{msg}: must not prompt on error");
+            assert!(
+                matches!(seen.as_slice(), [Request::KeyringMetadata { .. }]),
+                "{msg}: must query KeyringMetadata directly without HasSealedPassword: {seen:?}"
+            );
+            assert!(
+                err.contains(msg) && !err.contains("daemon unreachable"),
+                "{msg}: must preserve daemon error without claiming daemon unreachable: {err}"
+            );
+        }
+
+        // Unarmed metadata reports usage exit code 2 without extra probes.
+        let mut seen = Vec::new();
+        let (code, _out, err, prompted) = run_reseal_case(
+            |req| {
+                seen.push(req.clone());
+                Ok(Response::KeyringInfo {
+                    armed: false,
+                    policy: None,
+                    pcrs: Vec::new(),
+                    drifted: None,
+                    kind: None,
+                })
+            },
+            Some("pw"),
+        );
+        assert_eq!(code, ExitCode::from(2));
+        assert!(!prompted);
+        assert!(matches!(seen.as_slice(), [Request::KeyringMetadata { .. }]));
+        assert!(err.contains("has no sealed secret"), "{err}");
+
+        // Prompt read I/O failure propagates exit code 1; invalid input propagates exit code 2.
+        for (prompt_err, want_code) in [
+            (ExitCode::FAILURE, ExitCode::FAILURE),
+            (ExitCode::from(2), ExitCode::from(2)),
+        ] {
+            let (code, _out, _err, prompted) = run_reseal_case_result(
+                |req| {
+                    Ok(match req {
+                        Request::KeyringMetadata { .. } => Response::KeyringInfo {
+                            armed: true,
+                            policy: None,
+                            pcrs: Vec::new(),
+                            drifted: None,
+                            kind: Some(KeyringSecretKind::LoginPassword),
+                        },
+                        _ => Response::Error("unexpected request".into()),
+                    })
+                },
+                Err(prompt_err),
+            );
+            assert!(prompted);
+            assert_eq!(code, want_code);
+        }
+    }
+
+    #[test]
+    fn prompt_login_password_with_distinguishes_io_error_from_input_error() {
+        let mut err = Vec::new();
+        let res = prompt_login_password_with(
+            true,
+            |_| Err("could not read password: broken tty".into()),
+            &mut err,
+        );
+        assert_eq!(res.unwrap_err(), ExitCode::FAILURE);
+        assert!(String::from_utf8(err).unwrap().contains("broken tty"));
+
+        let mut err = Vec::new();
+        let mut replies = [
+            Ok(zeroize::Zeroizing::new("secret".to_string())),
+            Err("could not read password: eof".into()),
+        ]
+        .into_iter();
+        let res = prompt_login_password_with(true, |_| replies.next().unwrap(), &mut err);
+        assert_eq!(res.unwrap_err(), ExitCode::FAILURE);
+        assert!(String::from_utf8(err).unwrap().contains("eof"));
+
+        let mut err = Vec::new();
+        let mut replies = [
+            Ok(zeroize::Zeroizing::new("one".to_string())),
+            Ok(zeroize::Zeroizing::new("two".to_string())),
+        ]
+        .into_iter();
+        let res = prompt_login_password_with(true, |_| replies.next().unwrap(), &mut err);
+        assert_eq!(res.unwrap_err(), ExitCode::from(2));
+        assert!(String::from_utf8(err).unwrap().contains("do not match"));
+
+        let mut err = Vec::new();
+        let res = prompt_login_password_with(
+            false,
+            |_| Ok(zeroize::Zeroizing::new(String::new())),
+            &mut err,
+        );
+        assert_eq!(res.unwrap_err(), ExitCode::from(2));
+        assert!(String::from_utf8(err).unwrap().contains("empty password"));
+
+        let mut err = Vec::new();
+        let res = prompt_login_password_with(
+            false,
+            |_| Ok(zeroize::Zeroizing::new("okpw".to_string())),
+            &mut err,
+        );
+        assert_eq!(res.unwrap().as_str(), "okpw");
+        assert!(err.is_empty());
+    }
 }
 
 /// Shared no-echo login-password prompt with a confirm step (catches typos that
 /// would silently break wallet unlock). Falls back to a single piped stdin line
-/// for scripts/tests. Returns `None` on mismatch / empty / read error.
+/// for scripts/tests. Returns `ExitCode::FAILURE` on a read I/O error and
+/// `ExitCode::from(2)` on mismatch or empty input.
 ///
 /// Reads through [`crate::read_password`], so the password and its confirm copy
 /// are both wiped on drop. Callers must keep the value inside the wrapper:
 /// anything that leaves it, such as `to_string()` or `format!`, produces a
 /// plain `String` that nothing wipes.
-pub(crate) fn prompt_login_password() -> Option<zeroize::Zeroizing<String>> {
-    match prompt_login_password_checked() {
-        Ok(pw) => Some(pw),
+fn prompt_login_password_for_reseal() -> Result<zeroize::Zeroizing<String>, ExitCode> {
+    let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin());
+    let mut stderr = std::io::stderr();
+    prompt_login_password_with(interactive, crate::read_password, &mut stderr)
+}
+
+fn prompt_login_password_with(
+    interactive: bool,
+    read: impl FnMut(&str) -> Result<zeroize::Zeroizing<String>, String>,
+    err: &mut dyn std::io::Write,
+) -> Result<zeroize::Zeroizing<String>, ExitCode> {
+    match prompt_login_password_checked_with(interactive, read) {
+        Ok(pw) => Ok(pw),
         Err(PasswordPromptError::Read(e)) => {
-            eprintln!("{e}");
-            None
+            let _ = writeln!(err, "{e}");
+            Err(ExitCode::FAILURE)
         }
         Err(PasswordPromptError::Mismatch) => {
-            eprintln!("passwords do not match; aborted (nothing changed).");
-            None
+            let _ = writeln!(err, "passwords do not match; aborted (nothing changed).");
+            Err(ExitCode::from(2))
         }
         Err(PasswordPromptError::Empty) => {
-            eprintln!("empty password; aborted.");
-            None
+            let _ = writeln!(err, "empty password; aborted.");
+            Err(ExitCode::from(2))
         }
     }
+}
+
+/// Convenience wrapper over [`prompt_login_password_for_reseal`] for flows that
+/// collapse all prompt aborts to `None`.
+pub(crate) fn prompt_login_password() -> Option<zeroize::Zeroizing<String>> {
+    prompt_login_password_for_reseal().ok()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

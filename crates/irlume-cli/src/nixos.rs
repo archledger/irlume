@@ -194,41 +194,109 @@ fn nixos_seal_kind(
     ))
 }
 
+const INITIAL_GETPWNAM_BUF: usize = 16 * 1024;
+const MAX_GETPWNAM_BUF: usize = 1024 * 1024;
+
 /// Resolve a user name to its home directory via NSS (`getpwnam_r`). `None`
-/// if the account is absent or names no home.
-fn home_for_name(name: &str) -> Option<PathBuf> {
+/// if the account is absent or names no home. Shared with `gkr_session` so
+/// account home lookups stay in-process without forking `getent` from `PATH`.
+pub(crate) fn home_for_name(name: &str) -> Option<PathBuf> {
     let name = std::ffi::CString::new(name).ok()?;
-    // SAFETY: `passwd` is a plain C struct of integers and pointers, for
-    // which all-zero bytes are a valid value; getpwnam_r fills it in.
-    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut buf = vec![0 as libc::c_char; 16 * 1024];
-    let mut result: *mut libc::passwd = std::ptr::null_mut();
-    // SAFETY: every pointer is valid for the call and `buf.len()` is the
-    // buffer's real size. On success `result` points at `entry`, whose
-    // strings point into `buf`, which outlives every read below.
-    let rc = unsafe {
-        libc::getpwnam_r(
-            name.as_ptr(),
-            &mut entry,
-            buf.as_mut_ptr(),
-            buf.len(),
-            &mut result,
-        )
-    };
-    if rc != 0 || result.is_null() || entry.pw_dir.is_null() {
-        return None;
+    home_for_name_with(
+        INITIAL_GETPWNAM_BUF,
+        MAX_GETPWNAM_BUF,
+        |entry, buf, result| {
+            // SAFETY: every pointer is valid for the call and `buf.len()` is the
+            // buffer's real size. On success `result` points at `entry`, whose
+            // strings point into `buf`, which outlives every read below.
+            unsafe { libc::getpwnam_r(name.as_ptr(), entry, buf.as_mut_ptr(), buf.len(), result) }
+        },
+    )
+}
+
+fn home_for_name_with(
+    initial_size: usize,
+    max_size: usize,
+    mut lookup: impl FnMut(
+        *mut libc::passwd,
+        &mut [libc::c_char],
+        *mut *mut libc::passwd,
+    ) -> libc::c_int,
+) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let mut size = initial_size.max(1);
+    loop {
+        // SAFETY: `passwd` is a plain C struct of integers and pointers, for
+        // which all-zero bytes are a valid value; `lookup` fills it in.
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut buf = vec![0 as libc::c_char; size];
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let rc = lookup(&mut entry, &mut buf, &mut result);
+        if rc == libc::EINTR {
+            continue;
+        }
+        if rc == libc::ERANGE {
+            let next = size.saturating_mul(2);
+            if next <= size || next > max_size {
+                return None;
+            }
+            size = next;
+            continue;
+        }
+        if rc != 0 || result.is_null() || entry.pw_dir.is_null() {
+            return None;
+        }
+        // SAFETY: `pw_dir` is non-null and points at a NUL-terminated string in
+        // `buf`, which is still alive.
+        let bytes = unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) }.to_bytes();
+        return (!bytes.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(bytes)));
     }
-    // SAFETY: `pw_dir` is non-null and points at a NUL-terminated string in
-    // `buf`, which is still alive.
-    let dir = unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) };
-    let dir = dir.to_str().ok()?;
-    (!dir.is_empty()).then(|| PathBuf::from(dir))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use KeyringSecretKind as K;
+
+    #[test]
+    fn home_for_name_with_retries_eintr_grows_on_erange_and_preserves_non_utf8() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let mut calls = Vec::new();
+        let home = home_for_name_with(8, 64, |entry, buf, result| {
+            calls.push(buf.len());
+            match calls.len() {
+                1 => libc::EINTR,
+                2 => libc::ERANGE,
+                _ => {
+                    let raw = b"/home/u\xff\0";
+                    for (dst, &b) in buf.iter_mut().zip(raw.iter()) {
+                        *dst = b as libc::c_char;
+                    }
+                    // SAFETY: `entry` and `result` are valid pointers supplied by `home_for_name_with`.
+                    unsafe {
+                        (*entry).pw_dir = buf.as_mut_ptr();
+                        *result = entry;
+                    }
+                    0
+                }
+            }
+        });
+        assert_eq!(calls, vec![8, 8, 16]);
+        assert_eq!(
+            home.as_deref().map(|p| p.as_os_str().as_bytes()),
+            Some(&b"/home/u\xff"[..])
+        );
+
+        let mut cap_calls = Vec::new();
+        let capped = home_for_name_with(8, 16, |_, buf, _| {
+            cap_calls.push(buf.len());
+            libc::ERANGE
+        });
+        assert_eq!(cap_calls, vec![8, 16]);
+        assert!(capped.is_none());
+    }
 
     #[test]
     fn only_an_os_release_id_of_nixos_is_nixos() {

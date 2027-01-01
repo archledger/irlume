@@ -5,6 +5,8 @@ All notable changes to irlume are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [0.22.0] - 2027-01-01
+
 ### Added
 
 - Add the immutable and atomic Linux user guide (`docs/user/IMMUTABLE.md`)
@@ -5064,7 +5066,8 @@ All notable changes to irlume are documented here. This project adheres to
 
 Older releases (`0.15.0` back to `0.1.0`) are preserved verbatim in [docs/changelog-archive.md](docs/changelog-archive.md).
 
-[Unreleased]: https://github.com/archledger/irlume/compare/v0.21.0...HEAD
+[Unreleased]: https://github.com/archledger/irlume/compare/v0.22.0...HEAD
+[0.22.0]: https://github.com/archledger/irlume/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/archledger/irlume/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/archledger/irlume/compare/v0.19.1...v0.20.0
 [0.19.1]: https://github.com/archledger/irlume/compare/v0.19.0...v0.19.1

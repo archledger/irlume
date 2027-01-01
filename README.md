@@ -119,7 +119,7 @@ sudo apt install ./irlume_*.deb
 Download and inspect the release-pinned script before running it:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/archledger/irlume/v0.21.0/scripts/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/archledger/irlume/v0.22.0/scripts/install.sh -o install.sh
 less install.sh && sh install.sh
 ```
 
@@ -165,7 +165,7 @@ See [Contributing](.github/CONTRIBUTING.md) for project guidelines.
 
 ## Status
 
-**v0.21.0 is the latest published release.**
+**v0.22.0 is the latest published release.**
 Recorded face-authentication results cover Fedora, Ubuntu and
 Arch; Debian install checks and a NixOS module are also available. Build and
 test dates differ: see the [support matrix and dated validation record](docs/user/PLATFORMS.md).

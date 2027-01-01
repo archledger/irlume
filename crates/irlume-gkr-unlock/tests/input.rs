@@ -159,32 +159,24 @@ fn hardens_process_before_reading_secret_from_stdin() {
 }
 
 fn current_non_root_username() -> Option<String> {
-    // SAFETY: `geteuid` takes no arguments and cannot fail.
-    let uid = unsafe { libc::geteuid() };
+    let uid_out = Command::new("id").arg("-u").output().ok()?;
+    if !uid_out.status.success() {
+        return None;
+    }
+    let uid: u32 = std::str::from_utf8(&uid_out.stdout)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
     if uid == 0 {
         return None;
     }
-    let mut buf = vec![0u8; 16384];
-    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
-    let mut result = std::ptr::null_mut();
-    // SAFETY: `getpwuid_r` writes into `pwd` and `buf` and sets `result` to
-    // `&mut pwd` on success or null if absent.
-    let rc = unsafe {
-        libc::getpwuid_r(
-            uid,
-            pwd.as_mut_ptr(),
-            buf.as_mut_ptr().cast::<libc::c_char>(),
-            buf.len(),
-            &mut result,
-        )
-    };
-    if rc != 0 || result.is_null() {
+    let name_out = Command::new("id").arg("-un").output().ok()?;
+    if !name_out.status.success() {
         return None;
     }
-    // SAFETY: `result` is non-null, so `pwd` holds a valid NUL-terminated
-    // `pw_name` pointer inside `buf`.
-    let name = unsafe { std::ffi::CStr::from_ptr((*result).pw_name) };
-    name.to_str().ok().map(str::to_owned)
+    let name = std::str::from_utf8(&name_out.stdout).ok()?.trim();
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 fn helper_with_env(args: &[&str], input: &[u8], envs: &[(&str, &std::path::Path)]) -> Output {

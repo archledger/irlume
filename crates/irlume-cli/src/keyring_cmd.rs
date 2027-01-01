@@ -235,9 +235,13 @@ pub(crate) fn validate_user_only_args(
 ) -> Result<(), String> {
     let mut i = usize::from(args.first().map(String::as_str) == Some(cmd));
     let mut saw_sub = false;
+    let mut saw_user = false;
     while i < args.len() {
         let arg = args[i].as_str();
         if arg == "--user" {
+            if saw_user {
+                return Err(format!("{cmd}: duplicate --user option"));
+            }
             match args.get(i + 1).map(String::as_str) {
                 None => return Err(format!("{cmd}: --user requires a username")),
                 Some("") => return Err(format!("{cmd}: --user requires a non-empty username")),
@@ -246,12 +250,24 @@ pub(crate) fn validate_user_only_args(
                         "{cmd}: --user requires a username (got option '{val}')"
                     ));
                 }
-                Some(_) => i += 2,
+                Some(_) => {
+                    saw_user = true;
+                    i += 2;
+                }
             }
         } else if let Some(val) = arg.strip_prefix("--user=") {
+            if saw_user {
+                return Err(format!("{cmd}: duplicate --user option"));
+            }
             if val.is_empty() {
                 return Err(format!("{cmd}: --user requires a non-empty username"));
             }
+            if val.starts_with('-') {
+                return Err(format!(
+                    "{cmd}: --user requires a username (got option '{val}')"
+                ));
+            }
+            saw_user = true;
             i += 1;
         } else if allow_force && arg == "--force" {
             i += 1;
@@ -1112,6 +1128,31 @@ mod keyring_status_tests {
             (argv(&["reseal", "--usr", "bob"]), "reseal", None, false),
             (argv(&["reseal", "--user="]), "reseal", None, false),
             (argv(&["reseal", "--force"]), "reseal", None, false),
+            (
+                argv(&["keyring", "forget", "--user", "alice", "--user", "bob"]),
+                "keyring",
+                Some("forget"),
+                true,
+            ),
+            (
+                argv(&["keyring", "forget", "--user=alice", "--user", "bob"]),
+                "keyring",
+                Some("forget"),
+                true,
+            ),
+            (
+                argv(&["recovery", "forget", "--user", "alice", "--user=bob"]),
+                "recovery",
+                Some("forget"),
+                false,
+            ),
+            (
+                argv(&["keyring", "forget", "--user=-bob"]),
+                "keyring",
+                Some("forget"),
+                true,
+            ),
+            (argv(&["reseal", "--user=-bob"]), "reseal", None, false),
         ] {
             assert!(
                 validate_user_only_args(&args, cmd, sub, allow_force).is_err(),

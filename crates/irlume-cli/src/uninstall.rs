@@ -2609,8 +2609,9 @@ impl VerifiedTree {
     /// deleting them or poisoning `left`. Never follows symlinks, re-verifies
     /// `(dev, ino, uid, nlink)` and envelope kind through an `O_NOFOLLOW`
     /// pinned descriptor right before unlinking, never deletes a `root_uid`-
-    /// owned GNOME keyring token, records any refusal or error into `left`,
-    /// and increments `cleared` only for envelopes actually removed.
+    /// owned GNOME keyring token, ignores concurrent `NotFound` at unlink,
+    /// records any refusal or error into `left`, and increments `cleared` only
+    /// for envelopes actually removed.
     fn disarm_with(
         &self,
         root_uid: u32,
@@ -2815,6 +2816,7 @@ impl VerifiedTree {
             let pinned_file = pinned.join(&entry.file_name);
             match unlink(&pinned_file) {
                 Ok(()) => cleared += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => {
                     eprintln!(
                         "{}",
@@ -7369,6 +7371,20 @@ mod tests {
         assert!(
             chmod_left.is_empty(),
             "user-owned chmod 000 keyring/ must not DoS uninstall: {chmod_left:?}"
+        );
+
+        // 5. Concurrent `NotFound` at unlink (envelope removed right before
+        //    unlink) must neither increment `cleared` nor poison `left`.
+        std::fs::remove_file(keyring.join("forged.json")).unwrap();
+        std::fs::write(keyring.join("raced.json"), PASSWORD_ENVELOPE).unwrap();
+        let (raced_cleared, raced_left) = tree.disarm_with(my_uid, &mut |path| {
+            std::fs::remove_file(path)?;
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        });
+        assert_eq!(raced_cleared, 0);
+        assert!(
+            raced_left.is_empty(),
+            "concurrent NotFound at unlink must not abort uninstall: {raced_left:?}"
         );
 
         let _ = std::fs::remove_dir_all(&base);

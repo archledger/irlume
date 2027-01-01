@@ -31,8 +31,8 @@ use super::grammar::{
 use super::stanzas::{inert_line, BACKUP, CREATED_PREFIX, INERT_TAG, KEYRING_TAG};
 use super::transform::{
     holds_irlume_line, is_irlume_line, jump_could_count_irlume_lines, recipe_has_no_anchor,
-    removal_preserves_continuations, scope_attempt_markers, unwire_lines, wire_greeter_impl,
-    wire_lock, wire_polkit_service, wire_verify_service, without_irlume_lines,
+    removal_preserves_continuations, scope_attempt_markers, unwire_lines, wire_fp_greeter,
+    wire_greeter_impl, wire_lock, wire_polkit_service, wire_verify_service, without_irlume_lines,
 };
 use super::PlannedChange;
 
@@ -2830,6 +2830,7 @@ fn vendor_gone(i: &Input<'_>, p: &Parsed<'_>, class: Class) -> Decision {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Recipe {
     Greeter,
+    FpGreeter(&'static str),
     Lock,
     Verify,
     Polkit,
@@ -2856,6 +2857,20 @@ fn infer(recipe: Recipe, body: &str) -> Option<Settings> {
         .collect();
     if lines.is_empty() {
         return None;
+    }
+    if matches!(recipe, Recipe::FpGreeter(_)) {
+        if !lines
+            .iter()
+            .all(|t| t.contains(&"keyring") || t.contains(&"reseal"))
+        {
+            return None;
+        }
+        let keyring = lines.iter().any(|t| t.contains(&"keyring"));
+        return Some(Settings {
+            face: false,
+            keyring,
+            ondemand: false,
+        });
     }
     if recipe != Recipe::Greeter {
         return Some(Settings::default());
@@ -2894,6 +2909,7 @@ fn wire_with(recipe: Recipe, settings: Settings, content: &str) -> (String, bool
         Recipe::Greeter => {
             wire_greeter_impl(content, settings.face, settings.keyring, settings.ondemand)
         }
+        Recipe::FpGreeter(service) => wire_fp_greeter(content, service, settings.keyring),
         Recipe::Lock => wire_lock(content),
         Recipe::Verify => wire_verify_service(content),
         Recipe::Polkit => wire_polkit_service(content),
@@ -3453,12 +3469,15 @@ session     include       password-auth
             }
         }
         let fp_keyring = |c: &str| super::super::transform::wire_fp_keyring(c, "gdm-fingerprint");
+        let fp_reseal =
+            |c: &str| super::super::transform::wire_fp_greeter(c, "gdm-fingerprint", false);
         type OwnedWire = Box<dyn Fn(&str) -> (String, bool)>;
         let mut recipes: Vec<(String, OwnedWire)> = vec![
             ("lock".into(), Box::new(wire_lock)),
             ("verify".into(), Box::new(wire_verify_service)),
             ("polkit".into(), Box::new(wire_polkit_service)),
             ("fingerprint keyring".into(), Box::new(fp_keyring)),
+            ("fingerprint reseal".into(), Box::new(fp_reseal)),
         ];
         for (face, keyring, ondemand) in [
             (true, true, true),
@@ -3950,6 +3969,107 @@ session     include       password-auth
         );
         let (sudo, _) = wire_verify_service("auth include system-auth\n");
         assert!(infer(Recipe::Verify, &sudo).is_some());
+
+        // Fingerprint greeter (`gdm-fingerprint`): distinguishes keyring+reseal
+        // from reseal-only, and refuses any unrecognized pam_irlume.so rule.
+        let fp_base =
+            "auth required pam_fprintd.so\nsession optional pam_gnome_keyring.so auto_start\n";
+        let (fp_keyring, ok) = wire_fp_greeter(fp_base, "gdm-fingerprint", true);
+        assert!(ok);
+        assert_eq!(
+            infer(Recipe::FpGreeter("gdm-fingerprint"), &fp_keyring),
+            Some(Settings {
+                face: false,
+                keyring: true,
+                ondemand: false,
+            })
+        );
+        let (fp_reseal, ok) = wire_fp_greeter(fp_base, "gdm-fingerprint", false);
+        assert!(ok);
+        assert_eq!(
+            infer(Recipe::FpGreeter("gdm-fingerprint"), &fp_reseal),
+            Some(Settings::default())
+        );
+        assert_eq!(infer(Recipe::FpGreeter("gdm-fingerprint"), fp_base), None);
+        let fp_keyring_with_stray = format!("{fp_keyring}auth optional pam_irlume.so wait\n");
+        assert_eq!(
+            infer(Recipe::FpGreeter("gdm-fingerprint"), &fp_keyring_with_stray),
+            None,
+            "an unrecognized pam_irlume rule beside keyring must return None"
+        );
+        let fp_reseal_with_stray = format!("{fp_reseal}auth optional pam_irlume.so wait\n");
+        assert_eq!(
+            infer(Recipe::FpGreeter("gdm-fingerprint"), &fp_reseal_with_stray),
+            None,
+            "an unrecognized pam_irlume rule beside reseal must return None"
+        );
+    }
+
+    #[test]
+    fn maintenance_refreshes_and_holds_fp_greeter_overrides() {
+        let vp = "/usr/lib/pam.d/gdm-fingerprint";
+        let fp_v1 = "#%PAM-1.0\n\
+auth        required      pam_fprintd.so\n\
+account     include       password-auth\n\
+session     optional      pam_gnome_keyring.so auto_start\n";
+        let fp_v2 = "#%PAM-1.0\n\
+auth        required      pam_fprintd.so\n\
+account     include       password-auth\n\
+session     optional      pam_gnome_keyring.so auto_start\n\
+session     optional      pam_oo7.so\n";
+
+        // Keyring+reseal override refreshes cleanly on vendor update.
+        let keyring_file = {
+            let (w, ok) = wire_fp_greeter(&base(fp_v1), "gdm-fingerprint", true);
+            assert!(ok);
+            render(vp, fp_v1, &w)
+        };
+        let Maintenance::Refresh(fresh_kr) = maintenance(
+            Recipe::FpGreeter("gdm-fingerprint"),
+            &keyring_file,
+            vp,
+            Some(fp_v2),
+        ) else {
+            panic!("unedited gdm-fingerprint keyring override must refresh");
+        };
+        assert!(fresh_kr.contains("pam_oo7.so"));
+        assert_eq!(irlume_lines(&fresh_kr), irlume_lines(&keyring_file));
+
+        // Reseal-only override refreshes cleanly without adding a keyring line.
+        let reseal_file = {
+            let (w, ok) = wire_fp_greeter(&base(fp_v1), "gdm-fingerprint", false);
+            assert!(ok);
+            render(vp, fp_v1, &w)
+        };
+        let Maintenance::Refresh(fresh_rs) = maintenance(
+            Recipe::FpGreeter("gdm-fingerprint"),
+            &reseal_file,
+            vp,
+            Some(fp_v2),
+        ) else {
+            panic!("unedited gdm-fingerprint reseal override must refresh");
+        };
+        assert!(fresh_rs.contains("pam_oo7.so"));
+        assert_eq!(irlume_lines(&fresh_rs), irlume_lines(&reseal_file));
+        assert!(!fresh_rs.contains("pam_irlume.so keyring"));
+
+        // An override carrying an unrecognized pam_irlume.so rule alongside
+        // keyring holds with UnknownSettings instead of silently dropping it.
+        let unknown_file = {
+            let (w, ok) = wire_fp_greeter(&base(fp_v1), "gdm-fingerprint", true);
+            assert!(ok);
+            let with_unknown = format!("{w}auth optional pam_irlume.so wait\n");
+            render(vp, fp_v1, &with_unknown)
+        };
+        assert_eq!(
+            maintenance(
+                Recipe::FpGreeter("gdm-fingerprint"),
+                &unknown_file,
+                vp,
+                Some(fp_v2),
+            ),
+            Maintenance::Blocked(Hold::UnknownSettings)
+        );
     }
 
     /// A legacy override with a continued line and CRLF endings on its other

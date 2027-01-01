@@ -70,6 +70,49 @@ pub(super) fn recorded_entry(service: &str, flags: Flags) -> RecordedRecipe {
     }
 }
 
+fn read_existing_recipes(path: &Path, verb: &str) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(format!(
+            "could not {verb} {} (existing record unreadable: {e})",
+            path.display()
+        )),
+    }
+}
+
+fn write_recipes_file(
+    path: &Path,
+    before: Option<&str>,
+    entries: &[RecordedRecipe],
+) -> Result<(), String> {
+    let mut text = serde_json::to_string(entries).map_err(|e| e.to_string())?;
+    text.push('\n');
+    // Admission reads the record only as a regular 0644 file of root's
+    // (`trusted_open`), so the same bytes in any other shape are rewritten.
+    if before == Some(text.as_str()) && written_as_recorded(path) {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    // A fresh file of this process's, created 0644 before the rename
+    // publishes it; the mode the old file had is not carried over.
+    irlume_common::write_atomic_mode(path, text.as_bytes(), 0o644)
+        .and_then(|()| {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
+        })
+        .map_err(|e| format!("could not write {}: {e}", path.display()))
+}
+
 /// Record, in the recipe file at `path`, the variant each greeter of
 /// `updates` was wired with (`Some`), or that it is not wired (`None`), and
 /// keep every other entry. The file is root's, mode 0644, written
@@ -79,25 +122,12 @@ pub(super) fn recorded_entry(service: &str, flags: Flags) -> RecordedRecipe {
 /// # Errors
 /// The file could not be written or removed.
 pub(super) fn record_recipes(path: &Path, updates: &[(&str, Option<Flags>)]) -> Result<(), String> {
-    let any_write = updates.iter().any(|(_, flags)| flags.is_some());
-    let before = match std::fs::read_to_string(path) {
-        Ok(text) => Some(text),
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
-            ) =>
-        {
-            None
-        }
-        Err(e) => {
-            let verb = if any_write { "write" } else { "remove" };
-            return Err(format!(
-                "could not {verb} {} (existing record unreadable: {e})",
-                path.display()
-            ));
-        }
+    let verb = if updates.iter().any(|(_, flags)| flags.is_some()) {
+        "write"
+    } else {
+        "remove"
     };
+    let before = read_existing_recipes(path, verb)?;
     let mut entries = before
         .as_deref()
         .and_then(parse_recipes)
@@ -112,24 +142,7 @@ pub(super) fn record_recipes(path: &Path, updates: &[(&str, Option<Flags>)]) -> 
     if entries.is_empty() {
         return remove_login_recipes_at(path);
     }
-    let mut text = serde_json::to_string(&entries).map_err(|e| e.to_string())?;
-    text.push('\n');
-    // Admission reads the record only as a regular 0644 file of root's
-    // (`trusted_open`), so the same bytes in any other shape are rewritten.
-    if before.as_deref() == Some(text.as_str()) && written_as_recorded(path) {
-        return Ok(());
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
-    // A fresh file of this process's, created 0644 before the rename
-    // publishes it; the mode the old file had is not carried over.
-    irlume_common::write_atomic_mode(path, text.as_bytes(), 0o644)
-        .and_then(|()| {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
-        })
-        .map_err(|e| format!("could not write {}: {e}", path.display()))
+    write_recipes_file(path, before.as_deref(), &entries)
 }
 
 /// Whether the record at `path` is what [`record_recipes`] writes: a
@@ -178,37 +191,8 @@ pub(super) fn restore_recipes(
     };
     let mut sorted = entries.to_vec();
     sorted.sort_by(|a, b| a.service.cmp(&b.service));
-    let mut text = serde_json::to_string(&sorted).map_err(|e| e.to_string())?;
-    text.push('\n');
-    let before = match std::fs::read_to_string(path) {
-        Ok(text) => Some(text),
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
-            ) =>
-        {
-            None
-        }
-        Err(e) => {
-            return Err(format!(
-                "could not write {} (existing record unreadable: {e})",
-                path.display()
-            ));
-        }
-    };
-    if before.as_deref() == Some(text.as_str()) && written_as_recorded(path) {
-        return Ok(());
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
-    irlume_common::write_atomic_mode(path, text.as_bytes(), 0o644)
-        .and_then(|()| {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
-        })
-        .map_err(|e| format!("could not write {}: {e}", path.display()))
+    let before = read_existing_recipes(path, "write")?;
+    write_recipes_file(path, before.as_deref(), &sorted)
 }
 
 /// Remove the recipe record, as `irlume uninstall` removes irlume's

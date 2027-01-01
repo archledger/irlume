@@ -1174,22 +1174,7 @@ pub(crate) fn read_event_log() -> EventLogRead {
 /// Firmware-written text from the event log (a UEFI variable name) as
 /// visible ASCII on one bounded line: anything else shows as `?`.
 pub(crate) fn firmware_text(text: &str) -> String {
-    const MAX: usize = 32;
-    let mut out: String = text
-        .chars()
-        .take(MAX)
-        .map(|c| {
-            if c.is_ascii_graphic() || c == ' ' {
-                c
-            } else {
-                '?'
-            }
-        })
-        .collect();
-    if text.chars().count() > MAX {
-        out.push_str("...");
-    }
-    out
+    crate::endorsement_check::visible(text, 32)
 }
 
 /// The `pcr7-binding` check with a typed [`crate::doctor_report::CheckReason`]

@@ -273,7 +273,7 @@ fn date(at: u64) -> String {
 
 /// Untrusted text as visible ASCII on one line of at most `max` characters:
 /// anything else shows as `?`, and a longer text ends in `...`.
-fn visible(text: &str, max: usize) -> String {
+pub(crate) fn visible(text: &str, max: usize) -> String {
     let mut out: String = text
         .chars()
         .take(max)

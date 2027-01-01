@@ -25,7 +25,7 @@ Depending on your desktop and keyring backend, the TPM seals one of three secret
 ## Password changes and firmware updates
 
 - **Password-backed and KDE wallet-key arms:** Check `irlume keyring status` and re-arm with `irlume keyring arm` if needed after a password change. PAM also attempts a best-effort reseal after a typed password login; a failed reseal never blocks sign-in.
-- **After a BIOS, firmware, or Secure Boot update:** If face login matches but your wallet stays locked, check for TPM PCR drift with `irlume diag`. For password-backed and KDE wallet-key arms, re-bind with `sudo irlume reseal`. For a GNOME keyring token arm, `sudo irlume reseal` exits without re-binding; sign in once with your typed password at the wired login screen so the token re-binds itself from its password wrap.
+- **After a BIOS, firmware, or Secure Boot update:** If face login matches but your wallet stays locked, check for TPM PCR drift with `irlume diag`. For password-backed and KDE wallet-key arms, re-bind with `irlume reseal`. For a GNOME keyring token arm, `irlume reseal` exits without re-binding; sign in once with your typed password at the wired login screen so the token re-binds itself from its password wrap.
 - **Fingerprint login:** Releases the sealed secret on irlume's `reseal` session line, routed by secret kind ([ADR-0003](../architecture/adr/0003-fingerprint-keyring-unlock.md)).
 
 ## KDE Plasma (KWallet)

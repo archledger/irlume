@@ -3123,15 +3123,7 @@ fn default_output_path() -> PathBuf {
     PathBuf::from(format!("irlume-support-{}.txt", utc_filename_timestamp()))
 }
 
-pub(crate) fn effective_uid() -> u32 {
-    #[expect(
-        clippy::undocumented_unsafe_blocks,
-        reason = "libc has no safe uid wrapper"
-    )]
-    unsafe {
-        libc::geteuid()
-    }
-}
+pub(crate) use crate::daemon_client::effective_uid;
 
 fn utc_timestamp() -> String {
     format_utc("%Y-%m-%dT%H:%M:%SZ").unwrap_or_else(|| "unknown".into())

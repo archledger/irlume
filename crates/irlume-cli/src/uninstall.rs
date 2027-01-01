@@ -1642,7 +1642,8 @@ fn perform_held_teardown(keep_data: bool, retained: &mut retention::Retention) -
     // reported after the evictions, never what is evicted.
     let kept = kept_keys_in(unit_roots.iter().chain(std::iter::once(&default_root)));
 
-    // 3. Disarm each enrolled user's keyring seal (idempotent), and 4. wipe the
+    // 3. Disarm every non-token TPM keyring seal directly from each keyring
+    //    directory (enrolled and unenrolled accounts alike), and 4. wipe the
     //    per-user enrollment + sealed secrets unless data is being kept. Every
     //    deletion result is collected: a discarded Err here is what let a
     //    failed wipe report itself as "deleted" (PR #337 review), so any
@@ -1666,9 +1667,39 @@ fn perform_held_teardown(keep_data: bool, retained: &mut retention::Retention) -
             retention: RetentionState::Unverified,
         };
     }
-    for user in &users {
-        let _ = irlume_core::keyring::forget_password(user);
-        if !keep_data {
+    let (default_cleared, default_left) = disarm_default_keyring();
+    data_left.extend(default_left);
+    // Source-lane roots: disarm their seals too. The wipe below takes the
+    // whole tree, but a --keep-data uninstall must still disarm, and the
+    // count must reflect only envelopes this teardown actually removed.
+    let (home_cleared, home_left) = disarm_home_trees(&homes);
+    data_left.extend(home_left);
+    let users_cleared = selected_cleared + default_cleared + home_cleared;
+    if !data_left.is_empty() {
+        // Keep every tree on a disarm refusal or deletion failure so a later
+        // recursive wipe cannot erase a refused token or unverified envelope.
+        return TeardownReport {
+            pam_unwired,
+            service_stopped,
+            users_cleared,
+            data_wipe_requested: !keep_data,
+            data_wiped: false,
+            data_left: data_left
+                .into_iter()
+                .chain(std::iter::once(
+                    "remaining state/config trees kept because keyring disarm was incomplete"
+                        .into(),
+                ))
+                .collect(),
+            srk_eviction: SrkOutcome::Kept,
+            da_exempt_srk: DaExemptSrkOutcome::Kept,
+            tpm_target: None,
+            kept_keys: KeptKeys::NotChecked,
+            retention: RetentionState::Unverified,
+        };
+    }
+    if !keep_data {
+        for user in &users {
             if let Err(e) = irlume_core::storage::delete(user) {
                 let path = irlume_core::storage::profile_path(user);
                 eprintln!(
@@ -1679,12 +1710,6 @@ fn perform_held_teardown(keep_data: bool, retained: &mut retention::Retention) -
             }
         }
     }
-    // Source-lane roots: disarm their seals too. The wipe below takes the
-    // whole tree, but a --keep-data uninstall must still disarm, and the
-    // count must reflect every user this teardown actually disarmed (the
-    // default-root enumeration above is blind to these roots for the same
-    // environment reason as the token guard; 2026-09-17 audit).
-    let users_cleared = selected_cleared + users.len() + disarm_home_trees(&homes);
 
     // 4 (cont). Remove the state and config trees: any
     //    remaining sealed envelopes, cameras.conf/settings.conf (and any
@@ -2576,23 +2601,236 @@ impl VerifiedTree {
         Ok((owner == root_uid).then_some(dir))
     }
 
-    /// The accounts with an enrollment in the tree.
-    fn users(&self) -> Vec<String> {
-        fd_path(&self.dir)
-            .map(|dir| irlume_core::storage::list_users_at(&dir))
-            .unwrap_or_default()
+    /// Disarm every trusted `root_uid`-owned non-token envelope in this
+    /// verified tree's `keyring/` directory (enrolled and unenrolled accounts
+    /// alike). Mirrors [`Self::sweep`]'s trust boundary: non-root files,
+    /// corrupt user junk, dangling user symlinks, forged user tokens, and
+    /// hardlinked entries in a non-root `keyring/` dir are ignored without
+    /// deleting them or poisoning `left`. Never follows symlinks, re-verifies
+    /// `(dev, ino, uid, nlink)` and envelope kind through an `O_NOFOLLOW`
+    /// pinned descriptor right before unlinking, never deletes a `root_uid`-
+    /// owned GNOME keyring token, records any refusal or error into `left`,
+    /// and increments `cleared` only for envelopes actually removed.
+    fn disarm_with(
+        &self,
+        root_uid: u32,
+        unlink: &mut impl FnMut(&Path) -> std::io::Result<()>,
+    ) -> (usize, Vec<String>) {
+        self.disarm_inner(root_uid, None, None, unlink)
     }
 
-    /// Delete `user`'s sealed envelope in the tree, if there is one. A
-    /// keyring directory reached through a link is left alone.
-    fn forget(&self, user: &str) -> std::io::Result<()> {
-        let Child::Dir(keyring) = self.keyring()? else {
-            return Ok(());
+    fn disarm_inner(
+        &self,
+        root_uid: u32,
+        dir_owner_override: Option<u32>,
+        entry_owner_override: Option<EntryOwnerOverride<'_>>,
+        unlink: &mut impl FnMut(&Path) -> std::io::Result<()>,
+    ) -> (usize, Vec<String>) {
+        use std::os::unix::fs::MetadataExt as _;
+        let mut cleared = 0;
+        let mut left = Vec::new();
+        let shown = self.path.join("keyring");
+        let dir = match self.keyring() {
+            Ok(Child::Dir(dir)) => dir,
+            Ok(Child::Absent | Child::Link(_) | Child::Other(_)) => return (0, left),
+            // Match `sweep_inner`: judge an unopenable `keyring/` by its own
+            // owner so an unprivileged user cannot DoS uninstall with chmod 000.
+            Err(e) => match self.keyring_owner() {
+                Some(owner) if owner != root_uid => return (0, left),
+                _ => {
+                    left.push(terminal_safe(&format!(
+                        "{} (could not open keyring directory: {e})",
+                        shown.display()
+                    )));
+                    return (0, left);
+                }
+            },
         };
-        match std::fs::remove_file(fd_path(&keyring)?.join(format!("{user}.json"))) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            other => other,
+        let dir_owner = dir_owner_override.or_else(|| dir.metadata().ok().map(|meta| meta.uid()));
+        let pinned = match fd_path(&dir) {
+            Ok(path) => path,
+            Err(e) => {
+                if unreadable_refuses(dir_owner, root_uid) {
+                    left.push(terminal_safe(&format!(
+                        "{} (could not pin keyring directory: {e})",
+                        shown.display()
+                    )));
+                }
+                return (0, left);
+            }
+        };
+        let entries = match irlume_core::keyring::inspect_sealed_at(&pinned) {
+            Ok(entries) => entries,
+            Err(e) => {
+                if unreadable_refuses(dir_owner, root_uid) {
+                    let detail = e
+                        .to_string()
+                        .replace(&pinned.display().to_string(), &shown.display().to_string());
+                    left.push(terminal_safe(&format!(
+                        "{} (keyring disarm failed: {detail})",
+                        shown.display()
+                    )));
+                }
+                return (0, left);
+            }
+        };
+        for entry in entries {
+            let shown_file = shown.join(&entry.file_name);
+            let owner = match entry_owner_override {
+                Some(override_fn) => override_fn(&entry.file_name, entry.owner),
+                None => entry.owner,
+            };
+            match entry.kind {
+                Ok(kind) => {
+                    let nlink = if dir_owner == Some(root_uid) {
+                        None
+                    } else {
+                        entry_regular_nlink(&dir, &entry.file_name)
+                    };
+                    if !sweep_entry_trusted(dir_owner, owner, nlink, root_uid) {
+                        continue;
+                    }
+                    if kind == irlume_core::envelope::SecretKind::GnomeKeyringToken {
+                        left.push(terminal_safe(&format!(
+                            "{} (GNOME token appeared since preflight; token disarm is \
+                             unavailable, so the envelope is left in place)",
+                            shown_file.display()
+                        )));
+                        continue;
+                    }
+                }
+                Err(e) => {
+                    if unreadable_refuses(owner, root_uid) {
+                        left.push(terminal_safe(&format!(
+                            "{} (unreadable root-owned keyring entry left in place: {e})",
+                            shown_file.display()
+                        )));
+                    }
+                    continue;
+                }
+            }
+            // Pin and re-verify the entry through `openat(..., O_NOFOLLOW)`
+            // before unlinking so a concurrent swap in a user-writable
+            // `keyring/` directory can never trick root into deleting a
+            // swapped-in GNOME keyring token, symlink, hardlink, or user file.
+            let opath = match openat_file(
+                &dir,
+                &entry.file_name,
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            ) {
+                Ok(fd) => fd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    left.push(terminal_safe(&format!(
+                        "{} (could not pin envelope before disarm: {e})",
+                        shown_file.display()
+                    )));
+                    continue;
+                }
+            };
+            let meta = match opath.metadata() {
+                Ok(meta) => meta,
+                Err(e) => {
+                    left.push(terminal_safe(&format!(
+                        "{} (could not inspect pinned envelope before disarm: {e})",
+                        shown_file.display()
+                    )));
+                    continue;
+                }
+            };
+            if !meta.is_file()
+                || meta.uid() != root_uid
+                || (dir_owner != Some(root_uid) && meta.nlink() != 1)
+            {
+                left.push(terminal_safe(&format!(
+                    "{} (envelope type, owner, or link count changed before disarm; left in place)",
+                    shown_file.display()
+                )));
+                continue;
+            }
+            let file = match reopen_opath_file(&opath, root_uid) {
+                Ok(file) => file,
+                Err(e) => {
+                    left.push(terminal_safe(&format!(
+                        "{} (could not reopen pinned envelope before disarm: {e})",
+                        shown_file.display()
+                    )));
+                    continue;
+                }
+            };
+            let envelope = match read_pinned_envelope(file) {
+                Ok(env) => env,
+                Err(e) => {
+                    left.push(terminal_safe(&format!(
+                        "{} (unreadable envelope before disarm; left in place: {e})",
+                        shown_file.display()
+                    )));
+                    continue;
+                }
+            };
+            if envelope.secret == irlume_core::envelope::SecretKind::GnomeKeyringToken {
+                left.push(terminal_safe(&format!(
+                    "{} (GNOME token appeared since preflight; token disarm is unavailable, so \
+                     the envelope is left in place)",
+                    shown_file.display()
+                )));
+                continue;
+            }
+            let recheck = match openat_file(
+                &dir,
+                &entry.file_name,
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            ) {
+                Ok(fd) => fd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    left.push(terminal_safe(&format!(
+                        "{} (could not recheck envelope before disarm: {e})",
+                        shown_file.display()
+                    )));
+                    continue;
+                }
+            };
+            let now = match recheck.metadata() {
+                Ok(meta) => meta,
+                Err(e) => {
+                    left.push(terminal_safe(&format!(
+                        "{} (could not re-inspect envelope before disarm: {e})",
+                        shown_file.display()
+                    )));
+                    continue;
+                }
+            };
+            if !now.is_file()
+                || (now.dev(), now.ino(), now.uid(), now.nlink())
+                    != (meta.dev(), meta.ino(), meta.uid(), meta.nlink())
+                || (dir_owner != Some(root_uid) && now.nlink() != 1)
+            {
+                left.push(terminal_safe(&format!(
+                    "{} (envelope identity changed before disarm; left in place)",
+                    shown_file.display()
+                )));
+                continue;
+            }
+            let pinned_file = pinned.join(&entry.file_name);
+            match unlink(&pinned_file) {
+                Ok(()) => cleared += 1,
+                Err(e) => {
+                    eprintln!(
+                        "{}",
+                        terminal_safe(&format!(
+                            "[uninstall] could not disarm keyring seal at {}: {e}",
+                            shown_file.display()
+                        ))
+                    );
+                    left.push(terminal_safe(&format!(
+                        "{} (could not disarm keyring seal: {e})",
+                        shown_file.display()
+                    )));
+                }
+            }
         }
+        (cleared, left)
     }
 
     /// Remove the tree through the directory that holds it, and only while
@@ -2785,6 +3023,35 @@ impl VerifiedTree {
     }
 }
 
+/// Test hook overriding observed entry ownership for mixed-owner directory
+/// unit tests without requiring root privileges.
+type EntryOwnerOverride<'a> = &'a dyn Fn(&std::ffi::OsStr, Option<u32>) -> Option<u32>;
+
+/// Read and validate a [`irlume_core::envelope::SealedEnvelope`] from an
+/// already-opened regular-file descriptor without touching any path again.
+fn read_pinned_envelope(
+    file: std::fs::File,
+) -> Result<irlume_core::envelope::SealedEnvelope, String> {
+    use std::io::Read as _;
+    let max_bytes = irlume_core::envelope::MAX_ENVELOPE_BYTES;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!("sealed envelope exceeds {max_bytes} bytes"));
+    }
+    let envelope: irlume_core::envelope::SealedEnvelope =
+        serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if envelope.version != irlume_core::envelope::CURRENT_VERSION {
+        return Err(format!(
+            "unsupported TPM envelope version: {}",
+            envelope.version
+        ));
+    }
+    Ok(envelope)
+}
+
 /// What a root-owned link at an envelope's name in the open keyring directory
 /// `keyring` seals, when it resolves through trusted `openat` traversal
 /// (rejecting any non-root symlink at any depth, never calling
@@ -2796,7 +3063,6 @@ fn linked_root_envelope(
     name: &std::ffi::OsStr,
     root_uid: u32,
 ) -> Option<irlume_core::envelope::SecretKind> {
-    use std::io::Read as _;
     use std::os::unix::fs::MetadataExt as _;
 
     let link_fd = openat_file(
@@ -2812,34 +3078,96 @@ fn linked_root_envelope(
     let target = readlink_pinned(&link_fd).ok()?;
     let target_opath = resolve_trusted_file_from(keyring, Path::new(&target), root_uid).ok()??;
     let file = reopen_opath_file(&target_opath, root_uid).ok()?;
-    let max_bytes = irlume_core::envelope::MAX_ENVELOPE_BYTES;
-    let mut bytes = Vec::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > max_bytes {
-        return None;
-    }
-    let envelope: irlume_core::envelope::SealedEnvelope = serde_json::from_slice(&bytes).ok()?;
-    if envelope.version != irlume_core::envelope::CURRENT_VERSION {
-        return None;
-    }
-    Some(envelope.secret)
+    read_pinned_envelope(file).ok().map(|env| env.secret)
 }
 
-/// Disarm every seal in the verified trees of `homes`; the number of
-/// enrolled accounts found in them.
-fn disarm_home_trees(homes: &[HomeTree]) -> usize {
-    let mut disarmed = 0;
-    for home in homes {
-        if let HomeTree::Verified(tree) = home {
-            for user in tree.users() {
-                let _ = tree.forget(&user);
-                disarmed += 1;
+/// Disarm every non-token envelope in the default keyring directory, including
+/// accounts without a face enrollment. Refuses GNOME keyring tokens and
+/// unreadable entries, pushes any error into the returned list, and increments
+/// the count only for envelopes actually removed.
+fn disarm_default_keyring() -> (usize, Vec<String>) {
+    disarm_default_keyring_with(
+        &irlume_core::keyring::keyring_dir(),
+        irlume_core::keyring::list_sealed_kinds(),
+        irlume_core::keyring::forget_non_token,
+    )
+}
+
+fn disarm_default_keyring_with(
+    keyring_dir: &Path,
+    listed: irlume_common::Result<Vec<(String, irlume_core::envelope::SecretKind)>>,
+    mut forget: impl FnMut(&str) -> irlume_common::Result<()>,
+) -> (usize, Vec<String>) {
+    let mut cleared = 0;
+    let mut left = Vec::new();
+    let entries = match listed {
+        Ok(entries) => entries,
+        Err(e) => {
+            left.push(terminal_safe(&format!(
+                "{} (keyring disarm failed: {e})",
+                keyring_dir.display()
+            )));
+            return (0, left);
+        }
+    };
+    for (user, kind) in entries {
+        let path = keyring_dir.join(format!("{user}.json"));
+        if kind == irlume_core::envelope::SecretKind::GnomeKeyringToken {
+            left.push(terminal_safe(&format!(
+                "{} (GNOME token appeared since preflight; token disarm is unavailable, so the \
+                 envelope is left in place)",
+                path.display()
+            )));
+            continue;
+        }
+        match forget(&user) {
+            Ok(()) => cleared += 1,
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    terminal_safe(&format!(
+                        "[uninstall] could not disarm keyring seal for {user} at {}: {e}",
+                        path.display()
+                    ))
+                );
+                left.push(terminal_safe(&format!(
+                    "{} (could not disarm keyring seal: {e})",
+                    path.display()
+                )));
             }
         }
     }
-    disarmed
+    (cleared, left)
+}
+
+/// Disarm every trusted root-owned non-token seal in the verified trees of
+/// `homes`. Returns the number of envelopes actually removed and any errors or
+/// refused entries.
+fn disarm_home_trees(homes: &[HomeTree]) -> (usize, Vec<String>) {
+    disarm_home_trees_as(homes, 0)
+}
+
+/// [`disarm_home_trees`] with root's uid injected (for tests that stand in for
+/// root), matching [`wipe_home_trees_as`] and [`VerifiedTree::sweep`].
+fn disarm_home_trees_as(homes: &[HomeTree], root_uid: u32) -> (usize, Vec<String>) {
+    disarm_home_trees_with(homes, root_uid, |path| std::fs::remove_file(path))
+}
+
+fn disarm_home_trees_with(
+    homes: &[HomeTree],
+    root_uid: u32,
+    mut unlink: impl FnMut(&Path) -> std::io::Result<()>,
+) -> (usize, Vec<String>) {
+    let mut cleared = 0;
+    let mut left = Vec::new();
+    for home in homes {
+        if let HomeTree::Verified(tree) = home {
+            let (tree_cleared, tree_left) = tree.disarm_with(root_uid, &mut unlink);
+            cleared += tree_cleared;
+            left.extend(tree_left);
+        }
+    }
+    (cleared, left)
 }
 
 /// Remove the verified trees of `homes`, and return what still holds data
@@ -5790,7 +6118,7 @@ mod tests {
         let mut first_removal = body.len();
         for removal in [
             "selected_keyrings::disarm(",
-            "keyring::forget_password(",
+            "disarm_default_keyring(",
             "storage::delete(",
             "disarm_home_trees(",
             "wipe_data_trees(",
@@ -6308,7 +6636,7 @@ mod tests {
                 "{:?}",
                 sweep.notes
             );
-            assert_eq!(disarm_home_trees(&homes), 0);
+            assert_eq!(disarm_home_trees_as(&homes, dana.uid), (0, Vec::new()));
             // A root-owned symlink stays in `data_left` (keeping the SRK); a
             // non-root user symlink is logged without poisoning `data_wiped`.
             let left_root = wipe_home_trees_as(&homes, dana.uid);
@@ -6781,14 +7109,14 @@ mod tests {
         std::fs::write(tree_path.join("keyring/alice.json"), PASSWORD_ENVELOPE).unwrap();
         let homes = home_trees(std::slice::from_ref(&alice), &base.join("default-state"));
         assert_eq!(homes.len(), 1);
-        let sweep = sealed_token_holders_with(Ok(Vec::new()), &homes, &[], &[], 0).unwrap();
+        let sweep = sealed_token_holders_with(Ok(Vec::new()), &homes, &[], &[], alice.uid).unwrap();
         assert!(
             sweep.holders.is_empty() && sweep.notes.is_empty(),
             "{sweep:?}"
         );
-        assert_eq!(disarm_home_trees(&homes), 1);
+        assert_eq!(disarm_home_trees_as(&homes, alice.uid), (1, Vec::new()));
         assert!(!tree_path.join("keyring/alice.json").exists(), "disarmed");
-        assert!(wipe_home_trees(&homes).is_empty());
+        assert!(wipe_home_trees_as(&homes, alice.uid).is_empty());
         assert!(!tree_path.exists(), "the tree is removed");
         assert!(
             alice.home.join(".local/share").is_dir(),
@@ -6815,8 +7143,8 @@ mod tests {
             "{:?}",
             sweep.notes
         );
-        // --keep-data disarms, and must not reach through the link.
-        assert_eq!(disarm_home_trees(&homes), 1);
+        // --keep-data disarms, and must not reach through the link or claim a removal.
+        assert_eq!(disarm_home_trees_as(&homes, dana.uid), (0, Vec::new()));
         let left = wipe_home_trees_as(&homes, dana.uid);
         assert!(
             left.len() == 1 && left[0].contains("2 symbolic link"),
@@ -6824,6 +7152,225 @@ mod tests {
         );
         assert!(!tree_path.exists());
         assert!(outside_intact(&outside));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn keep_data_disarms_unenrolled_keyring_seals_and_reports_deletion_errors() {
+        let _env_guard = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base =
+            std::env::temp_dir().join(format!("irlume-unenrolled-disarm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // 1. Default keyring dir: unenrolled user's non-token seals are disarmed
+        //    directly from the keyring dir, tokens are kept with an error, and
+        //    unlink failures land in `data_left` without incrementing `cleared`.
+        let default_state = base.join("default-state");
+        let default_kr = default_state.join("keyring");
+        std::fs::create_dir_all(&default_kr).unwrap();
+        let old_state = std::env::var_os("IRLUME_STATE_DIR");
+        let old_kr = std::env::var_os("IRLUME_KEYRING_DIR");
+        std::env::set_var("IRLUME_STATE_DIR", &default_state);
+        std::env::remove_var("IRLUME_KEYRING_DIR");
+
+        // No enrollment files exist in `default_state`, only keyring envelopes.
+        std::fs::write(default_kr.join("unenrolled_pw.json"), PASSWORD_ENVELOPE).unwrap();
+        let kde_envelope =
+            r#"{"version":1,"pcrs":[],"public":"","private":"","secret":"KdeWalletKey"}"#;
+        std::fs::write(default_kr.join("unenrolled_kde.json"), kde_envelope).unwrap();
+        assert!(irlume_core::storage::list_users().is_empty());
+
+        // Simulated deletion error does not increment `cleared` and records `data_left`.
+        let (cleared_err, left_err) = disarm_default_keyring_with(
+            &default_kr,
+            irlume_core::keyring::list_sealed_kinds(),
+            |_| Err(irlume_common::Error::Io("read-only filesystem".into())),
+        );
+        assert_eq!(cleared_err, 0);
+        assert_eq!(left_err.len(), 2, "{left_err:?}");
+        assert!(default_kr.join("unenrolled_pw.json").exists());
+        assert!(default_kr.join("unenrolled_kde.json").exists());
+
+        // Real default disarm removes both unenrolled non-token envelopes.
+        let (cleared, left) = disarm_default_keyring();
+        assert_eq!(cleared, 2);
+        assert!(left.is_empty(), "{left:?}");
+        assert!(!default_kr.join("unenrolled_pw.json").exists());
+        assert!(!default_kr.join("unenrolled_kde.json").exists());
+
+        // GNOME token in default keyring dir is never removed and lands in `data_left`.
+        std::fs::write(default_kr.join("token_user.json"), TOKEN_ENVELOPE).unwrap();
+        let (cleared_tok, left_tok) = disarm_default_keyring();
+        assert_eq!(cleared_tok, 0);
+        assert_eq!(left_tok.len(), 1, "{left_tok:?}");
+        assert!(
+            left_tok[0].contains("token disarm is unavailable"),
+            "{left_tok:?}"
+        );
+        assert!(default_kr.join("token_user.json").exists());
+
+        match old_state {
+            Some(v) => std::env::set_var("IRLUME_STATE_DIR", v),
+            None => std::env::remove_var("IRLUME_STATE_DIR"),
+        }
+        match old_kr {
+            Some(v) => std::env::set_var("IRLUME_KEYRING_DIR", v),
+            None => std::env::remove_var("IRLUME_KEYRING_DIR"),
+        }
+
+        // 2. Verified home tree: unenrolled user's non-token seal is disarmed,
+        //    deletion failure lands in `data_left` with `cleared == 0`, and a
+        //    GNOME token is never deleted.
+        let bob = test_account(&base, "bob");
+        let tree_path = home_state_path(&bob.home);
+        std::fs::create_dir_all(tree_path.join("keyring")).unwrap();
+        // Deliberately NO `<tree>/bob.json` enrollment file.
+        std::fs::write(tree_path.join("keyring/bob.json"), PASSWORD_ENVELOPE).unwrap();
+        let homes = home_trees(std::slice::from_ref(&bob), &base.join("other-default"));
+        assert_eq!(homes.len(), 1);
+
+        let (home_cleared_err, home_left_err) = disarm_home_trees_with(&homes, bob.uid, |_| {
+            Err(std::io::Error::from_raw_os_error(libc::EROFS))
+        });
+        assert_eq!(home_cleared_err, 0);
+        assert_eq!(home_left_err.len(), 1, "{home_left_err:?}");
+        assert!(tree_path.join("keyring/bob.json").exists());
+
+        let (home_cleared, home_left) = disarm_home_trees_as(&homes, bob.uid);
+        assert_eq!(home_cleared, 1);
+        assert!(home_left.is_empty(), "{home_left:?}");
+        assert!(!tree_path.join("keyring/bob.json").exists());
+
+        std::fs::write(tree_path.join("keyring/carol.json"), TOKEN_ENVELOPE).unwrap();
+        let (home_tok_cleared, home_tok_left) = disarm_home_trees_as(&homes, bob.uid);
+        assert_eq!(home_tok_cleared, 0);
+        assert_eq!(home_tok_left.len(), 1, "{home_tok_left:?}");
+        assert!(tree_path.join("keyring/carol.json").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn disarm_home_trees_ignores_user_planted_junk_and_refuses_root_tokens() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = std::env::temp_dir().join(format!(
+            "irlume-home-disarm-trust-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let alice = test_account(&base, "alice");
+        let my_uid = alice.uid;
+        let other_uid = my_uid.wrapping_add(1);
+        let keyring = home_state_path(&alice.home).join("keyring");
+        std::fs::create_dir_all(&keyring).unwrap();
+
+        // Plant user-controlled entries: forged GNOME token, corrupt JSON,
+        // dangling symlink, and a regular non-token envelope.
+        std::fs::write(keyring.join("forged.json"), TOKEN_ENVELOPE).unwrap();
+        std::fs::write(keyring.join("corrupt.json"), b"{not valid json").unwrap();
+        std::os::unix::fs::symlink(base.join("nowhere.json"), keyring.join("dangling.json"))
+            .unwrap();
+        std::fs::write(keyring.join("legit.json"), PASSWORD_ENVELOPE).unwrap();
+
+        // 1. When root_uid != my_uid (all entries are user-owned), neither
+        //    preflight sweep nor disarm_home_trees_as fails, poisons `left`,
+        //    or deletes user files during --keep-data.
+        let homes = home_trees(std::slice::from_ref(&alice), &base.join("default-state"));
+        let sweep = sealed_token_holders_with(Ok(Vec::new()), &homes, &[], &[], other_uid)
+            .expect("user-owned junk must not abort preflight");
+        assert!(sweep.holders.is_empty(), "{sweep:?}");
+        let (cleared, left) = disarm_home_trees_as(&homes, other_uid);
+        assert_eq!(cleared, 0);
+        assert!(
+            left.is_empty(),
+            "user-planted entries must not poison left: {left:?}"
+        );
+        assert!(keyring.join("forged.json").is_file());
+        assert!(keyring.join("corrupt.json").is_file());
+        assert!(std::fs::symlink_metadata(keyring.join("dangling.json")).is_ok());
+        assert!(keyring.join("legit.json").is_file());
+
+        // 2. Mixed owners in the SAME user-owned `keyring/` dir:
+        //    user-planted forged token, corrupt JSON, dangling symlink, AND a
+        //    hardlinked (nlink == 2) entry are all ignored without poisoning
+        //    `left` or being deleted, while the legitimate single-link
+        //    `root_uid`-owned non-token envelope IS disarmed.
+        let hard_src = keyring.join("hardlinked.json");
+        let hard_alias = base.join("hard-alias.json");
+        std::fs::write(&hard_src, PASSWORD_ENVELOPE).unwrap();
+        std::fs::hard_link(&hard_src, &hard_alias).unwrap();
+        let tree = match &homes[0] {
+            HomeTree::Verified(tree) => tree,
+            other => panic!("{other:?}"),
+        };
+        let owner_override = |name: &std::ffi::OsStr, actual: Option<u32>| {
+            if name == "legit.json" || name == "hardlinked.json" {
+                actual
+            } else {
+                Some(other_uid)
+            }
+        };
+        let (mixed_cleared, mixed_left) = tree.disarm_inner(
+            my_uid,
+            Some(other_uid),
+            Some(&owner_override),
+            &mut |path| std::fs::remove_file(path),
+        );
+        assert_eq!(mixed_cleared, 1, "only legit.json should be disarmed");
+        assert!(
+            mixed_left.is_empty(),
+            "user junk and untrusted hardlink must not poison left: {mixed_left:?}"
+        );
+        assert!(!keyring.join("legit.json").exists(), "legit.json disarmed");
+        assert!(
+            keyring.join("forged.json").is_file(),
+            "user forged token left untouched"
+        );
+        assert!(
+            keyring.join("corrupt.json").is_file(),
+            "user corrupt json left untouched"
+        );
+        assert!(
+            std::fs::symlink_metadata(keyring.join("dangling.json")).is_ok(),
+            "user dangling symlink left untouched"
+        );
+        assert!(
+            hard_src.is_file(),
+            "hardlinked envelope in user-owned dir must not be unlinked"
+        );
+        std::fs::remove_file(&hard_alias).unwrap();
+        std::fs::remove_file(&hard_src).unwrap();
+        std::fs::remove_file(keyring.join("corrupt.json")).unwrap();
+        std::fs::remove_file(keyring.join("dangling.json")).unwrap();
+
+        // 3. A genuine `root_uid`-owned `GnomeKeyringToken` is NEVER deleted
+        //    and IS refused in `left`.
+        let (tok_cleared, tok_left) = disarm_home_trees_as(&homes, my_uid);
+        assert_eq!(tok_cleared, 0);
+        assert_eq!(tok_left.len(), 1, "{tok_left:?}");
+        assert!(
+            tok_left[0].contains("token disarm is unavailable"),
+            "{tok_left:?}"
+        );
+        assert!(
+            keyring.join("forged.json").is_file(),
+            "root-owned GNOME token must never be deleted"
+        );
+
+        // 4. An unreadable user-owned `keyring/` directory (`chmod 000`) must
+        //    not fail disarm for `other_uid` (non-root owner check).
+        std::fs::set_permissions(&keyring, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let (chmod_cleared, chmod_left) = disarm_home_trees_as(&homes, other_uid);
+        std::fs::set_permissions(&keyring, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(chmod_cleared, 0);
+        assert!(
+            chmod_left.is_empty(),
+            "user-owned chmod 000 keyring/ must not DoS uninstall: {chmod_left:?}"
+        );
+
         let _ = std::fs::remove_dir_all(&base);
     }
 

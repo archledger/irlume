@@ -335,9 +335,7 @@ pub(crate) fn user_arg(args: &[String]) -> String {
             // always means their own profile: prefer the invoking user.
             std::env::var("SUDO_USER")
                 .ok()
-                // SAFETY: geteuid takes no arguments, reads only this process's own
-                // effective uid, and is specified as always succeeding.
-                .filter(|s| !s.is_empty() && unsafe { libc::geteuid() } == 0)
+                .filter(|s| !s.is_empty() && is_root())
                 .or_else(|| std::env::var("USER").ok())
                 .unwrap_or_else(|| "user".into())
         })
@@ -505,9 +503,13 @@ pub(crate) fn camera_pair_status() -> ((String, String), Option<bool>) {
     .clone()
 }
 
+/// Effective UID of this process.
+pub(crate) fn effective_uid() -> libc::uid_t {
+    // SAFETY: `geteuid` takes no arguments, reads only this process's own
+    // effective UID, and is specified as always succeeding.
+    unsafe { libc::geteuid() }
+}
+
 pub(crate) fn is_root() -> bool {
-    #[expect(clippy::undocumented_unsafe_blocks, reason = "doc backlog")]
-    unsafe {
-        libc::geteuid() == 0
-    }
+    effective_uid() == 0
 }

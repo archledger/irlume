@@ -99,7 +99,8 @@
             };
             pam = sys.config.security.pam.services;
             authCtl = svc: pam.${svc}.rules.auth.irlume.control;
-            login = "[success=1 default=ignore]";
+            authArgs = svc: pam.${svc}.rules.auth.irlume.args;
+            substackLogin = "[success=1 default=ignore]";
             # Current nixpkgs renders SDDM's PAM as a `substack login` line
             # (order 10100) instead of a flat module chain, so the module must
             # place its unseal line before that substack and a pam_permit
@@ -444,6 +445,32 @@
             sufficientOnlyInner = sn: [
               (plain "unix" "sufficient" "/lib/security/pam_unix.so" 11000)
             ];
+            flatSingleUnix = [
+              (plain "unix" "sufficient" "/lib/security/pam_unix.so" 11700)
+              (plain "deny" "required" "/lib/security/pam_deny.so" 12500)
+            ];
+            fatalBeforeFlat = [
+              (plain "deny-early" "required" "/lib/security/pam_deny.so" 10000)
+              (plain "unix" "sufficient" "/lib/security/pam_unix.so" 11700)
+            ];
+            flatThenGate = [
+              (plain "unix" "sufficient" "/lib/security/pam_unix.so" 11700)
+              (plain "nologin" "required" "/lib/security/pam_nologin.so" 12000)
+              (plain "deny" "required" "/lib/security/pam_deny.so" 12500)
+            ];
+            flatThenBracketed = [
+              (plain "unix" "sufficient" "/lib/security/pam_unix.so" 11700)
+              (plain "gate" "[success=ok default=die]" "/lib/security/pam_succeed_if.so" 12000)
+            ];
+            flatThenAllowlist = [
+              (plain "unix" "sufficient" "/lib/security/pam_unix.so" 11700)
+              (plain "allow" "sufficient" "/lib/security/pam_succeed_if.so" 12000)
+              (plain "deny" "required" "/lib/security/pam_deny.so" 12500)
+            ];
+            flatDenyFirst = [
+              (plain "unix" "required" "/lib/security/pam_unix.so" 11700)
+              (plain "deny" "required" "/lib/security/pam_deny.so" 12500)
+            ];
             genText = ''
               # Authentication management.
               auth optional /lib/security/pam_env.so # policy-env (order 10100)
@@ -454,17 +481,22 @@
               (plain "unix" "sufficient" "/lib/security/pam_unix.so" 11000)
             ];
           in
-          # Login greeters keep the keyring in the stack; lock screens grant
-          # outright; text-mode greeters force pam_kwallet to run.
-          assert authCtl "sddm" == login;
-          assert authCtl "gdm-password" == login;
-          assert authCtl "greetd" == login;
-          assert authCtl "ly" == login;
+          # Flat-chain login greeters use `sufficient` with `kr` (so cold face
+          # login succeeds without a sealed login password and still continues
+          # into pam_unix + keyring when one is armed); substack greeters keep
+          # `[success=1 default=ignore]` + pam_permit; lock screens grant
+          # outright without `kr`; text-mode greeters force pam_kwallet to run.
+          assert authCtl "sddm" == "sufficient" && lib.elem "kr" (authArgs "sddm");
+          assert authCtl "gdm-password" == "sufficient" && lib.elem "kr" (authArgs "gdm-password");
+          assert authCtl "greetd" == "sufficient" && lib.elem "kr" (authArgs "greetd");
+          assert authCtl "ly" == "sufficient" && lib.elem "kr" (authArgs "ly");
+          assert sysSddm.config.security.pam.services.sddm.rules.auth.irlume.control == substackLogin;
+          assert sysSddm.config.security.pam.services.login.rules.auth.irlume.control == "sufficient";
           assert pam.greetd.kwallet.forceRun;
           assert pam.ly.kwallet.forceRun;
-          assert authCtl "kde" == "sufficient";
-          assert authCtl "swaylock" == "sufficient";
-          assert authCtl "hyprlock" == "sufficient";
+          assert authCtl "kde" == "sufficient" && !(lib.elem "kr" (authArgs "kde"));
+          assert authCtl "swaylock" == "sufficient" && !(lib.elem "kr" (authArgs "swaylock"));
+          assert authCtl "hyprlock" == "sufficient" && !(lib.elem "kr" (authArgs "hyprlock"));
           # Lock screens never get an enabled landing rule; the sufficient
           # grant needs no jump.
           assert !pam.kde.rules.auth.irlume-landing.enable;
@@ -481,13 +513,13 @@
           assert !lib.strings.hasInfix " kr" kdeText;
           assert (lineIndexOf sddmText "pam_irlume.so unseal") + 1 == (lineIndexOf sddmText "substack login");
           assert (lineIndexOf sddmText "substack login") + 1 == (lineIndexOf sddmText "pam_permit.so");
-          # A flat login chain gets NO permit landing (the trailing required
-          # pam_deny makes an optional success on the failure path a
-          # bypass on deny-less stacks, and pamwire adds one only around
-          # substacks). The face line sits immediately before the password
-          # prompt (unix-early), so a face success skips that prompt and
-          # pam_kwallet and the try_first_pass pam_unix still see the
-          # released token.
+          # A flat login chain gets `sufficient` with `kr` and NO permit
+          # landing: when no login password is armed, face success grants
+          # outright instead of jumping onto pam_deny; when a login password
+          # is armed on a cold login, `kr` returns IGNORE so pam_unix and
+          # pam_kwallet below still receive PAM_AUTHTOK.
+          assert lib.strings.hasInfix "auth sufficient " loginText;
+          assert lib.strings.hasInfix "pam_irlume.so unseal ondemand kr" loginText;
           assert (lineIndexOf loginText "pam_irlume.so unseal") + 1 == (lineIndexOf loginText "pam_unix.so likeauth nullok");
           assert !(lib.strings.hasInfix "pam_permit.so" loginText);
           assert (lineIndexOf loginText "pam_unix.so likeauth nullok") < (lineIndexOf loginText "pam_kwallet5.so");
@@ -540,11 +572,21 @@
           # administrator's unconditional denial into a face grant.
           assert !(placement.computePlacement { profile = "login"; others = includeLogin; innerOf = denyFirstInner; }).ok;
           assert !(placement.computePlacement { profile = "login"; others = sddmShape; innerOf = denyOnlyInner; }).ok;
-          # Substack and flat anchors keep the jump stanza.
+          # Substack anchors keep the jump stanza; flat chains and include
+          # anchors use `sufficient` (with `kr` in pamArgsLogin).
           assert (r "login" sddmShape).unsealControl == "[success=1 default=ignore]";
-          assert (r "login" flatShape).unsealControl == "[success=1 default=ignore]";
+          assert (r "login" flatShape).unsealControl == "sufficient";
+          assert (r "login" flatSingleUnix).ok && (r "login" flatSingleUnix).unsealControl == "sufficient" && !(r "login" flatSingleUnix).landingEnable;
           assert (r "login" subUpper).unsealControl == "[success=1 default=ignore]";
           assert (r "lock" flatShape).unsealControl == "sufficient";
+          # Flat chains enforce the same safety checks as include anchors:
+          # no fatal rule above firstUnix, and no bypassed gate, extended
+          # control, allowlist, or unconditional denial from firstUnix onward.
+          assert !(r "login" fatalBeforeFlat).ok;
+          assert !(r "login" flatThenGate).ok;
+          assert !(r "login" flatThenBracketed).ok;
+          assert !(r "login" flatThenAllowlist).ok;
+          assert !(r "login" flatDenyFirst).ok;
           # A substack is atomic for jump counting: internal jumps neither
           # block a lock screen nor a policy substack above the anchor.
           assert (placement.computePlacement { profile = "lock"; others = lockSubStack; innerOf = commonAuthJumpInner; }).ok;

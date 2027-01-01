@@ -43,7 +43,7 @@ If `irlume logs` shows `face matched ... but TPM unseal FAILED`, a firmware, BIO
 
 ```sh
 irlume diag
-sudo irlume reseal
+irlume reseal
 ```
 
 If TPM unseal succeeded (`UnsealPassword: OK`), check your desktop keyring path:

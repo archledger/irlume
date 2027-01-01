@@ -330,7 +330,7 @@ fn lane_yield_for<F: FnOnce() -> bool>(
 /// opens the wallet. Only present on GNOME/GDM systems; skipped elsewhere.
 const FP_GREETERS: &[Svc] = &[Svc {
     etc: "/etc/pam.d/gdm-fingerprint",
-    vendor: None,
+    vendor: Some("/usr/lib/pam.d/gdm-fingerprint"),
 }];
 /// Opt-in via `--with-sudo`. openSUSE Tumbleweed ships sudo's service only in
 /// the vendor dir; most families ship a real /etc file.
@@ -1440,6 +1440,12 @@ fn override_surfaces() -> Vec<(&'static Svc, overrides::Recipe)> {
         .iter()
         .filter(|s| s.vendor.is_some())
         .map(|s| (s, overrides::Recipe::Greeter))
+        .chain(
+            FP_GREETERS
+                .iter()
+                .filter(|s| s.vendor.is_some())
+                .map(|s| (s, overrides::Recipe::FpGreeter(service_name(s.etc)))),
+        )
         .chain([
             (&LOCKSCREEN, overrides::Recipe::Lock),
             (&SUDO, overrides::Recipe::Verify),
@@ -1459,7 +1465,7 @@ fn maintain_overrides(
     let mut ok = true;
     for (svc, recipe) in override_surfaces() {
         let in_scope = match recipe {
-            overrides::Recipe::Greeter => with_login,
+            overrides::Recipe::Greeter | overrides::Recipe::FpGreeter(_) => with_login,
             overrides::Recipe::Lock => with_login || with_lock,
             overrides::Recipe::Verify => with_sudo,
             overrides::Recipe::Polkit => with_polkit,
@@ -2192,6 +2198,7 @@ fn lock_regressed(etc: &Path, vendor: Option<&Path>) -> bool {
     vendor.is_some_and(|v| v.exists()) // deleted, but re-materializable from vendor
 }
 
+#[cfg(test)]
 fn path_regressed(etc: &Path) -> bool {
     etc.exists() && !file_has_module(etc)
 }
@@ -2265,8 +2272,20 @@ fn login_recipe_stale() -> bool {
 }
 
 fn wired_surface_regressed(with_login: bool, with_sudo: bool, with_polkit: bool) -> bool {
-    let fp: Vec<&Path> = if with_login {
-        FP_GREETERS.iter().map(|s| Path::new(s.etc)).collect()
+    let fp_vendors: Vec<Option<String>> = if with_login {
+        FP_GREETERS
+            .iter()
+            .map(|s| s.vendor.map(resolve_vendor_path))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let fp: Vec<(&Path, Option<&Path>)> = if with_login {
+        FP_GREETERS
+            .iter()
+            .zip(&fp_vendors)
+            .map(|(s, v)| (Path::new(s.etc), v.as_deref().map(Path::new)))
+            .collect()
     } else {
         Vec::new()
     };
@@ -2290,7 +2309,7 @@ fn wired_surface_regressed(with_login: bool, with_sudo: bool, with_polkit: bool)
 fn surfaces_regressed(
     sudo: Option<(&Path, Option<&Path>)>,
     polkit: Option<(&Path, Option<&Path>)>,
-    fp_services: &[&Path],
+    fp_services: &[(&Path, Option<&Path>)],
 ) -> bool {
     // sudo is materialized from a vendor copy where the distribution ships it
     // only there (openSUSE Tumbleweed), so a deleted /etc override is a
@@ -2313,10 +2332,12 @@ fn surfaces_regressed(
     if polkit.is_some_and(|(etc, vendor)| lock_regressed(etc, vendor) || polkit_stanza_stale(etc)) {
         return true;
     }
-    // The fingerprint-keyring line rides on a service the display manager owns;
-    // we only ever add to a file that already exists, so a missing file is not a
-    // regression, only a stripped one.
-    fp_services.iter().copied().any(path_regressed)
+    // Fingerprint login services (`gdm-fingerprint`) can be either an in-place
+    // `/etc` file or an `/etc` override materialized from a vendor copy.
+    fp_services
+        .iter()
+        .copied()
+        .any(|(etc, vendor)| lock_regressed(etc, vendor))
 }
 
 /// Whether the self-heal marker says login WAS wired but the wiring no longer
@@ -3039,44 +3060,67 @@ pub(crate) fn selinux_state() -> Option<bool> {
     selinux_loaded()
 }
 
+/// Inspect one PAM service's effective stack (`/etc/pam.d`, else resolved
+/// vendor copy) for an active `pam_irlume.so ... keyring` rule. Returns `None`
+/// only when neither path exists; present-but-unreadable or non-UTF-8 files
+/// return `Some(false)` so they are never silently dropped as absent.
+fn service_has_keyring(etc: &Path, vendor: &Path) -> Option<bool> {
+    let raw = match read_pam_bytes_bounded(etc) {
+        Ok(Some(bytes)) => Ok(bytes),
+        Ok(None) => match read_pam_bytes_bounded(vendor) {
+            Ok(Some(bytes)) => Ok(bytes),
+            Ok(None) => return None,
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    };
+    let Ok(bytes) = raw else {
+        return Some(false);
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Some(false);
+    };
+    // Match the module-path field and arguments like every other PAM read here:
+    // a trailing comment or another module's argument is not wiring.
+    Some(text.lines().any(|l| irlume_rule_has_arg(l, "keyring")))
+}
+
+fn fp_keyring_wired_in(services: &[(PathBuf, PathBuf)]) -> bool {
+    let present: Vec<bool> = services
+        .iter()
+        .filter_map(|(etc, vendor)| service_has_keyring(etc, vendor))
+        .collect();
+    !present.is_empty() && present.iter().all(|&b| b)
+}
+
 /// True when the fingerprint keyring-unlock (`keyring`) line is present in EVERY
 /// login service the active login manager consults that exists: for GDM that is
 /// BOTH gdm-password AND gdm-fingerprint (the session opens via gdm-password even
 /// on a fingerprint login), for KDE/others the single greeter. Used by the TUI
 /// Repair tab to tell "fully wired" from "partially/not wired". Returns false if
-/// no relevant service exists (nothing to unlock).
+/// no relevant service exists (nothing to unlock), or if any present service is
+/// unreadable, non-UTF-8, or vendor-only and unwired.
 pub(crate) fn fp_keyring_wired() -> bool {
-    let has_keyring = |path: &str| -> Option<bool> {
-        read_pam_bytes_bounded(Path::new(path))
-            .ok()
-            .flatten()
-            .and_then(|b| String::from_utf8(b).ok())
-            .map(|s| {
-                s.lines().any(|l| {
-                    // The module-path field and the arguments, like every other
-                    // PAM read here: a trailing comment, or another module's
-                    // argument, mentioning the module is not wiring, and this
-                    // check matching what libpam ignores is how the Repair tab
-                    // reports "fully wired" about a stack that is not.
-                    irlume_rule_has_arg(l, "keyring")
-                })
-            })
-    };
-    let mut services: Vec<String> = Vec::new();
+    let mut names: Vec<&str> = Vec::new();
     if let Some(dm) = active_display_manager() {
         let (greeter, fp) = dm_pam_services(&dm);
-        services.push(format!("/etc/pam.d/{greeter}"));
+        names.push(greeter);
         if let Some(fp) = fp {
-            services.push(format!("/etc/pam.d/{fp}"));
+            names.push(fp);
         }
     }
-    if services.is_empty() {
-        for g in ["gdm-password", "sddm", "plasmalogin", "lightdm"] {
-            services.push(format!("/etc/pam.d/{g}"));
-        }
+    if names.is_empty() {
+        names.extend(["gdm-password", "sddm", "plasmalogin", "lightdm"]);
     }
-    let present: Vec<bool> = services.iter().filter_map(|p| has_keyring(p)).collect();
-    !present.is_empty() && present.iter().all(|&b| b)
+    let services: Vec<(PathBuf, PathBuf)> = names
+        .into_iter()
+        .map(|name| {
+            let etc = PathBuf::from(format!("/etc/pam.d/{name}"));
+            let vendor = PathBuf::from(resolve_vendor_path(&format!("/usr/lib/pam.d/{name}")));
+            (etc, vendor)
+        })
+        .collect();
+    fp_keyring_wired_in(&services)
 }
 
 // ---- Wiring facts (shared by the human report and `login status --json`) -----
@@ -3189,6 +3233,18 @@ fn greeter_face(s: &Svc, wants: Wants) -> bool {
     wants.face_login || (unified_login_lock && wants.face_lock)
 }
 
+/// Whether a separate fingerprint login service (`gdm-fingerprint`) wants
+/// wiring: whenever fingerprint keyring unlock is wanted OR GDM login wiring
+/// is enabled (`face_login || face_lock`). On GDM, `token_delivery_refusal`
+/// requires a provably reached `session optional pam_irlume.so reseal` line on
+/// both `gdm-password` and `gdm-fingerprint`, so keeping `gdm-fingerprint`
+/// wired with `reseal` when `fp_keyring` is false prevents deadlocking GNOME
+/// keyring arming without a reader and prevents unplugging a USB reader from
+/// tripping the token-stranding guard.
+fn fp_greeter_want(wants: Wants) -> bool {
+    wants.fp_keyring || wants.face_login || wants.face_lock
+}
+
 /// The recipe `login enable` wires a greeter with, `(face_line,
 /// keyring_line, ondemand)`, for these wants, the GNOME Shell major and
 /// whether `remote_seats` keeps its face lines out. Pure: the caller
@@ -3254,8 +3310,15 @@ fn walk_surfaces_with_wants(
         );
     }
     for s in FP_GREETERS {
-        let fp_wire = |c: &str| wire_fp_keyring(c, service_name(s.etc));
-        visit(s, ROLE_LOGIN_FP, &fp_wire, fp_keyring, false, None);
+        let fp_wire = |c: &str| wire_fp_greeter(c, service_name(s.etc), fp_keyring);
+        visit(
+            s,
+            ROLE_LOGIN_FP,
+            &fp_wire,
+            fp_greeter_want(wanted_now),
+            false,
+            None,
+        );
     }
     let (lock_svc, lock_wire) = lock_surface();
     // #607: the dedicated Omarchy face lane owns face-on-lock when it exists,
@@ -4694,8 +4757,8 @@ fn act_holding_lock(
             }
         }
         for s in FP_GREETERS {
-            let fp_wire = |c: &str| wire_fp_keyring(c, service_name(s.etc));
-            do_svc(s, &fp_wire, want_fp_keyring);
+            let fp_wire = |c: &str| wire_fp_greeter(c, service_name(s.etc), want_fp_keyring);
+            do_svc(s, &fp_wire, fp_greeter_want(all_wants));
         }
     }
     // A separate lock service (KDE `kde`) is a WARM screen unlock: the module
@@ -6187,19 +6250,7 @@ fn selinux(enable: bool, apply: bool) -> Result<String, String> {
     }
 }
 
-/// Effective uid read from `/proc/self/status`, falling back to `1000`.
-pub(crate) fn effective_uid() -> u32 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines().find_map(|l| {
-                l.strip_prefix("Uid:")
-                    .map(|v| v.split_whitespace().nth(1).unwrap_or("1000").to_string())
-            })
-        })
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1000)
-}
+pub(crate) use crate::daemon_client::effective_uid;
 
 #[cfg(test)]
 #[path = "pamwire/pamwire_tests.rs"]

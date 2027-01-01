@@ -3079,10 +3079,25 @@ pub fn diag(args: &[String]) -> ExitCode {
                 if recovery_set { "set" } else { "NOT SET" }
             ),
             Ok(Response::RecoveryStatus {
-                encrypted: false, ..
-            }) => println!(
-                "  template seal : not present (templates are plaintext at rest)"
-            ),
+                encrypted: false,
+                recovery_set,
+                key_present,
+                tpm_present,
+            }) => {
+                let enrolled_profiles = crate::recovery::query_enrolled_profile_count(&user);
+                let assessment = crate::recovery::assess_template_recovery(
+                    &user,
+                    false,
+                    recovery_set,
+                    key_present,
+                    tpm_present,
+                    enrolled_profiles,
+                );
+                println!(
+                    "  template seal : not present ({})",
+                    assessment.doctor_templates_check.1
+                );
+            }
             Ok(_) => println!(
                 "  template seal : unknown (daemon returned an unexpected response)"
             ),
@@ -3773,6 +3788,10 @@ pub fn biopolicy(sub: Option<&str>, _args: &[String]) -> ExitCode {
 /// automatic reseal only runs in the post-auth session phase for the same
 /// reason). Functionally a re-arm against today's PCRs.
 pub fn reseal(args: &[String]) -> ExitCode {
+    if let Err(err) = crate::validate_user_only_args(args, "reseal", None, false) {
+        eprintln!("[reseal] {err}");
+        return ExitCode::from(2);
+    }
     let user = user_arg(args);
     // Only meaningful if already armed (we never auto-arm from here).
     match daemon_request(&Request::HasSealedPassword { user: user.clone() }) {
@@ -3802,14 +3821,7 @@ pub fn reseal(args: &[String]) -> ExitCode {
     // aborts before prompting or sealing so a transient error or unknown
     // envelope can never fall back to `kind: None` and mint a stranded GNOME
     // keyring token over a working seal.
-    let (armed_reply, from_metadata) =
-        match daemon_request(&Request::KeyringMetadata { user: user.clone() }) {
-            Ok(Response::Error(ref msg)) if msg == "bad request" || msg == "no such request" => (
-                daemon_request(&Request::KeyringInfo { user: user.clone() }),
-                false,
-            ),
-            other => (other, true),
-        };
+    let (armed_reply, from_metadata) = crate::keyring_metadata_with(&user, daemon_request);
     let armed = match armed_reply {
         Ok(Response::KeyringInfo { armed: false, .. }) => {
             eprintln!(
@@ -3931,6 +3943,39 @@ pub fn reseal(args: &[String]) -> ExitCode {
     }
 }
 
+/// Why [`prompt_login_password_checked`] did not produce a password.
+pub(crate) enum PasswordPromptError {
+    Read(String),
+    Mismatch,
+    Empty,
+}
+
+/// Shared no-echo login-password prompt with a confirm step on terminals
+/// (catches typos that would silently break wallet unlock), falling back to a
+/// single piped stdin line for scripts/tests. Keeps every copy inside
+/// `Zeroizing` until dropped.
+pub(crate) fn prompt_login_password_checked(
+) -> Result<zeroize::Zeroizing<String>, PasswordPromptError> {
+    // Sampled once, and used only to decide whether a confirm prompt makes
+    // sense; `read_password` makes the same terminal/pipe split itself.
+    let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin());
+    let pw = crate::read_password("Login password: ").map_err(PasswordPromptError::Read)?;
+    // Confirm only on a terminal. On a pipe there is nothing to retype: a
+    // second read would consume the NEXT line of the script's stdin and
+    // compare the password against whatever happened to follow it.
+    if interactive {
+        let again =
+            crate::read_password("Confirm login password: ").map_err(PasswordPromptError::Read)?;
+        if pw != again {
+            return Err(PasswordPromptError::Mismatch);
+        }
+    }
+    if pw.is_empty() {
+        return Err(PasswordPromptError::Empty);
+    }
+    Ok(pw)
+}
+
 /// Shared no-echo login-password prompt with a confirm step (catches typos that
 /// would silently break wallet unlock). Falls back to a single piped stdin line
 /// for scripts/tests. Returns `None` on mismatch / empty / read error.
@@ -3940,29 +3985,21 @@ pub fn reseal(args: &[String]) -> ExitCode {
 /// anything that leaves it, such as `to_string()` or `format!`, produces a
 /// plain `String` that nothing wipes.
 pub(crate) fn prompt_login_password() -> Option<zeroize::Zeroizing<String>> {
-    // Sampled once, and used only to decide whether a confirm prompt makes
-    // sense; `read_password` makes the same terminal/pipe split itself.
-    let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin());
-    let pw = crate::read_password("Login password: ")
-        .map_err(|e| eprintln!("{e}"))
-        .ok()?;
-    // Confirm only on a terminal. On a pipe there is nothing to retype: a
-    // second read would consume the NEXT line of the script's stdin and
-    // compare the password against whatever happened to follow it.
-    if interactive {
-        let again = crate::read_password("Confirm login password: ")
-            .map_err(|e| eprintln!("{e}"))
-            .ok()?;
-        if pw != again {
+    match prompt_login_password_checked() {
+        Ok(pw) => Some(pw),
+        Err(PasswordPromptError::Read(e)) => {
+            eprintln!("{e}");
+            None
+        }
+        Err(PasswordPromptError::Mismatch) => {
             eprintln!("passwords do not match; aborted (nothing changed).");
-            return None;
+            None
+        }
+        Err(PasswordPromptError::Empty) => {
+            eprintln!("empty password; aborted.");
+            None
         }
     }
-    if pw.is_empty() {
-        eprintln!("empty password; aborted.");
-        return None;
-    }
-    Some(pw)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

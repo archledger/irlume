@@ -117,31 +117,7 @@ impl Session for Live {
     }
 
     fn has_owner(&self, name: &str) -> Option<bool> {
-        let reply =
-            crate::secrets::busctl_output_within(3, &bus_driver_call("NameHasOwner", name))?;
-        parse_bool_reply(&reply)
-    }
-}
-
-/// `busctl` arguments for a one-string-argument call to the bus driver.
-fn bus_driver_call<'a>(method: &'a str, name: &'a str) -> [&'a str; 7] {
-    [
-        "call",
-        "org.freedesktop.DBus",
-        "/org/freedesktop/DBus",
-        "org.freedesktop.DBus",
-        method,
-        "s",
-        name,
-    ]
-}
-
-/// A `busctl call` reply of one boolean: `b true` or `b false`.
-fn parse_bool_reply(reply: &str) -> Option<bool> {
-    match reply.split_whitespace().collect::<Vec<_>>()[..] {
-        ["b", "true"] => Some(true),
-        ["b", "false"] => Some(false),
-        _ => None,
+        crate::secrets::name_has_owner(name)
     }
 }
 
@@ -469,6 +445,7 @@ mod tests {
 
     #[test]
     fn busctl_replies_parse_strictly() {
+        use crate::secrets::parse_bool_reply;
         assert_eq!(parse_bool_reply("b true\n"), Some(true));
         assert_eq!(parse_bool_reply("b false"), Some(false));
         for bad in [

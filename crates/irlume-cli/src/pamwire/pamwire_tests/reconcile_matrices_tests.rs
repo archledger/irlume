@@ -896,7 +896,7 @@ fn every_wired_surface_counts_as_a_regression_not_just_the_greeter() {
     assert!(!surfaces_regressed(
         Some((&wired, None)),
         Some((&polkit_ok, None)),
-        &[&wired]
+        &[(&wired, None)]
     ));
     // Each surface on its own must trigger a repair.
     assert!(surfaces_regressed(Some((&stripped, None)), None, &[]));
@@ -916,14 +916,15 @@ fn every_wired_surface_counts_as_a_regression_not_just_the_greeter() {
         "a pre-abort=die polkit stanza must count as regressed so the \
          upgrade migrates it"
     );
-    assert!(surfaces_regressed(None, None, &[&stripped]));
+    assert!(surfaces_regressed(None, None, &[(&stripped, None)]));
     // polkit deleted while a vendor copy remains is re-materializable, so it
     // IS a regression; deleted with no vendor is not ours to restore.
     assert!(surfaces_regressed(None, Some((&gone, Some(&vendor))), &[]));
     assert!(!surfaces_regressed(None, Some((&gone, None)), &[]));
-    // A fingerprint service that does not exist is not a regression: we only
-    // ever add a line to a file the display manager already ships.
-    assert!(!surfaces_regressed(None, None, &[&gone]));
+    // A fingerprint service deleted while a vendor copy remains is
+    // re-materializable, so it IS a regression; absent with no vendor is not.
+    assert!(surfaces_regressed(None, None, &[(&gone, Some(&vendor))]));
+    assert!(!surfaces_regressed(None, None, &[(&gone, None)]));
     // A surface we never wired is ignored even when stripped.
     assert!(!surfaces_regressed(None, None, &[]));
 }
@@ -1377,7 +1378,7 @@ fn only_paths_irlume_manages_are_restorable() {
         "/etc/pam.d/sudo.pre-irlume",
     ] {
         assert!(
-            files::is_managed_path_for(false, false, managed),
+            files::is_managed_path(managed),
             "{managed} must be restorable"
         );
     }
@@ -1392,7 +1393,7 @@ fn only_paths_irlume_manages_are_restorable() {
         "",
     ] {
         assert!(
-            !files::is_managed_path_for(false, false, stray),
+            !files::is_managed_path(stray),
             "{stray} must NOT be restorable"
         );
     }
@@ -2073,4 +2074,206 @@ fn reconcile_marker_adoption_propagates_checked_write_failure_on_both_paths() {
         msg,
         "[login] reconcile: adopted existing wiring into self-heal marker"
     );
+}
+
+#[test]
+fn gdm_login_enable_without_fp_reader_satisfies_token_delivery_for_etc_and_vendor_only() {
+    assert_eq!(
+        FP_GREETERS[0].vendor,
+        Some("/usr/lib/pam.d/gdm-fingerprint"),
+        "gdm-fingerprint must carry a vendor path matching gdm-password"
+    );
+
+    let wants_no_fp = Wants {
+        face_login: true,
+        face_lock: true,
+        fp_keyring: false,
+    };
+    assert!(
+        fp_greeter_want(wants_no_fp),
+        "GDM login wiring must keep gdm-fingerprint wired even when fp_keyring is false"
+    );
+    assert!(
+        fp_greeter_want(Wants {
+            face_login: false,
+            face_lock: true,
+            fp_keyring: false,
+        }),
+        "RGB-only GDM login/lock wiring must also keep gdm-fingerprint wired"
+    );
+    assert!(!fp_greeter_want(Wants {
+        face_login: false,
+        face_lock: false,
+        fp_keyring: false,
+    }));
+
+    let gdm_pw_base = "#%PAM-1.0\n\
+auth     substack      password-auth\n\
+auth     optional      pam_gnome_keyring.so\n\
+account  include       password-auth\n\
+session  include       password-auth\n\
+session  optional      pam_gnome_keyring.so auto_start\n";
+    let pw_auth = "auth required pam_unix.so\nsession required pam_unix.so\n";
+    let fp_auth = "auth required pam_fprintd.so\nsession required pam_unix.so\n";
+    let postlogin = "session optional pam_lastlog.so\n";
+
+    for (tag, src_rel) in [
+        ("etc", "etc/pam.d"),
+        ("vendor-usr-lib", "usr/lib/pam.d"),
+        ("vendor-usr-etc", "usr/etc/pam.d"),
+    ] {
+        let dir = TestDir::new(&format!("gdm-no-fp-{tag}"));
+        let etc_dir = dir.0.join("etc/pam.d");
+        let usr_lib_dir = dir.0.join("usr/lib/pam.d");
+        let usr_etc_dir = dir.0.join("usr/etc/pam.d");
+        let src_dir = dir.0.join(src_rel);
+        std::fs::create_dir_all(&etc_dir).unwrap();
+        std::fs::create_dir_all(&usr_lib_dir).unwrap();
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        std::fs::write(src_dir.join("gdm-password"), gdm_pw_base).unwrap();
+        std::fs::write(src_dir.join("gdm-fingerprint"), UPSTREAM_GDM_FINGERPRINT).unwrap();
+        std::fs::write(src_dir.join("password-auth"), pw_auth).unwrap();
+        std::fs::write(src_dir.join("fingerprint-auth"), fp_auth).unwrap();
+        std::fs::write(src_dir.join("postlogin"), postlogin).unwrap();
+
+        let pw_etc = etc_dir.join("gdm-password");
+        let pw_vendor = usr_lib_dir.join("gdm-password");
+        let fp_etc = etc_dir.join("gdm-fingerprint");
+        let fp_vendor = usr_lib_dir.join("gdm-fingerprint");
+        if src_rel == "usr/etc/pam.d" {
+            assert_eq!(
+                resolve_vendor_path(fp_vendor.to_str().unwrap()),
+                usr_etc_dir.join("gdm-fingerprint").to_str().unwrap(),
+                "{tag}: gdm-fingerprint must resolve /usr/etc/pam.d fallback when /usr/lib/pam.d is absent"
+            );
+        }
+
+        let pw_wire = |c: &str| wire_greeter_impl(c, true, wants_no_fp.fp_keyring, true);
+        let fp_wire = |c: &str| wire_fp_greeter(c, "gdm-fingerprint", wants_no_fp.fp_keyring);
+
+        let pw_out = wire_service_paths(
+            pw_etc.to_str().unwrap(),
+            Some(pw_vendor.to_str().unwrap()),
+            true,
+            true,
+            &pw_wire,
+        )
+        .unwrap();
+        let fp_out = wire_service_paths(
+            fp_etc.to_str().unwrap(),
+            Some(fp_vendor.to_str().unwrap()),
+            true,
+            true,
+            &fp_wire,
+        )
+        .unwrap();
+        assert!(recipe_lands(&pw_out), "{tag}: {pw_out}");
+        assert!(recipe_lands(&fp_out), "{tag}: {fp_out}");
+
+        // Verify gdm-fingerprint got reseal + begin marker without a false keyring line.
+        let fp_text = std::fs::read_to_string(&fp_etc).unwrap();
+        assert!(
+            token::delivers_tokens(&fp_text),
+            "{tag}: gdm-fingerprint missing reseal session line:\n{fp_text}"
+        );
+        assert!(
+            fp_text.contains("service=gdm-fingerprint"),
+            "{tag}: gdm-fingerprint missing scoped begin marker:\n{fp_text}"
+        );
+        assert!(
+            !fp_text.lines().any(|l| irlume_rule_has_arg(l, "keyring")),
+            "{tag}: fp_keyring=false should not add keyring auth line:\n{fp_text}"
+        );
+
+        let read_stack = |name: &str| -> Result<Option<String>, String> {
+            for base in [&etc_dir, &usr_lib_dir, &usr_etc_dir] {
+                let path = base.join(name);
+                match token::read_stack_file(&path) {
+                    Ok(text) => return Ok(Some(text)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("{}: {e}", path.display())),
+                }
+            }
+            Ok(None)
+        };
+        let refusal =
+            token::delivery_refusal_with(Some("gdm"), "alice", read_stack, |_, _| Ok(None));
+        assert_eq!(
+            refusal, None,
+            "{tag}: GDM token delivery must succeed without a fingerprint reader"
+        );
+
+        // Switching from fp_keyring=true to fp_keyring=false (unplugging a USB
+        // reader) keeps gdm-fingerprint wanted and landing, so enable_drops is false.
+        let fp_with_reader = |c: &str| wire_fp_greeter(c, "gdm-fingerprint", true);
+        let with_reader = wire_service_paths(
+            fp_etc.to_str().unwrap(),
+            Some(fp_vendor.to_str().unwrap()),
+            true,
+            true,
+            &fp_with_reader,
+        )
+        .unwrap();
+        assert!(recipe_lands(&with_reader), "{tag}: {with_reader}");
+        let probed_unplugged = wire_service_paths(
+            fp_etc.to_str().unwrap(),
+            Some(fp_vendor.to_str().unwrap()),
+            true,
+            false,
+            &fp_wire,
+        )
+        .unwrap();
+        assert!(
+            !enable_drops(fp_greeter_want(wants_no_fp), false, Some(&probed_unplugged)),
+            "{tag}: unplugging a USB fingerprint reader must not drop gdm-fingerprint delivery"
+        );
+    }
+}
+
+#[test]
+fn fp_keyring_wired_resolves_vendor_paths_and_fails_closed_on_unreadable_or_non_utf8() {
+    let dir = TestDir::new("fp-keyring-wired");
+    let etc_dir = dir.0.join("etc/pam.d");
+    let vendor_dir = dir.0.join("usr/lib/pam.d");
+    std::fs::create_dir_all(&etc_dir).unwrap();
+    std::fs::create_dir_all(&vendor_dir).unwrap();
+
+    let pw_etc = etc_dir.join("gdm-password");
+    let pw_vendor = vendor_dir.join("gdm-password");
+    let fp_etc = etc_dir.join("gdm-fingerprint");
+    let fp_vendor = vendor_dir.join("gdm-fingerprint");
+
+    let wired = "auth optional pam_irlume.so keyring\n";
+    let unwired = "auth required pam_unix.so\n";
+
+    // Wired /etc gdm-password + unwired vendor-only gdm-fingerprint -> false.
+    std::fs::write(&pw_etc, wired).unwrap();
+    std::fs::write(&fp_vendor, unwired).unwrap();
+    assert!(!fp_keyring_wired_in(&[
+        (pw_etc.clone(), pw_vendor.clone()),
+        (fp_etc.clone(), fp_vendor.clone()),
+    ]));
+
+    // Wired vendor-only gdm-fingerprint -> true.
+    std::fs::write(&fp_vendor, wired).unwrap();
+    assert!(fp_keyring_wired_in(&[
+        (pw_etc.clone(), pw_vendor.clone()),
+        (fp_etc.clone(), fp_vendor.clone()),
+    ]));
+
+    // Present-but-non-UTF-8 /etc gdm-fingerprint must report false, not be dropped.
+    std::fs::write(&fp_etc, b"auth optional pam_irlume.so keyring\n\xff\xfe\n").unwrap();
+    assert!(!fp_keyring_wired_in(&[
+        (pw_etc.clone(), pw_vendor.clone()),
+        (fp_etc.clone(), fp_vendor.clone()),
+    ]));
+
+    // Present-but-unreadable (dangling symlink) /etc gdm-fingerprint must report false.
+    std::fs::remove_file(&fp_etc).unwrap();
+    std::os::unix::fs::symlink(dir.0.join("missing-target"), &fp_etc).unwrap();
+    assert!(!fp_keyring_wired_in(&[
+        (pw_etc.clone(), pw_vendor.clone()),
+        (fp_etc.clone(), fp_vendor.clone()),
+    ]));
 }

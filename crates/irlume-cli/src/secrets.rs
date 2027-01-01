@@ -154,11 +154,11 @@ fn unlock_module_for(provider: &str) -> Option<&'static str> {
 /// no session bus or no answer.
 ///
 /// Before asking for the login password it asks irlumed what is armed
-/// (`KeyringInfo`, which every irlumed that can seal a token answers with
-/// the kind). An older irlumed seals a requested kind without checking for
-/// an armed GNOME keyring token, the only copy of what the login keyring is
-/// keyed to, so an armed token stops the arm here; a reply that does not say
-/// what is armed leaves the choice to irlumed.
+/// (`KeyringMetadata`, falling back to legacy `KeyringInfo` only on exact
+/// legacy unknown-request errors). An older irlumed seals a requested kind
+/// without checking for an armed GNOME keyring token, the only copy of what
+/// the login keyring is keyed to, so an armed token stops the arm here; a
+/// reply that does not say what is armed leaves the choice to irlumed.
 pub(crate) fn arm_kind_hint(
     user: &str,
     wallet_salt: Option<&irlume_common::WalletSalt>,
@@ -168,7 +168,7 @@ pub(crate) fn arm_kind_hint(
         wallet_salt,
         !crate::is_root() && have_session_bus(),
         provider_name,
-        || crate::daemon_request(&irlume_common::Request::KeyringInfo { user: user.into() }),
+        || crate::query_keyring_metadata(user),
     )
 }
 
@@ -203,22 +203,30 @@ fn arm_kind_from(
     }
 }
 
+/// Ask the session bus driver whether `name` currently has an owner, without
+/// activating any service.
+pub(crate) fn name_has_owner(name: &str) -> Option<bool> {
+    busctl_output_within(
+        3,
+        &[
+            "call",
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameHasOwner",
+            "s",
+            name,
+        ],
+    )
+    .as_deref()
+    .and_then(parse_bool_reply)
+}
+
 /// Read provider ownership and the default collection without activating a
 /// provider or prompting. A missing alias is not a missing provider. Errors
 /// remain unknown, including a provider that disappears between these reads.
 fn query_collection() -> Collection {
-    match busctl_output(&[
-        "call",
-        "org.freedesktop.DBus",
-        "/org/freedesktop/DBus",
-        "org.freedesktop.DBus",
-        "NameHasOwner",
-        "s",
-        SECRETS_BUS,
-    ])
-    .as_deref()
-    .and_then(parse_locked)
-    {
+    match name_has_owner(SECRETS_BUS) {
         Some(false) => return Collection::NoProvider,
         Some(true) => {}
         None => return Collection::Unavailable,
@@ -246,7 +254,7 @@ fn query_collection() -> Collection {
         "Locked",
     ])
     .as_deref()
-    .and_then(parse_locked)
+    .and_then(parse_bool_reply)
     {
         Some(locked) => Collection::Present { locked },
         None => Collection::Unavailable,
@@ -278,16 +286,13 @@ fn parse_collection_path(reply: &str) -> Option<String> {
     valid.then_some(path)
 }
 
-/// Parse a `busctl get-property … Locked` reply. The wire form is `b true` or
-/// `b false`; anything else (empty, malformed) yields `None`.
-fn parse_locked(reply: &str) -> Option<bool> {
+/// Parse a single-boolean `busctl` reply (`b true` or `b false`). Anything
+/// else (empty, trailing tokens, wrong type) yields `None`.
+pub(crate) fn parse_bool_reply(reply: &str) -> Option<bool> {
     let mut it = reply.split_whitespace();
-    if it.next()? != "b" {
-        return None;
-    }
-    match it.next()? {
-        "true" => Some(true),
-        "false" => Some(false),
+    match (it.next(), it.next(), it.next()) {
+        (Some("b"), Some("true"), None) => Some(true),
+        (Some("b"), Some("false"), None) => Some(false),
         _ => None,
     }
 }
@@ -347,7 +352,7 @@ pub fn report_keyring_status(report: &mut crate::doctor_report::Report) {
 
 #[cfg(test)]
 mod tests {
-    use super::{arm_kind_from, parse_locked, unlock_module_for};
+    use super::{arm_kind_from, parse_bool_reply, unlock_module_for};
 
     /// An arm asks for the login password only where oo7 provides the
     /// caller's own Secret Service and irlumed says no GNOME keyring token is
@@ -660,13 +665,14 @@ esac
     }
 
     #[test]
-    fn parse_locked_reads_the_busctl_boolean_reply() {
-        assert_eq!(parse_locked("b true\n"), Some(true));
-        assert_eq!(parse_locked("b false\n"), Some(false));
-        // A missing or malformed reply is not a false "unlocked" signal.
-        assert_eq!(parse_locked(""), None);
-        assert_eq!(parse_locked("b"), None);
-        assert_eq!(parse_locked("s \"oops\""), None);
+    fn parse_bool_reply_reads_the_busctl_boolean_reply() {
+        assert_eq!(parse_bool_reply("b true\n"), Some(true));
+        assert_eq!(parse_bool_reply("b false\n"), Some(false));
+        // A missing, trailing, or malformed reply is not a false "unlocked" signal.
+        assert_eq!(parse_bool_reply(""), None);
+        assert_eq!(parse_bool_reply("b"), None);
+        assert_eq!(parse_bool_reply("b true extra"), None);
+        assert_eq!(parse_bool_reply("s \"oops\""), None);
     }
 
     #[test]

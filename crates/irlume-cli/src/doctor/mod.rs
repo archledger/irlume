@@ -2812,9 +2812,12 @@ fn doctor_run_inner(
     // owns the TPM), and the daemon reads with its own TPM and PCR settings.
     // Asked once: the `tpm` check reads it too.
     let readiness = irlume_common::client::request(&irlume_common::Request::TpmReadiness);
+    // Host-wide TPM presence: its RecoveryStatus fallback names the invoking
+    // account, which irlumed answers, not `--user`, which it refuses for
+    // another non-root caller (matching `commands::diag`).
     let (tpm_state, tpm_line, tpm_detail, tpm_reason) = tpm_check_report(
         tpm_device(),
-        &user_arg(args),
+        &user_arg(&[]),
         &readiness,
         irlume_common::client::request,
     );

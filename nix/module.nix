@@ -10,29 +10,26 @@
 ## against the actual greeter/lock stacks (docs/user/NIXOS.md records the matrix).
 ## The short version:
 ##
-##   * A login greeter (sddm, gdm-password, greetd, ly, tty login) gets
-##     `[success=1 default=ignore]`, NOT `sufficient`. It records the face
-##     success but skips exactly one rule, so on a flat chain pam_kwallet /
-##     pam_gnome_keyring still runs and unseals the wallet, and pam_unix
-##     grants on the token the daemon unsealed. Without `kr`, `sufficient` would
-##     short-circuit past the keyring and leave the session with a locked
-##     wallet. A pam_permit landing rule catches the jump on services whose
-##     auth nixpkgs renders as a `substack` (SDDM on current nixpkgs); there
-##     the face line goes immediately before that substack and the landing
-##     immediately after it, so a face success skips the whole substack,
-##     whose pam_unix would fail on the empty Enter that armed the face
-##     scan. Because that jump also skips any keyring rule inside the
-##     substack, every greeter face line carries the `kr` (keyring-continue)
-##     arg, the same arg `irlume login enable` writes on FHS include-layout
-##     greeters (crates/irlume-cli/src/pamwire/stanzas.rs): on a cold login
-##     whose face match put the login password in PAM_AUTHTOK, the module
-##     returns IGNORE, so the jump is not taken and the substack runs with
-##     that password. Flat chains get no landing; the face line goes
-##     immediately before the password-prompting pam_unix instead. The one
-##     login layout that DOES get `sufficient` is an `include` anchor: libpam
-##     expands an include inline, so a success=N jump would skip only its
-##     first expanded rule; the module IGNOREs on cold login and a face match
-##     returns immediately.
+##   * A login greeter (sddm, gdm-password, greetd, ly, tty login) always
+##     carries the `kr` (keyring-continue) arg, the same arg `irlume login
+##     enable` writes on FHS include-layout greeters
+##     (crates/irlume-cli/src/pamwire/stanzas.rs): on a cold login whose face
+##     match put the login password in PAM_AUTHTOK, the module returns IGNORE
+##     so `pam_unix` and `pam_kwallet` / `pam_gnome_keyring` below run with
+##     that password and unlock the wallet; without a sealed login password
+##     (or on a warm unlock), it returns SUCCESS.
+##     - On services whose auth nixpkgs renders as an atomic `substack` (SDDM
+##       on current nixpkgs), the face line takes `[success=1 default=ignore]`
+##       immediately before that substack with a `pam_permit` landing
+##       immediately after it, so a face SUCCESS skips the whole substack
+##       (whose `pam_unix` would fail on the empty Enter that armed the scan)
+##       while a cold-login IGNORE falls through into it.
+##     - On flat chains (`gdm-password`, `greetd`, `ly`, `login`) and `include`
+##       anchors (which libpam expands inline), the face line takes `sufficient`
+##       with no landing: on a cold login with an armed login password, `kr`
+##       still returns IGNORE into `pam_unix` and the keyring rules below;
+##       without a sealed login password (or on a warm unlock), `sufficient`
+##       grants outright instead of jumping past a single rule onto `pam_deny`.
 ##
 ##   * A lock screen (kde, swaylock, hyprlock) gets `sufficient`. The wallet is
 ##     already open in the live session, so there is no keyring handoff to make;
@@ -92,11 +89,12 @@ let
           default = if lib.elem name knownLock then "lock" else "login";
           description = ''
             Which PAM profile to splice in. "login" (greeters, tty login) uses
-            `[success=1 default=ignore]` so the keyring still unseals, or
-            `sufficient` when the password chain arrives through an `include`;
-            "lock" (screen lockers) uses `sufficient`. Recognised service
-            names get the right default; set this explicitly for anything
-            unusual.
+            `[success=1 default=ignore]` with a `pam_permit.so` landing around
+            a `substack` password stack, or `sufficient` on flat chains and
+            `include` stacks (all with `kr` so an armed login password still
+            flows through `pam_unix` and the keyring module); "lock" (screen
+            lockers) uses `sufficient` without `kr`. Recognised service names
+            get the right default; set this explicitly for anything unusual.
           '';
         };
       };
@@ -127,51 +125,41 @@ let
 
   # Turn one opted-in service into its NixOS PAM auth rules.
   #
-  # A lock screen stays one `sufficient` line: the wallet is already open and
-  # the unlock grants outright. A login greeter needs the jump form, mirroring
-  # the block `irlume login enable` writes on FHS distros
-  # (crates/irlume-cli/src/pamwire.rs): the face success skips exactly one
-  # rule, and that rule must be a harmless one, never something load-bearing.
+  # A lock screen stays one `sufficient` line (without `kr`): the wallet is
+  # already open and the unlock grants outright. A login greeter carries `kr`
+  # and picks the control matching its stack layout, mirroring
+  # `crates/irlume-cli/src/pamwire.rs`:
   #
   # Current nixpkgs renders SDDM's auth as `substack login` rather than a
-  # flat module chain. On that architecture the unseal line goes IMMEDIATELY
-  # before that substack and a `pam_permit` landing IMMEDIATELY after it: an
-  # empty Enter at the greeter runs the face scan first, and a face success
-  # jumps over the whole substack (whose pam_unix would fail on that same
-  # empty password) and lands on the permit, so the login still grants; the
-  # required-by-default substack keeps a failed password attempt fatal, so
-  # the permit cannot authenticate a failure. Strict adjacency matters: any
-  # rule left in the jump's path would be skipped instead of the substack,
-  # bypassing a gate such as pam_nologin, so the order slots are derived from
-  # the neighbouring rules and evaluation fails when no adjacent slot is
-  # free. On a flat chain the unseal line sits immediately before the
-  # password-prompting pam_unix, and NO landing is rendered: the jump skips
-  # that prompt, and pam_kwallet plus the try_first_pass pam_unix still see
-  # the released token, while an optional permit on the failure path would
-  # become a deny-less stack's only success.
+  # flat module chain. On that architecture the unseal line takes
+  # `[success=1 default=ignore]` IMMEDIATELY before that substack and a
+  # `pam_permit` landing IMMEDIATELY after it: an empty Enter at the greeter
+  # runs the face scan first, and a face success jumps over the whole substack
+  # (whose pam_unix would fail on that same empty password) and lands on the
+  # permit, so the login still grants; the required-by-default substack keeps
+  # a failed password attempt fatal, so the permit cannot authenticate a
+  # failure. Strict adjacency matters: any rule left in the jump's path would
+  # be skipped instead of the substack, bypassing a gate such as pam_nologin,
+  # so the order slots are derived from the neighbouring rules and evaluation
+  # fails when no adjacent slot is free.
   #
-  # Reading the service's own rules minus ours cannot recurse: attribute
-  # names are strict, but removeAttrs leaves the filtered values lazy.
+  # On a flat chain (gdm-password, greetd, ly, login) or an `include` anchor,
+  # the unseal line takes `sufficient` (still carrying `kr`) with NO landing,
+  # sitting immediately before the first `pam_unix` (or `include` anchor):
+  # on a cold login with an armed login password, `kr` returns IGNORE so
+  # `pam_unix` and the keyring modules below run with `PAM_AUTHTOK`; without
+  # a sealed login password (or on a warm unlock), `sufficient` grants
+  # outright instead of jumping past a single rule onto `pam_deny`.
+  #
   # Placement of the PAM rules lives in ./lib.nix as pure functions the
   # flake's irlume-module check unit-tests directly; this module only maps
   # the merged config into that shape and turns a rejection into an
-  # evaluation error.
-  #
-  # Design recap: the face line's success jumps over exactly one rule. On a
-  # service whose auth nixpkgs renders as a `substack` (SDDM on current
-  # nixpkgs), the face line goes immediately before the PASSWORD substack
-  # and a pam_permit landing immediately after it, so the jump skips the
-  # whole substack (whose pam_unix would fail on the empty Enter that armed
-  # the face scan) while any earlier policy substack still runs above the
-  # face line. On a flat chain the face line goes immediately before the
-  # password-prompting pam_unix and NO landing is rendered: the jump skips
-  # that prompt, the keyring module and the try_first_pass pam_unix still
-  # see the released token, and an optional permit on the failure path
-  # would be a deny-less stack's only success. Lock screens keep a single
-  # sufficient line. Every layout the pure functions cannot prove safe
+  # evaluation error. Every layout the pure functions cannot prove safe
   # (ambiguous substacks, occupied slots, order ties, a numeric jump the
-  # insertion would rewrite, required gates inside the skipped substack) is
-  # rejected instead of rendered wrong.
+  # insertion would rewrite, fatal password/deny rules above the anchor, or
+  # policy gates / extended controls / non-password-keyring-deny modules /
+  # unconditional denials bypassed by a face grant) is rejected instead of
+  # rendered wrong.
   #
   # Reading the service's own rules minus ours cannot recurse: attribute
   # names are strict, but removeAttrs leaves the filtered values lazy. The
@@ -242,10 +230,10 @@ let
       };
       placementOrder = if result.ok then result.unsealOrder else throw result.reason;
       landingOrder = if result.ok then result.landingOrder else throw result.reason;
-      # The pure placement decides the control: the jump form for a substack
-      # or flat chain (the keyring must still run), `sufficient` for a lock
-      # screen and for an include anchor, where libpam would expand the
-      # rules inline and the jump form would skip only the first one.
+      # The pure placement decides the control: the jump form with a permit
+      # landing for an atomic substack, and `sufficient` for a lock screen,
+      # an include anchor, or a flat chain (all login forms carry `kr` so an
+      # armed login password still flows through `pam_unix` and the keyring).
       unsealControl = if result.ok then result.unsealControl else throw result.reason;
     in
     {

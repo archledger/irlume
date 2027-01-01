@@ -1530,10 +1530,11 @@ impl QualificationStore {
     ///
     /// Clean scans are keyed by directory identity (`(dev, ino)` on Unix) and
     /// `(dev, ino, mtime, ctime)` stamp, invalidated on every
-    /// [`Self::save_attempt`] / [`Self::replace_attempt`] publication via a
-    /// process-wide monotonic generation counter. This cache relies on
-    /// atomic-rename publication rather than out-of-process in-place
-    /// overwrites of existing record files.
+    /// [`Self::save_attempt`] / [`Self::replace_attempt`] publication via
+    /// per-directory in-flight scan tracking (preventing stale write-back even
+    /// at full cache capacity or across symlink aliases without cross-directory
+    /// interference). This cache relies on atomic-rename publication rather
+    /// than out-of-process in-place overwrites of existing record files.
     #[must_use]
     pub(crate) fn has_concurrent_qualification_for_rgb_fourcc(
         &self,
@@ -1562,20 +1563,33 @@ impl QualificationStore {
         let dir_key = CacheDirKey::from_metadata(&self.dir, &meta);
         let stamp = DirStamp::from_metadata(&meta);
         let fingerprint = context.identity.descriptor_fingerprint();
-        let (gen_before, cached) = {
-            let cache = concurrent_rgb_cache()
+        let mut scan_guard = {
+            let mut cache = concurrent_rgb_cache()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let hit = cache
+            if let Some(result) = cache
                 .entries
                 .get(&dir_key)
                 .filter(|entry| entry.stamp == stamp)
-                .map(|entry| entry.result.clone());
-            (cache.generation, hit)
+                .map(|entry| entry.result.clone())
+            {
+                return result.matches(context, &fingerprint, fourcc);
+            }
+            let scan_id = cache.next_scan_id;
+            cache.next_scan_id = cache.next_scan_id.wrapping_add(1);
+            cache.in_flight.insert(
+                scan_id,
+                InFlightScan {
+                    key: dir_key.clone(),
+                    path: self.dir.clone(),
+                    invalidated: false,
+                },
+            );
+            InFlightScanGuard {
+                id: scan_id,
+                active: true,
+            }
         };
-        if let Some(result) = cached {
-            return result.matches(context, &fingerprint, fourcc);
-        }
 
         let scanned = match scan_concurrent_rgb_dir(&self.dir) {
             ScanDirOutcome::NotFound => {
@@ -1592,29 +1606,28 @@ impl QualificationStore {
                 CacheDirKey::from_metadata(&self.dir, &after) == dir_key
                     && DirStamp::from_metadata(&after) == stamp
             });
-        if stamp_unchanged {
-            let mut cache = concurrent_rgb_cache()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if cache.generation == gen_before {
-                if cache.entries.len() >= MAX_CACHED_QUALIFICATION_DIRS
-                    && !cache.entries.contains_key(&dir_key)
-                {
-                    if let Some(evict_key) = cache.entries.keys().find(|k| *k != &dir_key).cloned()
-                    {
-                        cache.entries.remove(&evict_key);
-                    }
+        let mut cache = concurrent_rgb_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let invalidated = scan_guard.finish(&mut cache);
+        if stamp_unchanged && !invalidated {
+            if cache.entries.len() >= MAX_CACHED_QUALIFICATION_DIRS
+                && !cache.entries.contains_key(&dir_key)
+            {
+                if let Some(evict_key) = cache.entries.keys().find(|k| *k != &dir_key).cloned() {
+                    cache.entries.remove(&evict_key);
                 }
-                cache.entries.insert(
-                    dir_key,
-                    CachedDirScan {
-                        path: self.dir.clone(),
-                        stamp,
-                        result: scanned.clone(),
-                    },
-                );
             }
+            cache.entries.insert(
+                dir_key,
+                CachedDirScan {
+                    path: self.dir.clone(),
+                    stamp,
+                    result: scanned.clone(),
+                },
+            );
         }
+        drop(cache);
         scanned.matches(context, &fingerprint, fourcc)
     }
 
@@ -1923,9 +1936,42 @@ struct CachedDirScan {
     result: CachedScanResult,
 }
 
+struct InFlightScan {
+    key: CacheDirKey,
+    path: PathBuf,
+    invalidated: bool,
+}
+
+struct InFlightScanGuard {
+    id: u64,
+    active: bool,
+}
+
+impl InFlightScanGuard {
+    fn finish(&mut self, cache: &mut ConcurrentRgbCache) -> bool {
+        self.active = false;
+        cache
+            .in_flight
+            .remove(&self.id)
+            .is_none_or(|scan| scan.invalidated)
+    }
+}
+
+impl Drop for InFlightScanGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let mut cache = concurrent_rgb_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.in_flight.remove(&self.id);
+        }
+    }
+}
+
 #[derive(Default)]
 struct ConcurrentRgbCache {
-    generation: u64,
+    next_scan_id: u64,
+    in_flight: HashMap<u64, InFlightScan>,
     entries: HashMap<CacheDirKey, CachedDirScan>,
 }
 
@@ -1951,11 +1997,15 @@ fn invalidate_concurrent_rgb_cache(dir: &Path) {
     let mut cache = concurrent_rgb_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.generation = cache.generation.wrapping_add(1);
     if let Some(ref key) = dir_key {
         cache.entries.remove(key);
     }
     cache.entries.retain(|_, entry| entry.path != dir);
+    for scan in cache.in_flight.values_mut() {
+        if dir_key.is_none() || Some(&scan.key) == dir_key.as_ref() || scan.path == dir {
+            scan.invalidated = true;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3909,9 +3959,16 @@ mod tests {
             assert_eq!(concurrent_rgb_scan_count(&dir.path), 4);
         }
 
-        // Invalidation always advances the global generation even when the
-        // cache is already at `MAX_CACHED_QUALIFICATION_DIRS` capacity.
-        let gen_before = {
+        // Invalidation marks matching in-flight scans as invalidated even when
+        // `entries` is already at `MAX_CACHED_QUALIFICATION_DIRS` capacity,
+        // while leaving unrelated directories' in-flight scans untouched.
+        let unseen = TempStore::new("concurrent-rgb-cache-at-cap");
+        let other = TempStore::new("concurrent-rgb-cache-unrelated");
+        let unseen_key =
+            CacheDirKey::from_metadata(&unseen.path, &std::fs::metadata(&unseen.path).unwrap());
+        let other_key =
+            CacheDirKey::from_metadata(&other.path, &std::fs::metadata(&other.path).unwrap());
+        let (unseen_scan_id, other_scan_id) = {
             let mut cache = concurrent_rgb_cache()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -3933,11 +3990,30 @@ mod tests {
                     },
                 );
             }
-            cache.generation
+            let id1 = cache.next_scan_id;
+            cache.next_scan_id = cache.next_scan_id.wrapping_add(1);
+            cache.in_flight.insert(
+                id1,
+                InFlightScan {
+                    key: unseen_key,
+                    path: unseen.path.clone(),
+                    invalidated: false,
+                },
+            );
+            let id2 = cache.next_scan_id;
+            cache.next_scan_id = cache.next_scan_id.wrapping_add(1);
+            cache.in_flight.insert(
+                id2,
+                InFlightScan {
+                    key: other_key,
+                    path: other.path.clone(),
+                    invalidated: false,
+                },
+            );
+            (id1, id2)
         };
-        let unseen = TempStore::new("concurrent-rgb-cache-at-cap");
         invalidate_concurrent_rgb_cache(&unseen.path);
-        let gen_after = {
+        let (unseen_invalidated, other_invalidated) = {
             let mut cache = concurrent_rgb_cache()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -3945,11 +4021,27 @@ mod tests {
             cache
                 .entries
                 .retain(|key, _| !matches!(key, CacheDirKey::Unix { dev, .. } if *dev == u64::MAX));
-            cache.generation
+            #[cfg(not(unix))]
+            cache
+                .entries
+                .retain(|_, entry| !entry.path.starts_with("/synthetic-cap-"));
+            let a = cache
+                .in_flight
+                .remove(&unseen_scan_id)
+                .is_some_and(|s| s.invalidated);
+            let b = cache
+                .in_flight
+                .remove(&other_scan_id)
+                .is_none_or(|s| s.invalidated);
+            (a, b)
         };
-        assert_ne!(
-            gen_after, gen_before,
-            "invalidation must advance global generation even when cache is at capacity"
+        assert!(
+            unseen_invalidated,
+            "invalidation must mark matching in-flight scan even at cache capacity"
+        );
+        assert!(
+            !other_invalidated,
+            "invalidation of one directory must not disrupt unrelated in-flight scans"
         );
     }
 }

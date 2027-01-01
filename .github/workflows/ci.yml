@@ -76,19 +76,19 @@ concurrency:
 # `runs-on: [self-hosted, ci]` needs a runner carrying EVERY listed label, so
 # `ci` never resolves to a hosted runner either.
 jobs:
-  check:
-    name: fmt · clippy · build · test
+  # The required "fmt · clippy · build · test" gate runs as four parallel
+  # hosted MSRV jobs (lint/doc/contracts, workspace unit tests, camera/shutdown
+  # tests, and release/TPM/PAM/GKR tests) aggregated by the `check` job below.
+  # Splitting the former monolithic job keeps every check, floor and named test
+  # guard intact while cutting wall-clock time on public GitHub-hosted runners.
+  # `check-unit` saves the shared MSRV debug dependency cache on `main` (the
+  # other debug-only MSRV jobs restore it without saving), and `check-tpm-pam`
+  # saves the MSRV release+integration dependency cache on `main`, keeping repo
+  # cache usage within the 10 GiB quota.
+  check-lint:
+    name: lint · doc · contracts (MSRV)
     runs-on: ubuntu-24.04
-    # Two #1418 runs hit the 45-minute limit during or just after virtual-camera
-    # setup. Nearby runs needed another 6-7 minutes for the integration lanes,
-    # so leave headroom for a cold runner without dropping any gates.
-    # Two runs of the 0.17.0 candidate (CI run 48090788678, attempts 1 and 2)
-    # then hit 60 minutes when the runner's Ubuntu mirror was slow: the package
-    # step alone took about 14 and 24 minutes, against 2, and a healthy run
-    # takes about 36. The slowness did not follow one mirror host (us-west-2
-    # was slow in one of those runs and fast in the third), so the headroom is
-    # what covers it.
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
       # Actions are pinned to a commit SHA (the tag in the comment is what it
       # was) so a moved tag cannot change what runs. Dependabot bumps these.
@@ -151,7 +151,7 @@ jobs:
           if command -v apt-get >/dev/null; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends \
-              build-essential pkg-config clang libclang-dev libpam0g-dev libpam-wrapper pamtester libtss2-dev libudev-dev libdbus-1-dev dbus-daemon strace bubblewrap apparmor python3-yaml pax-utils python3-pyelftools python3-jsonschema
+              build-essential pkg-config clang libclang-dev libpam0g-dev libtss2-dev libudev-dev libdbus-1-dev dbus-daemon strace bubblewrap apparmor python3-yaml pax-utils python3-pyelftools python3-jsonschema gnupg dpkg rpm zstd pacman-package-manager makepkg libarchive-tools
           else
             for t in cc pkg-config clang; do command -v "$t" >/dev/null || { echo "::error::$t missing on the runner"; exit 1; }; done
           fi
@@ -162,9 +162,6 @@ jobs:
         run: |
           python3 -B scripts/test-check-agents-md.py
           python3 -B scripts/check-agents-md.py
-
-      - name: Virtual-camera bootstrap contracts (fixtures, no hardware)
-        run: python3 -B scripts/ci/test-v4l2-bootstrap.py
 
       - name: Hosted APT mirror contracts (fixtures, no network)
         run: python3 -B scripts/ci/test-prefer-ubuntu-archive.py
@@ -226,11 +223,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # PRs RESTORE from main's cache but never SAVE their own: per-PR
-          # entries were filling the repo's 10 GB cache quota, and LRU
-          # eviction would eventually knock out the LFS model cache that
-          # guards the (scarcer) LFS bandwidth quota.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Restore from the shared MSRV debug cache saved by check-unit on main.
+          shared-key: msrv-1.88-dev
+          save-if: false
 
       # scripts/fetch-ort.sh checks the runtime's sha256 for every job that
       # loads it; its test runs first, against a stand-in curl.
@@ -297,16 +292,6 @@ jobs:
       - name: doc (public and private intra-doc links)
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked --document-private-items
 
-      - name: build
-        run: cargo build --release --locked
-
-      # Guarded because `cargo test` exits 0 even when it discovers no tests at
-      # all. The floor is about 90% of the real count (3022 in September 2026),
-      # so losing more than about 300 tests fails the lane; added tests need no
-      # change.
-      - name: test
-        run: ./scripts/run-tests-guarded.sh --min 2720 -- cargo test --workspace --locked
-
       # These pure harness contracts are intentionally separate from the ignored
       # physical-camera test: CI can prove evidence parsing and service/socket
       # quiescence without claiming physical-device coverage.
@@ -316,48 +301,11 @@ jobs:
           python3 scripts/hardware/test-validate-slice4-hardware.py
           bash -n scripts/hardware/run-slice4-hardware.sh
 
-      # The machine API is a promise to other people's software, so it is
-      # checked the way a consumer would check it: run the release binary and
-      # validate what it actually writes against the published schema, rather
-      # than trusting a unit test over the same code that produced the output.
-      # --strict additionally fails on properties the schema does not describe;
-      # adding a field is allowed within a contract, but it should be a decision
-      # rather than a surprise, so it fails here until the schema documents it.
-      - name: machine API conformance (real binary against the published schema)
-        run: |
-          # if-then-else, not `A && B || C` (SC2015): with the chain, an
-          # apt-get that EXISTS but FAILS silently falls through to the
-          # import check and hides the install error.
-          if command -v apt-get >/dev/null; then
-            sudo apt-get install -y --no-install-recommends python3-jsonschema
-          else
-            python3 -c "import jsonschema"
-          fi
-          python3 scripts/test-machine-api-conformance.py
-          bash scripts/test-machine-api-isolated.sh "${CARGO_TARGET_DIR:-target}/release/irlume"
-
-      # The TPM-gated tests run against a software TPM: same TSS stack, no
-      # hardware. IRLUME_TCTI is the production env override; swtpm state is
-      # throwaway per run.
-      - name: Start swtpm (software TPM)
-        run: |
-          command -v swtpm >/dev/null || sudo apt-get install -y --no-install-recommends swtpm libtss2-tcti-swtpm0
-          mkdir -p /tmp/swtpm
-          swtpm socket --tpm2 --tpmstate dir=/tmp/swtpm \
-            --server type=tcp,port=2321,disconnect --ctrl type=tcp,port=2322 \
-            --flags not-need-init,startup-clear --daemon --pid file=/tmp/swtpm/pid
-
-      # --require names the set rather than counting it: renaming one of these
-      # while adding another would leave the total intact and hide the loss.
       - name: Signed release verification regressions (disposable packages and key)
         run: |
-          sudo apt-get install -y --no-install-recommends gnupg dpkg rpm zstd
           python3 scripts/test-release-assets.py
           python3 scripts/test-release-sbom.py
           python3 scripts/test-generate-vex.py
-
-      - name: Disposable TPM wrapper lifecycle (no hardware)
-        run: python3 scripts/test-with-swtpm.py
 
       - name: Upgrade harness regressions (no package or authentication changes)
         run: |
@@ -372,10 +320,6 @@ jobs:
 
       - name: Package service hook and state preservation regressions
         run: |
-          # Ubuntu ships vercmp in makepkg (a recommendation of pacman-package-manager)
-          # and bsdtar in libarchive-tools (needed by packaging/arch/test-litert-packages.py).
-          # Install them explicitly because recommendations are disabled here.
-          sudo apt-get install -y --no-install-recommends pacman-package-manager makepkg libarchive-tools
           python3 scripts/test-package-service-hooks.py
           python3 scripts/test-check-upgrade-service-state.py
           python3 -B packaging/arch/test-litert-packages.py --self-test
@@ -396,6 +340,252 @@ jobs:
               python3 scripts/test-ppa-service-hooks.py
             '
 
+  check-unit:
+    name: workspace tests (MSRV)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prefer the Ubuntu archive for package downloads
+        run: sudo python3 scripts/ci/prefer-ubuntu-archive.py
+
+      - name: Install system build dependencies
+        run: |
+          if command -v apt-get >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends \
+              build-essential pkg-config clang libclang-dev libpam0g-dev libpam-wrapper pamtester libtss2-dev libudev-dev libdbus-1-dev dbus-daemon strace bubblewrap apparmor python3-yaml pax-utils python3-pyelftools python3-jsonschema
+          else
+            for t in cc pkg-config clang; do command -v "$t" >/dev/null || { echo "::error::$t missing on the runner"; exit 1; }; done
+          fi
+
+      - name: Cache model weights
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: models
+          key: models-${{ hashFiles('models/SHA256SUMS') }}
+
+      - name: Fetch model weights (models-v2 release, sha256-verified)
+        run: bash scripts/fetch-models.sh
+
+      - name: Prepare and verify isolated CLI test namespaces
+        run: bash scripts/ci-bubblewrap.sh
+
+      - name: Install Rust 1.88 (MSRV)
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master snapshot (2026-09-12)
+        with:
+          toolchain: "1.88.0"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Save the full MSRV debug dependency cache once on main; PRs and
+          # sibling MSRV jobs restore from it without consuming extra quota.
+          shared-key: msrv-1.88-dev
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Fetch the ONNX runtime (ort loads it dynamically at runtime)
+        run: |
+          ver=1.32.0
+          bash scripts/fetch-ort.sh "$ver"
+          bash scripts/check-ort-runtime.sh "$PWD/onnxruntime-linux-x64-${ver}.tgz"
+          echo "ORT_DYLIB_PATH=$PWD/onnxruntime-linux-x64-${ver}/lib/libonnxruntime.so" >> "$GITHUB_ENV"
+
+      # Guarded because `cargo test` exits 0 even when it discovers no tests at
+      # all. The floor is about 90% of the real count (3022 in September 2026),
+      # so losing more than about 300 tests fails the lane; added tests need no
+      # change.
+      - name: test
+        run: ./scripts/run-tests-guarded.sh --min 2720 -- cargo test --workspace --locked
+
+  check-camera:
+    name: camera & shutdown tests (MSRV)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prefer the Ubuntu archive for package downloads
+        run: sudo python3 scripts/ci/prefer-ubuntu-archive.py
+
+      - name: Install system build dependencies
+        run: |
+          if command -v apt-get >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends \
+              build-essential pkg-config clang libclang-dev libpam0g-dev libtss2-dev libudev-dev libdbus-1-dev dbus-daemon strace bubblewrap apparmor python3-yaml pax-utils python3-pyelftools python3-jsonschema
+          else
+            for t in cc pkg-config clang; do command -v "$t" >/dev/null || { echo "::error::$t missing on the runner"; exit 1; }; done
+          fi
+
+      - name: Virtual-camera bootstrap contracts (fixtures, no hardware)
+        run: python3 -B scripts/ci/test-v4l2-bootstrap.py
+
+      - name: Cache model weights
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: models
+          key: models-${{ hashFiles('models/SHA256SUMS') }}
+
+      - name: Fetch model weights (models-v2 release, sha256-verified)
+        run: bash scripts/fetch-models.sh
+
+      - name: Prepare and verify isolated CLI test namespaces
+        run: bash scripts/ci-bubblewrap.sh
+
+      - name: Install Rust 1.88 (MSRV)
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master snapshot (2026-09-12)
+        with:
+          toolchain: "1.88.0"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: msrv-1.88-dev
+          save-if: false
+
+      - name: Fetch the ONNX runtime (ort loads it dynamically at runtime)
+        run: |
+          ver=1.32.0
+          bash scripts/fetch-ort.sh "$ver"
+          bash scripts/check-ort-runtime.sh "$PWD/onnxruntime-linux-x64-${ver}.tgz"
+          echo "ORT_DYLIB_PATH=$PWD/onnxruntime-linux-x64-${ver}/lib/libonnxruntime.so" >> "$GITHUB_ENV"
+
+      # The two emitter-lock tests need a lock file another uid owns (#392),
+      # which a test cannot create: root pre-creates it through the hosted
+      # runner's passwordless sudo, and the tests run as the runner user.
+      - name: Emitter lock tests (a lock another uid owns)
+        run: ./scripts/emitter-lock-tests.sh
+
+      # Virtual cameras: v4l2loopback provides the V4L2 nodes, ffmpeg feeds
+      # test patterns in the exact formats the capture paths negotiate
+      # (YUYV 640x480 for RGB, GREY 640x400 for IR). Same idea as swtpm:
+      # fake hardware, real code.
+      - name: Start virtual cameras (v4l2loopback + ffmpeg feeders)
+        run: source scripts/ci/start-virtual-cameras.sh
+
+      - name: test (camera + capture paths, against v4l2loopback)
+        env:
+          IRLUME_TEST_RGB_DEVICE: /dev/video8
+          IRLUME_TEST_IR_DEVICE: /dev/video9
+          IRLUME_TEST_SPARE_DEVICE: /dev/video10
+          # Loopback nodes have no physical bus; the exact-path escape lets
+          # verify_pinned and the lifecycle inventory accept just these three
+          # harness-owned nodes (see THREAT_MODEL.md).
+          IRLUME_TEST_ALLOW_VIRTUAL_CAMERA: /dev/video8,/dev/video9,/dev/video10
+        run: |
+          ./scripts/run-tests-guarded.sh --min 19 -- cargo test -p irlume-camera -p irlume-auth -p irlume-daemon --locked -- --ignored loopback_ --test-threads=1
+          ./scripts/run-tests-guarded.sh --min 6 -- cargo test -p irlume-cli --test cli_capture --locked -- --ignored loopback_ --test-threads=1
+          ./scripts/run-tests-guarded.sh --min 5 -- cargo test -p irlume-cli --test cli_bench --locked -- --ignored bench_ --test-threads=1
+          ./scripts/run-tests-guarded.sh \
+            --require daemon_exits_promptly_on_sigterm \
+            --require backend_startup::legacy_install_without_a_receipt_runs_the_stock_engine \
+            --require backend_startup::legacy_install_without_a_receipt_starts_on_a_group_writable_configuration_directory \
+            --require backend_startup::legacy_install_without_a_receipt_starts_on_a_symlinked_configuration_directory \
+            --require backend_startup::receipt_without_a_selector_holds_the_lease_and_runs_the_default_engine \
+            --require backend_startup::receipt_without_a_selector_refuses_a_group_writable_configuration_directory \
+            --require backend_startup::receipt_on_another_platform_without_a_selector_runs_the_default_engine \
+            --require backend_startup::mismatched_receipt_without_a_selector_runs_the_default_engine \
+            --require backend_startup::development_socket_keeps_the_stock_path \
+            --require backend_startup::hybrid_record_binds_its_generation_without_the_litert_gates \
+            --require backend_startup::invalid_selector_fails_closed \
+            --require backend_startup::untrusted_selector_fails_closed \
+            --require backend_startup::an_exclusive_engine_fence_precedes_the_selector_read \
+            --require backend_startup::litert_record_without_the_base_package_fails_closed \
+            --require backend_startup::hybrid_record_without_the_base_package_fails_closed \
+            --require backend_startup::litert_record_on_a_self_bound_socket_fails_closed \
+            --require backend_startup::litert_record_on_a_build_without_litert_fails_closed \
+            --require backend_startup::litert_record_with_a_pad_switch_off_fails_closed \
+            --require backend_startup::litert_record_with_a_socket_override_is_refused \
+            -- cargo test -p irlume-daemon --test shutdown --locked -- --ignored --test-threads=1 --skip backend_startup::guest_child
+
+  check-tpm-pam:
+    name: release · TPM · PAM · GKR tests (MSRV)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prefer the Ubuntu archive for package downloads
+        run: sudo python3 scripts/ci/prefer-ubuntu-archive.py
+
+      - name: Install system build dependencies
+        run: |
+          if command -v apt-get >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends \
+              build-essential gcc pkg-config clang libclang-dev libpam0g-dev libpam-wrapper pamtester libtss2-dev libudev-dev libdbus-1-dev dbus-daemon strace bubblewrap apparmor python3-yaml pax-utils python3-pyelftools python3-jsonschema swtpm libtss2-tcti-swtpm0 gnome-keyring libsecret-tools python3-jeepney libgcr-base-3-1 libglib2.0-dev dbus-bin systemd util-linux
+          else
+            for t in cc pkg-config clang; do command -v "$t" >/dev/null || { echo "::error::$t missing on the runner"; exit 1; }; done
+          fi
+
+      - name: Cache model weights
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: models
+          key: models-${{ hashFiles('models/SHA256SUMS') }}
+
+      - name: Fetch model weights (models-v2 release, sha256-verified)
+        run: bash scripts/fetch-models.sh
+
+      - name: Prepare and verify isolated CLI test namespaces
+        run: bash scripts/ci-bubblewrap.sh
+
+      - name: Install Rust 1.88 (MSRV)
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master snapshot (2026-09-12)
+        with:
+          toolchain: "1.88.0"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Separate key for the release + swtpm/PAM job so it saves release
+          # dependencies on main without inflating the debug-only shared cache.
+          shared-key: msrv-1.88-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Fetch the ONNX runtime (ort loads it dynamically at runtime)
+        run: |
+          ver=1.32.0
+          bash scripts/fetch-ort.sh "$ver"
+          bash scripts/check-ort-runtime.sh "$PWD/onnxruntime-linux-x64-${ver}.tgz"
+          echo "ORT_DYLIB_PATH=$PWD/onnxruntime-linux-x64-${ver}/lib/libonnxruntime.so" >> "$GITHUB_ENV"
+
+      - name: build
+        run: cargo build --release --locked
+
+      # The machine API is a promise to other people's software, so it is
+      # checked the way a consumer would check it: run the release binary and
+      # validate what it actually writes against the published schema, rather
+      # than trusting a unit test over the same code that produced the output.
+      # --strict additionally fails on properties the schema does not describe;
+      # adding a field is allowed within a contract, but it should be a decision
+      # rather than a surprise, so it fails here until the schema documents it.
+      - name: machine API conformance (real binary against the published schema)
+        run: |
+          python3 -c "import jsonschema"
+          python3 scripts/test-machine-api-conformance.py
+          bash scripts/test-machine-api-isolated.sh "${CARGO_TARGET_DIR:-target}/release/irlume"
+
+      # The TPM-gated tests run against a software TPM: same TSS stack, no
+      # hardware. IRLUME_TCTI is the production env override; swtpm state is
+      # throwaway per run.
+      - name: Start swtpm (software TPM)
+        run: |
+          mkdir -p /tmp/swtpm
+          swtpm socket --tpm2 --tpmstate dir=/tmp/swtpm \
+            --server type=tcp,port=2321,disconnect --ctrl type=tcp,port=2322 \
+            --flags not-need-init,startup-clear --daemon --pid file=/tmp/swtpm/pid
+
+      - name: Disposable TPM wrapper lifecycle (no hardware)
+        run: python3 scripts/test-with-swtpm.py
+
+      # --require names the set rather than counting it: renaming one of these
+      # while adding another would leave the total intact and hide the loss.
       - name: test (TPM-gated, against swtpm)
         env:
           IRLUME_TCTI: swtpm:host=127.0.0.1,port=2321
@@ -453,54 +643,6 @@ jobs:
             --require tpm_an_arm_on_an_oo7_home_keeps_an_armed_token \
             -- cargo test -p irlume-daemon --locked -- --ignored tpm_ --test-threads=1
 
-      # The two emitter-lock tests need a lock file another uid owns (#392),
-      # which a test cannot create: root pre-creates it through the hosted
-      # runner's passwordless sudo, and the tests run as the runner user.
-      - name: Emitter lock tests (a lock another uid owns)
-        run: ./scripts/emitter-lock-tests.sh
-
-      # Virtual cameras: v4l2loopback provides the V4L2 nodes, ffmpeg feeds
-      # test patterns in the exact formats the capture paths negotiate
-      # (YUYV 640x480 for RGB, GREY 640x400 for IR). Same idea as swtpm:
-      # fake hardware, real code.
-      - name: Start virtual cameras (v4l2loopback + ffmpeg feeders)
-        run: source scripts/ci/start-virtual-cameras.sh
-
-      - name: test (camera + capture paths, against v4l2loopback)
-        env:
-          IRLUME_TEST_RGB_DEVICE: /dev/video8
-          IRLUME_TEST_IR_DEVICE: /dev/video9
-          IRLUME_TEST_SPARE_DEVICE: /dev/video10
-          # Loopback nodes have no physical bus; the exact-path escape lets
-          # verify_pinned and the lifecycle inventory accept just these three
-          # harness-owned nodes (see THREAT_MODEL.md).
-          IRLUME_TEST_ALLOW_VIRTUAL_CAMERA: /dev/video8,/dev/video9,/dev/video10
-        run: |
-          ./scripts/run-tests-guarded.sh --min 19 -- cargo test -p irlume-camera -p irlume-auth -p irlume-daemon --locked -- --ignored loopback_ --test-threads=1
-          ./scripts/run-tests-guarded.sh --min 6 -- cargo test -p irlume-cli --test cli_capture --locked -- --ignored loopback_ --test-threads=1
-          ./scripts/run-tests-guarded.sh --min 5 -- cargo test -p irlume-cli --test cli_bench --locked -- --ignored bench_ --test-threads=1
-          ./scripts/run-tests-guarded.sh \
-            --require daemon_exits_promptly_on_sigterm \
-            --require backend_startup::legacy_install_without_a_receipt_runs_the_stock_engine \
-            --require backend_startup::legacy_install_without_a_receipt_starts_on_a_group_writable_configuration_directory \
-            --require backend_startup::legacy_install_without_a_receipt_starts_on_a_symlinked_configuration_directory \
-            --require backend_startup::receipt_without_a_selector_holds_the_lease_and_runs_the_default_engine \
-            --require backend_startup::receipt_without_a_selector_refuses_a_group_writable_configuration_directory \
-            --require backend_startup::receipt_on_another_platform_without_a_selector_runs_the_default_engine \
-            --require backend_startup::mismatched_receipt_without_a_selector_runs_the_default_engine \
-            --require backend_startup::development_socket_keeps_the_stock_path \
-            --require backend_startup::hybrid_record_binds_its_generation_without_the_litert_gates \
-            --require backend_startup::invalid_selector_fails_closed \
-            --require backend_startup::untrusted_selector_fails_closed \
-            --require backend_startup::an_exclusive_engine_fence_precedes_the_selector_read \
-            --require backend_startup::litert_record_without_the_base_package_fails_closed \
-            --require backend_startup::hybrid_record_without_the_base_package_fails_closed \
-            --require backend_startup::litert_record_on_a_self_bound_socket_fails_closed \
-            --require backend_startup::litert_record_on_a_build_without_litert_fails_closed \
-            --require backend_startup::litert_record_with_a_pad_switch_off_fails_closed \
-            --require backend_startup::litert_record_with_a_socket_override_is_refused \
-            -- cargo test -p irlume-daemon --test shutdown --locked -- --ignored --test-threads=1 --skip backend_startup::guest_child
-
       # IRLUME_REQUIRE_PAM_TOOLS makes a missing pamtester or pam_wrapper fail
       # each pamwrap test instead of skipping it; a pamwrap test checks that
       # this step and the nightly coverage step set it. The floor sits below
@@ -517,12 +659,7 @@ jobs:
       # initialized, with no unlock prompt. Throwaway HOME, runtime dir and
       # private bus; no display. A missing tool fails the step.
       - name: test (GNOME keyring token waiter, real gnome-keyring)
-        run: |
-          if command -v apt-get >/dev/null; then
-            sudo apt-get install -y --no-install-recommends \
-              gnome-keyring libsecret-tools python3-jeepney libgcr-base-3-1 libglib2.0-dev dbus-bin systemd
-          fi
-          env -u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY bash scripts/gkr-token-waiter-check.sh
+        run: env -u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY bash scripts/gkr-token-waiter-check.sh
 
       - name: test (shared-greeter daemon and PAM admission)
         run: |
@@ -535,9 +672,41 @@ jobs:
             -- cargo test -p irlume-daemon --locked -- --ignored shared_greeter_real_daemon --test-threads=1
 
       - name: test (root-only password helper, private synthetic PAM)
+        run: ./scripts/test-password-helper.sh
+
+  # Required status check aggregator for branch protection and ruleset 19429289.
+  # Must fail on failure, cancellation, or skip of any upstream MSRV gate job.
+  check:
+    name: fmt · clippy · build · test
+    needs: [check-lint, check-unit, check-camera, check-tpm-pam]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Verify all required MSRV gates succeeded
+        env:
+          RESULT_LINT: ${{ needs.check-lint.result }}
+          RESULT_UNIT: ${{ needs.check-unit.result }}
+          RESULT_CAMERA: ${{ needs.check-camera.result }}
+          RESULT_TPM_PAM: ${{ needs.check-tpm-pam.result }}
         run: |
-          sudo apt-get install -y --no-install-recommends libpam-wrapper libpam0g-dev gcc util-linux
-          ./scripts/test-password-helper.sh
+          set -euo pipefail
+          fail=0
+          for pair in \
+            "check-lint:${RESULT_LINT}" \
+            "check-unit:${RESULT_UNIT}" \
+            "check-camera:${RESULT_CAMERA}" \
+            "check-tpm-pam:${RESULT_TPM_PAM}"; do
+            job="${pair%%:*}"
+            result="${pair#*:}"
+            echo "${job}: ${result}"
+            if [ "${result}" != "success" ]; then
+              echo "::error::Required MSRV gate job '${job}' did not succeed (result: ${result})"
+              fail=1
+            fi
+          done
+          exit "${fail}"
 
   # Build + test on current stable, because that is what the packaging lanes
   # and most from-source users compile with. fmt/clippy stay on the MSRV job
@@ -654,7 +823,7 @@ jobs:
       - name: packaging parity (units in every lane, versions and ONNX Runtime sha256 agree)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends desktop-file-utils bubblewrap
+          sudo apt-get install -y --no-install-recommends desktop-file-utils bubblewrap python3-yaml
           # The source-installer bind check runs under bubblewrap, which the
           # Ubuntu 24.04 AppArmor userns restriction denies without the profile
           # this loads (same step the check and stable lanes already run).
@@ -737,6 +906,7 @@ jobs:
           python3 scripts/ci/test-setup-coverage-tools.py
           python3 scripts/ci/test-nightly-coverage-contract.py
           python3 scripts/ci/test-hosted-coverage-contract.py
+          python3 -B scripts/ci/test-coverage-shards.py
 
       # ci-alert.yml runs only on main, once a day, so a mistake in its verdicts
       # shows up as silence. Its step runs here against a fake gh and the real

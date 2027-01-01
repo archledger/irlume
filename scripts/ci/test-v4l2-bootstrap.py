@@ -87,11 +87,16 @@ class BootstrapTests(unittest.TestCase):
             path.write_text(f'#!{sys.executable}\n{STUB.lstrip(chr(10))}')
             path.chmod(0o755)
         workflow = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
-        self.job = workflow['jobs']['check']
+        self.ci_gate = workflow['jobs']['check']
+        self.assertEqual(self.ci_gate['name'], 'fmt · clippy · build · test')
+        self.assertIn('check-camera', self.ci_gate['needs'])
+        self.job = workflow['jobs']['check-camera']
         self.steps = self.job['steps']
         self.step = next(step for step in self.steps if step.get('name') == STEP_NAME)
         coverage = yaml.safe_load((ROOT / '.github/workflows/coverage.yml').read_text())
-        self.coverage_job = coverage['jobs']['coverage']
+        self.coverage_gate = coverage['jobs']['coverage']
+        self.assertIn('coverage-camera', self.coverage_gate['needs'])
+        self.coverage_job = coverage['jobs']['coverage-camera']
         self.coverage_step = next(
             step for step in self.coverage_job['steps'] if step.get('name') == STEP_NAME
         )

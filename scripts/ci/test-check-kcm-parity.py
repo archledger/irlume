@@ -507,24 +507,37 @@ class KcmParityTests(unittest.TestCase):
 
     def test_ci_workflow_runs_parity_check_and_tests_in_required_check_job(self):
         lines = CI_WORKFLOW.read_text(encoding="utf-8").splitlines()
-        check_idx = next(
-            idx for idx, line in enumerate(lines) if re.fullmatch(r"  check:\s*", line)
+
+        def job_body(job_id: str) -> list[str]:
+            start = next(
+                idx for idx, line in enumerate(lines)
+                if re.fullmatch(rf"  {re.escape(job_id)}:\s*", line)
+            )
+            end = next(
+                (
+                    idx
+                    for idx in range(start + 1, len(lines))
+                    if JOB_HEADER_RE.match(lines[idx])
+                ),
+                len(lines),
+            )
+            return [
+                line.strip()
+                for line in lines[start + 1 : end]
+                if line.strip() and not line.lstrip().startswith("#")
+            ]
+
+        check_lines = job_body("check")
+        self.assertIn("name: fmt · clippy · build · test", check_lines)
+        needs_line = next(line for line in check_lines if line.startswith("needs:"))
+        self.assertIn("check-lint", needs_line)
+        self.assertTrue(
+            any("needs.check-lint.result" in line for line in check_lines),
+            "check aggregator must verify check-lint result",
         )
-        next_job_idx = next(
-            (
-                idx
-                for idx in range(check_idx + 1, len(lines))
-                if JOB_HEADER_RE.match(lines[idx])
-            ),
-            len(lines),
-        )
-        stripped_non_comments = [
-            line.strip()
-            for line in lines[check_idx + 1 : next_job_idx]
-            if line.strip() and not line.lstrip().startswith("#")
-        ]
-        self.assertIn("python3 -B scripts/ci/check-kcm-parity.py", stripped_non_comments)
-        self.assertIn("python3 -B scripts/ci/test-check-kcm-parity.py", stripped_non_comments)
+        lint_lines = job_body("check-lint")
+        self.assertIn("python3 -B scripts/ci/check-kcm-parity.py", lint_lines)
+        self.assertIn("python3 -B scripts/ci/test-check-kcm-parity.py", lint_lines)
 
 
 if __name__ == "__main__":

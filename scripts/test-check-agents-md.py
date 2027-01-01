@@ -454,11 +454,109 @@ class CheckAgentsMdTests(unittest.TestCase):
         self.assertEqual(self.problems(), ["AGENTS.md: the root file is missing"])
 
     @needs_yaml
+    def test_aggregator_check_collects_enforced_needs_and_rejects_weakened_gates(self):
+        split_ci = textwrap.dedent("""\
+            jobs:
+              check-lint:
+                steps:
+                  - run: cargo fmt --all --check
+              check-unit:
+                steps:
+                  - run: cargo test --locked -p irlume-pam
+              check:
+                needs: [check-lint, check-unit]
+                if: always()
+                steps:
+                  - name: gate
+                    env:
+                      R1: ${{ needs.check-lint.result }}
+                      R2: ${{ needs.check-unit.result }}
+                    run: |
+                      [ "$R1" = "success" ] && [ "$R2" = "success" ]
+              stable:
+                steps:
+                  - run: cargo test --workspace
+            """)
+        self.write(".github/workflows/ci.yml", split_ci)
+        self.assertEqual(self.problems(), [])
+
+        # A command only in an unrelated sibling job still fails.
+        self.write(
+            ".github/workflows/ci.yml",
+            split_ci.replace("cargo test --locked -p irlume-pam", "cargo check")
+            + "      - run: cargo test --locked -p irlume-pam\n",
+        )
+        self.assertEqual(self.problems(), [MISSING_TEST])
+
+        # A conditional upstream job in `needs` fails.
+        self.write(
+            ".github/workflows/ci.yml",
+            split_ci.replace("  check-unit:\n", "  check-unit:\n    if: false\n"),
+        )
+        self.assertEqual(
+            self.problems(),
+            ["AGENTS.md: .github/workflows/ci.yml runs required upstream job `check-unit` only conditionally, "
+             "so the gate commands cannot be checked"],
+        )
+
+        # An aggregator that omits verifying one needed job result fails.
+        self.write(
+            ".github/workflows/ci.yml",
+            split_ci.replace("          R2: ${{ needs.check-unit.result }}\n", ""),
+        )
+        self.assertEqual(
+            self.problems(),
+            ["AGENTS.md: .github/workflows/ci.yml does not verify every `needs` job result in `check`, "
+             "so the gate commands cannot be checked"],
+        )
+
+        # Binding a needed job result in env without referencing the variable in run fails.
+        self.write(
+            ".github/workflows/ci.yml",
+            split_ci.replace('[ "$R1" = "success" ] && [ "$R2" = "success" ]', '[ "$R1" = "success" ]'),
+        )
+        self.assertEqual(
+            self.problems(),
+            ["AGENTS.md: .github/workflows/ci.yml does not verify every `needs` job result in `check`, "
+             "so the gate commands cannot be checked"],
+        )
+
+    @needs_yaml
     def test_the_real_tree_passes(self):
         repo = Path(__file__).resolve().parent.parent
         count, problems = checker.check(repo)
         self.assertEqual(problems, [])
         self.assertGreaterEqual(count, 1)
+
+    @needs_yaml
+    def test_real_ci_aggregator_gate_rejects_non_success(self):
+        repo = Path(__file__).resolve().parent.parent
+        ci = yaml.safe_load((repo / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+        check = ci["jobs"]["check"]
+        self.assertEqual(check["name"], "fmt · clippy · build · test")
+        self.assertEqual(check["if"], "always()")
+        need_ids = list(check["needs"])
+        self.assertEqual(need_ids, ["check-lint", "check-unit", "check-camera", "check-tpm-pam"])
+        gate = check["steps"][0]
+        env_map = gate["env"]
+        for need_id in need_ids:
+            self.assertIn(f"${{{{ needs.{need_id}.result }}}}", env_map.values(), need_id)
+        all_ok = {key: "success" for key in env_map}
+        res_ok = subprocess.run(
+            ["bash", "-e", "-c", gate["run"]],
+            env=dict(os.environ, **all_ok),
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        for key in env_map:
+            for bad in ("failure", "cancelled", "skipped", ""):
+                with self.subTest(key=key, result=bad):
+                    res = subprocess.run(
+                        ["bash", "-e", "-c", gate["run"]],
+                        env=dict(os.environ, **dict(all_ok, **{key: bad})),
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertNotEqual(res.returncode, 0, res.stdout)
 
 
 if __name__ == "__main__":

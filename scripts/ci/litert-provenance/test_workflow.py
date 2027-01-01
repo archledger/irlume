@@ -81,11 +81,18 @@ class WorkflowTests(unittest.TestCase):
 
     def test_verifier_fixtures_are_run_in_the_hosted_ci_check(self):
         ci = yaml.load(WORKFLOW.with_name("ci.yml").read_text(), Loader=yaml.BaseLoader)
-        check = ci["jobs"]["check"]
+        jobs = ci["jobs"]
+        check = jobs["check"]
+        self.assertEqual(check["name"], "fmt · clippy · build · test")
         self.assertEqual(check["runs-on"], "ubuntu-24.04")
+        self.assertIn("check-lint", check["needs"])
+        lint = jobs["check-lint"]
+        self.assertEqual(lint["runs-on"], "ubuntu-24.04")
+        self.assertNotIn("if", lint)
+        self.assertNotIn("continue-on-error", lint)
         command = "python3 -E -B -m unittest discover -s scripts/ci/litert-provenance -p 'test_*.py' -v"
         self.assertTrue(any(step.get("run") == command and "if" not in step
-                            for step in check["steps"]), "missing hosted LiteRT contract check")
+                            for step in lint["steps"]), "missing hosted LiteRT contract check")
 
     def test_scope_guard_accepts_nested_systemd_user_manager_path(self):
         lines = (TOOLS / "run-minihost-workflow.sh").read_text().splitlines()

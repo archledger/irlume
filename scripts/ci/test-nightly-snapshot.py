@@ -36,10 +36,24 @@ class WorkflowContractTests(unittest.TestCase):
         return yaml.load(path.read_text(), Loader=yaml.BaseLoader)
 
     def test_nightly_suite_runs_unconditionally_in_required_check(self):
-        check = self.workflow("ci.yml")["jobs"]["check"]
+        jobs = self.workflow("ci.yml")["jobs"]
+        check = jobs["check"]
         self.assertEqual(check["name"], "fmt · clippy · build · test")
         self.assertEqual(check["runs-on"], "ubuntu-24.04")
-        steps = check["steps"]
+        self.assertEqual(check["if"], "always()")
+        self.assertIn("check-lint", check["needs"])
+        self.assertTrue(
+            any(
+                "${{ needs.check-lint.result }}" in (step.get("env") or {}).values()
+                for step in check["steps"]
+            ),
+            "check aggregator must enforce check-lint result",
+        )
+        lint = jobs["check-lint"]
+        self.assertEqual(lint["runs-on"], "ubuntu-24.04")
+        self.assertNotIn("if", lint)
+        self.assertNotIn("continue-on-error", lint)
+        steps = lint["steps"]
         command = "python3 -B scripts/ci/test-nightly-snapshot.py"
         matching = [step for step in steps if step.get("run") == command]
         self.assertEqual(len(matching), 1)

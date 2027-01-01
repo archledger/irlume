@@ -155,10 +155,19 @@ class MirrorSelectionTests(unittest.TestCase):
                     self.assertNotIn("continue-on-error", steps[policy])
                     self.assertLess(policy, min(apt_steps))
         self.assertGreater(apt_jobs, 0, "the APT job scan must not become vacuous")
+        check = ci["jobs"]["check"]
+        required_jobs = [ci["jobs"][job_id] for job_id in check.get("needs", [])]
         self.assertTrue(any(
-            "python3 -B scripts/ci/test-prefer-ubuntu-archive.py" in step.get("run", "")
-            for step in ci["jobs"]["check"]["steps"]
-        ), "the offline contract tests must run in CI")
+            "if" not in job
+            and "continue-on-error" not in job
+            and any(
+                "python3 -B scripts/ci/test-prefer-ubuntu-archive.py" in step.get("run", "")
+                and "if" not in step
+                and "continue-on-error" not in step
+                for step in job.get("steps", [])
+            )
+            for job in required_jobs
+        ), "the offline contract tests must run in a required check gate job")
 
 
 if __name__ == "__main__":

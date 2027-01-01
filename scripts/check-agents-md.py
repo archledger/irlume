@@ -16,11 +16,13 @@ moves. This fails when:
 * a line of the root file's "Gate commands" block is not, after joining
   `\\`, `&&`, `||` and `|` continuations, a whole top-level command line of an
   enforced step's `run:` in the required `check` job of
-  .github/workflows/ci.yml (a step or job that is conditional, may fail, or
-  runs in another directory does not count, nor does a line inside a shell
-  `if`, `case`, loop or function body or after `set +e`; a job that waits
-  on `needs` is an error), or the block is gone or empty, or ends in a
-  dangling continuation;
+  .github/workflows/ci.yml or, when `check` is an `if: always()` aggregator
+  that verifies every `needs` job result equals `success`, in one of its
+  direct unconditional upstream `needs` jobs (a step or job that is
+  conditional, may fail, or runs in another directory does not count, nor does
+  a line inside a shell `if`, `case`, loop or function body or after `set +e`;
+  an unverified `needs` job or chained `needs` on an upstream job is an
+  error), or the block is gone or empty, or ends in a dangling continuation;
 * a code fence is never closed.
 
 "The tree" is what git lists: tracked files and new files that are not
@@ -332,8 +334,41 @@ def enforced(node):
     return tolerate is None or tolerate is False or str(tolerate).strip() == "false"
 
 
+def _normalize_needs(raw):
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        return [raw]
+    if isinstance(raw, list) and all(isinstance(item, str) for item in raw):
+        return list(raw)
+    return None
+
+
+def _aggregator_verifies_needs(job, need_ids):
+    """True when an enforced step of `job` checks every needed job's result == success."""
+    for step in job.get("steps") or []:
+        if not isinstance(step, dict) or "run" not in step or not enforced(step):
+            continue
+        run_text = str(step["run"])
+        if "success" not in run_text:
+            continue
+        env = step.get("env") if isinstance(step.get("env"), dict) else {}
+        if all(
+            f"needs.{need_id}.result" in run_text
+            or any(
+                v is not None
+                and str(v).strip() == f"${{{{ needs.{need_id}.result }}}}"
+                and re.search(rf"\$(?:\{{{re.escape(str(k))}\}}|{re.escape(str(k))}\b)", run_text)
+                for k, v in env.items()
+            )
+            for need_id in need_ids
+        ):
+            return True
+    return False
+
+
 def run_commands(workflow_text):
-    """(the command lines the `check` job's enforced steps run, error)."""
+    """(the command lines the `check` gate's enforced steps run, error)."""
     try:
         import yaml
     except ImportError:
@@ -348,20 +383,42 @@ def run_commands(workflow_text):
         return None, f"has no `{GATE_JOB}` job"
     if not enforced(job):
         return None, f"runs the `{GATE_JOB}` job only conditionally"
-    if job.get("needs") and str(job.get("if", "")).strip() not in ("always()", "${{ always() }}"):
-        return None, f"runs the `{GATE_JOB}` job only after its `needs` jobs succeed"
+
     def default_dir(node):
         defaults = node.get("defaults") if isinstance(node.get("defaults"), dict) else {}
         run = defaults.get("run") if isinstance(defaults.get("run"), dict) else {}
         return run.get("working-directory")
-    job_dir = default_dir(job) or default_dir(data)
+
+    gate_jobs = [job]
+    raw_needs = job.get("needs")
+    if raw_needs:
+        if str(job.get("if", "")).strip() not in ("always()", "${{ always() }}"):
+            return None, f"runs the `{GATE_JOB}` job only after its `needs` jobs succeed"
+        need_ids = _normalize_needs(raw_needs)
+        if not need_ids:
+            return None, f"has an invalid `needs` list on `{GATE_JOB}`"
+        if not _aggregator_verifies_needs(job, need_ids):
+            return None, f"does not verify every `needs` job result in `{GATE_JOB}`"
+        for need_id in need_ids:
+            upstream = jobs.get(need_id)
+            if not isinstance(upstream, dict):
+                return None, f"references missing upstream job `{need_id}` in `{GATE_JOB}.needs`"
+            if not enforced(upstream):
+                return None, f"runs required upstream job `{need_id}` only conditionally"
+            if upstream.get("needs"):
+                return None, f"chains `needs` on upstream job `{need_id}`"
+            gate_jobs.append(upstream)
+
     commands = set()
-    for step in job.get("steps") or []:
-        if not isinstance(step, dict) or "run" not in step or not enforced(step):
-            continue
-        if step.get("working-directory", job_dir) not in (None, ".", "./"):
-            continue
-        commands |= logical_lines(step["run"])
+    workflow_dir = default_dir(data)
+    for target_job in gate_jobs:
+        job_dir = default_dir(target_job) or workflow_dir
+        for step in target_job.get("steps") or []:
+            if not isinstance(step, dict) or "run" not in step or not enforced(step):
+                continue
+            if step.get("working-directory", job_dir) not in (None, ".", "./"):
+                continue
+            commands |= logical_lines(step["run"])
     return commands, None
 
 

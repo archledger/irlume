@@ -52,13 +52,12 @@ pub(super) fn rebuild_after_panic<T>(
     if selection.backend == Backend::LiteRt {
         ready.store(false, Ordering::Release);
         return Ok(build().unwrap_or_else(|error| {
-            // The panicked request's attempt is not filed first (its worker
-            // files it after this call returns). That loses no retry
-            // accounting: the charge was taken when the request registered
-            // (`retry_throttle::FaceAttempt::begin`), and a reservation that
-            // never completes keeps it, as
-            // `cumulative_reservation_survives_abandoned_requests` pins.
-            // Only the attempt record's history line is lost (ADR-0030 §5).
+            // The worker files the panicked attempt and sends the synthetic
+            // `Response::Error("request failed")` reply before calling here.
+            // Even if the process exits during LiteRT rebuild, retry
+            // accounting stays intact because the charge was taken at
+            // `retry_throttle::FaceAttempt::begin` and survives abandoned
+            // reservations (`cumulative_reservation_survives_abandoned_requests`).
             crate::jout_err!("irlumed: selected LiteRT engine rebuild failed ({error}); stopping face authentication");
             std::process::exit(1);
         }));

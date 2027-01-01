@@ -61,7 +61,9 @@ login or locks a person out. It is critical-tier
   `CameraBusy` or another `SetupUnavailable` failure;
   with `facefirst` or `ondemand` an `UnsealUnavailable`
   (release refused before any face attempt) falls back to one identity-only
-  `try_verify`; a denial, transport error or failed delivery never does
+  `try_verify`; in `unseal wait` (without `facefirst` or `ondemand`)
+  `UnsealUnavailable` sets `stop_wait: true` and exits immediately without
+  retrying; a denial, transport error or failed delivery never falls back
   (`wait` retries non-terminal outcomes until the budget runs out); and the
   `reseal` session line can send `ResealPassword` and then one `UnsealKeyring`
   query (`try_reseal_session`, `deliver_keyring_secret`).

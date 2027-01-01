@@ -2400,26 +2400,98 @@ fn main() {
                             if capture_mode_changes() != capture_mode_before {
                                 diagnostic_state.live().note_shared_change();
                             }
-                            // Release the slot before anything else can fail, so a
-                            // panicking request cannot lock its uid out of the camera
-                            // until the daemon restarts. The link is released in the
-                            // same breath: once this job no longer holds the camera, a
-                            // late disconnect on it must not cancel the next job.
+                            // Hold the arbiter slot under a drop guard so a normal
+                            // completion releases it before live status clears, a
+                            // post-panic rebuild keeps ActiveWork occupied until
+                            // the engine is ready again, and an unexpected
+                            // double-panic still releases the slot.
+                            let finish_guard = arbiter.finish_guard(job.class, job.uid);
+                            // Release the link in the same breath: once this job no
+                            // longer holds the camera, a late disconnect on it must
+                            // not cancel the next job.
                             let abandon_reason = link.released();
-                            arbiter.finish(job.class, job.uid);
-                            let panicked = outcome.is_err();
-                            // Capture the selected camera BEFORE rebuilding the
-                            // engine replaces `engine` with a fresh instance.
-                            let panicked_camera = if panicked {
-                                engine.last_request_camera()
-                            } else {
-                                None
-                            };
-                            let resp = match outcome {
-                                Ok(resp) => resp,
+                            match outcome {
+                                Ok(resp) => {
+                                    // Release the slot before live status clears so
+                                    // no refusal arrives after live status goes idle.
+                                    finish_guard.finish();
+                                    link.finish_activity();
+                                    if let Some(note) = &failure_note {
+                                        note.journal(
+                                            &resp.response,
+                                            &mut failure_lines(),
+                                            std::time::Instant::now(),
+                                        );
+                                    }
+                                    scope.finish(categorical_outcome_for(
+                                        &resp.response,
+                                        resp.reply_facts,
+                                        abandon_reason,
+                                    ));
+                                    // The client may already be gone; its thread owns that.
+                                    // ADR-0027: a decision handed over inside the engine
+                                    // call is not sent again; the returned value only
+                                    // classified the operation above.
+                                    if !delivery.delivered {
+                                        if let Err(std::sync::mpsc::SendError(resp)) =
+                                            reply.send(resp)
+                                        {
+                                            // The connection thread is gone: no reply
+                                            // reaches it. The owner files and journals
+                                            // this undelivered reply when dropped.
+                                            drop(resp);
+                                        }
+                                    }
+                                }
                                 Err(_) => {
-                                    diagnostic_state.live().set_stage(irlume_common::live::LiveStage::Rebuilding);
+                                    // Keep the uid slot and mark ActiveWork rebuilding
+                                    // BEFORE finishing the request activity so no
+                                    // Camera or repeat job queues behind the rebuild.
+                                    finish_guard.begin_rebuild();
+                                    diagnostic_state
+                                        .live()
+                                        .set_stage(irlume_common::live::LiveStage::Rebuilding);
                                     jout_err!("{HANDLER_PANIC_LINE}");
+                                    // Capture the selected camera BEFORE rebuilding the
+                                    // engine replaces `engine` with a fresh instance.
+                                    let panicked_camera = engine.last_request_camera();
+                                    let resp: WorkerReply =
+                                        Response::Error("request failed".into()).into();
+                                    // A panicking request is still an attempt (ADR-0030 §5):
+                                    // the delivery slot survives the unwind, so an attempt
+                                    // no reply took yet is filed as the synthetic failure.
+                                    // A decision delivered early carries its own filing.
+                                    delivery.update_camera(panicked_camera);
+                                    if let Some((attempt, scope)) = delivery.attempt.take() {
+                                        note_engine_error(&irlume_common::Error::Protocol(
+                                            "request handler panicked".into(),
+                                        ));
+                                        attempt.file(&resp.response, scope.capture_evidence());
+                                    }
+                                    link.finish_activity();
+                                    if let Some(note) = &failure_note {
+                                        note.journal(
+                                            &resp.response,
+                                            &mut failure_lines(),
+                                            std::time::Instant::now(),
+                                        );
+                                    }
+                                    scope.finish(categorical_outcome_for(
+                                        &resp.response,
+                                        resp.reply_facts,
+                                        None,
+                                    ));
+                                    // Deliver the synthetic error BEFORE rebuilding the
+                                    // engine so waiting PAM clients immediately fall
+                                    // back to password instead of stalling for tens of
+                                    // seconds while ONNX sessions reinitialize.
+                                    if !delivery.delivered {
+                                        if let Err(std::sync::mpsc::SendError(resp)) =
+                                            reply.send(resp)
+                                        {
+                                            drop(resp);
+                                        }
+                                    }
                                     // AssertUnwindSafe only silences the compiler, it
                                     // does not prove the ONNX sessions are in a
                                     // supported state after an unwind, so a fresh engine
@@ -2476,46 +2548,10 @@ fn main() {
                                     // Reclaim arenas freed when replacing the previous
                                     // engine or unwinding a failed rebuild.
                                     trim_glibc_arenas();
-                                    diagnostic_state.live().set_stage(irlume_common::live::LiveStage::Ready);
-                                    Response::Error("request failed".into()).into()
-                                }
-                            };
-                            // A panicking request is still an attempt (ADR-0030 §5):
-                            // the delivery slot survives the unwind, so an attempt
-                            // no reply took yet is filed as the synthetic failure.
-                            // A decision delivered early carries its own filing.
-                            if panicked {
-                                delivery.update_camera(panicked_camera);
-                                if let Some((attempt, scope)) = delivery.attempt.take() {
-                                    note_engine_error(&irlume_common::Error::Protocol(
-                                        "request handler panicked".into(),
-                                    ));
-                                    attempt.file(&resp.response, scope.capture_evidence());
-                                }
-                            }
-                            link.finish_activity();
-                            if let Some(note) = &failure_note {
-                                note.journal(
-                                    &resp.response,
-                                    &mut failure_lines(),
-                                    std::time::Instant::now(),
-                                );
-                            }
-                            scope.finish(categorical_outcome_for(
-                                &resp.response,
-                                resp.reply_facts,
-                                if panicked { None } else { abandon_reason },
-                            ));
-                            // The client may already be gone; its thread owns that.
-                            // ADR-0027: a decision handed over inside the engine
-                            // call is not sent again; the returned value only
-                            // classified the operation above.
-                            if !delivery.delivered {
-                                if let Err(std::sync::mpsc::SendError(resp)) = reply.send(resp) {
-                                    // The connection thread is gone: no reply
-                                    // reaches it. The owner files and journals
-                                    // this undelivered reply when dropped.
-                                    drop(resp);
+                                    finish_guard.finish();
+                                    diagnostic_state
+                                        .live()
+                                        .set_stage(irlume_common::live::LiveStage::Ready);
                                 }
                             }
                             // Back to waiting for work: idle is healthy, and leaving the
@@ -6719,7 +6755,7 @@ fn serve_peer_until(
                     && diagnostic_state.live().shows_unknown_camera_work(peer.uid)
                 {
                     Err((arbiter::Refusal::Busy, true))
-                } else if class == arbiter::Class::Plain
+                } else if matches!(class, arbiter::Class::Plain | arbiter::Class::Status)
                     && peer.uid != 0
                     && plain_rate_limited(peer.uid, plain_cost)
                 {
@@ -9597,27 +9633,119 @@ fn unknown_envelope_owner_error(
     irlume_common::Error::Policy(message)
 }
 
-fn has_sealed_password_for_account(
+enum EnvelopeRead {
+    Absent,
+    Loaded(Box<irlume_core::envelope::SealedEnvelope>),
+    Unreadable,
+}
+
+enum SealedEnvelopeInspection {
+    Absent,
+    Present(Box<irlume_core::envelope::SealedEnvelope>),
+    Unreadable,
+}
+
+/// Open and parse a keyring envelope in one step (no stat-then-open TOCTOU),
+/// treating `NotFound` as absent and non-`NotFound` read/parse errors on an
+/// existing entry as an unreadable armed envelope.
+fn read_sealed_envelope_at(path: &std::path::Path) -> irlume_common::Result<EnvelopeRead> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let file = loop {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)
+        {
+            Ok(file) => break file,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(EnvelopeRead::Absent);
+            }
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                return Ok(EnvelopeRead::Unreadable);
+            }
+            Err(error)
+                if error.raw_os_error() == Some(libc::ELOOP)
+                    || error.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                return match std::fs::symlink_metadata(path) {
+                    Ok(_) => Ok(EnvelopeRead::Unreadable),
+                    Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
+                        Ok(EnvelopeRead::Absent)
+                    }
+                    Err(meta_err) => Err(irlume_common::Error::Io(meta_err.to_string())),
+                };
+            }
+            Err(error) => return Err(irlume_common::Error::Io(error.to_string())),
+        }
+    };
+
+    let Ok(meta) = file.metadata() else {
+        return Ok(EnvelopeRead::Unreadable);
+    };
+    if !meta.is_file() || meta.len() > irlume_core::envelope::MAX_ENVELOPE_BYTES {
+        return Ok(EnvelopeRead::Unreadable);
+    }
+    let mut bytes = Vec::new();
+    if (&file)
+        .take(irlume_core::envelope::MAX_ENVELOPE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Ok(EnvelopeRead::Unreadable);
+    }
+    if bytes.len() as u64 > irlume_core::envelope::MAX_ENVELOPE_BYTES {
+        return Ok(EnvelopeRead::Unreadable);
+    }
+    let Ok(env) = serde_json::from_slice::<irlume_core::envelope::SealedEnvelope>(&bytes) else {
+        return Ok(EnvelopeRead::Unreadable);
+    };
+    if env.version != irlume_core::envelope::CURRENT_VERSION {
+        return Ok(EnvelopeRead::Unreadable);
+    }
+    Ok(EnvelopeRead::Loaded(Box::new(env)))
+}
+
+fn inspect_sealed_envelope(
     user: &str,
     resolve: fn(&str) -> irlume_core::account::Resolution,
-) -> irlume_common::Result<bool> {
-    if !irlume_core::keyring::sealed_password_present(user)? {
-        return Ok(false);
-    }
-    match irlume_core::envelope::SealedEnvelope::load(&irlume_core::keyring::envelope_path(user)) {
-        Ok(env) => match envelope_ownership_for_account(user, env.uid, resolve) {
-            EnvelopeOwnership::Current => Ok(true),
-            EnvelopeOwnership::Other => Ok(false),
+) -> irlume_common::Result<SealedEnvelopeInspection> {
+    inspect_sealed_envelope_at(&irlume_core::keyring::envelope_path(user), user, resolve)
+}
+
+fn inspect_sealed_envelope_at(
+    path: &std::path::Path,
+    user: &str,
+    resolve: fn(&str) -> irlume_core::account::Resolution,
+) -> irlume_common::Result<SealedEnvelopeInspection> {
+    match read_sealed_envelope_at(path)? {
+        EnvelopeRead::Absent => Ok(SealedEnvelopeInspection::Absent),
+        EnvelopeRead::Unreadable => Ok(SealedEnvelopeInspection::Unreadable),
+        EnvelopeRead::Loaded(env) => match envelope_ownership_for_account(user, env.uid, resolve) {
+            EnvelopeOwnership::Current => Ok(SealedEnvelopeInspection::Present(env)),
+            EnvelopeOwnership::Other => Ok(SealedEnvelopeInspection::Absent),
             EnvelopeOwnership::Unknown { recorded } => {
                 Err(unknown_envelope_owner_error(user, env.secret, recorded))
             }
         },
-        Err(_) => Ok(true),
+    }
+}
+
+fn has_sealed_password_for_account(
+    user: &str,
+    resolve: fn(&str) -> irlume_core::account::Resolution,
+) -> irlume_common::Result<bool> {
+    match inspect_sealed_envelope(user, resolve)? {
+        SealedEnvelopeInspection::Absent => Ok(false),
+        SealedEnvelopeInspection::Present(_) | SealedEnvelopeInspection::Unreadable => Ok(true),
     }
 }
 
 /// Read the envelope once. Only the worker's explicit diagnostic request supplies
 /// a TPM-backed observer; metadata status always supplies a no-op observer.
+#[cfg(test)]
 fn keyring_info(
     user: &str,
     diagnose: impl FnOnce(&irlume_core::envelope::SealedEnvelope) -> Option<bool>,
@@ -9630,46 +9758,29 @@ fn keyring_info_with(
     resolve: fn(&str) -> irlume_core::account::Resolution,
     diagnose: impl FnOnce(&irlume_core::envelope::SealedEnvelope) -> Option<bool>,
 ) -> Response {
-    let armed = match irlume_core::keyring::sealed_password_present(user) {
-        Ok(present) => present,
-        Err(error) => return Response::Error(error.to_string()),
-    };
-    if !armed {
-        return Response::KeyringInfo {
+    match inspect_sealed_envelope(user, resolve) {
+        Ok(SealedEnvelopeInspection::Absent) => Response::KeyringInfo {
             armed: false,
             policy: None,
             pcrs: Vec::new(),
             drifted: None,
             kind: None,
-        };
-    }
-    match irlume_core::envelope::SealedEnvelope::load(&irlume_core::keyring::envelope_path(user)) {
-        Ok(env) => match envelope_ownership_for_account(user, env.uid, resolve) {
-            EnvelopeOwnership::Current => Response::KeyringInfo {
-                armed: true,
-                policy: Some(env.policy.describe()),
-                pcrs: env.pcrs.clone(),
-                drifted: diagnose(&env),
-                kind: Some(crate::users::core_to_wire_kind(env.secret)),
-            },
-            EnvelopeOwnership::Other => Response::KeyringInfo {
-                armed: false,
-                policy: None,
-                pcrs: Vec::new(),
-                drifted: None,
-                kind: None,
-            },
-            EnvelopeOwnership::Unknown { recorded } => Response::Error(
-                unknown_envelope_owner_error(user, env.secret, recorded).to_string(),
-            ),
         },
-        Err(_) => Response::KeyringInfo {
+        Ok(SealedEnvelopeInspection::Present(env)) => Response::KeyringInfo {
+            armed: true,
+            policy: Some(env.policy.describe()),
+            pcrs: env.pcrs.clone(),
+            drifted: diagnose(&env),
+            kind: Some(crate::users::core_to_wire_kind(env.secret)),
+        },
+        Ok(SealedEnvelopeInspection::Unreadable) => Response::KeyringInfo {
             armed: true,
             policy: None,
             pcrs: Vec::new(),
             drifted: None,
             kind: None,
         },
+        Err(error) => Response::Error(error.to_string()),
     }
 }
 
@@ -13265,12 +13376,19 @@ fn dispatch_after_authorization(
             delivery.submitted.unwrap_or_else(std::time::Instant::now)
                 + irlume_common::tpm_endorsement::DAEMON_DEADLINE,
         ),
-        Request::KeyringInfo { user } => keyring_info(&user, |env| {
-            irlume_core::tpm::diagnose_pcrs(env)
-                .ok()
-                .filter(|_| !env.pcr_values.is_empty())
-                .map(|d| !d.is_empty())
-        }),
+        Request::KeyringInfo { user } => {
+            let resolve = if peer.uid == 0 && request_account_uid(peer, scope.owner()).is_none() {
+                irlume_core::account::resolve_fresh
+            } else {
+                irlume_core::account::resolve
+            };
+            keyring_info_with(&user, resolve, |env| {
+                irlume_core::tpm::diagnose_pcrs(env)
+                    .ok()
+                    .filter(|_| !env.pcr_values.is_empty())
+                    .map(|d| !d.is_empty())
+            })
+        }
         Request::ListProfiles {
             user,
             structured_errors,
@@ -17732,9 +17850,9 @@ mod tests {
             .find(concat!("match backend_payload::", "rebuild_after_panic("))
             .expect("panic recovery rebuild");
         let rebuild_end = source[rebuild_start..]
-            .find("Response::Error(\"request failed\"")
+            .find("LiveStage::Ready")
             .map(|offset| rebuild_start + offset)
-            .expect("panic recovery response");
+            .expect("panic recovery ready stage");
         let rebuild = strip_comments(&source[rebuild_start..rebuild_end]);
         let rebuild_call = rebuild
             .find("rebuild_after_panic(")
@@ -18130,10 +18248,14 @@ mod tests {
     #[test]
     fn panic_rebuild_carries_the_camera_pair_and_republishes_both_pad_statuses() {
         let source = include_str!("main.rs");
-        let rebuild = &source[source
+        let rebuild_start = source
             .find("match backend_payload::rebuild_after_panic(")
-            .unwrap()
-            ..source.find("Response::Error(\"request failed\"").unwrap()];
+            .unwrap();
+        let rebuild_end = rebuild_start
+            + source[rebuild_start..]
+                .find("LiveStage::Ready")
+                .expect("panic recovery ready stage");
+        let rebuild = &source[rebuild_start..rebuild_end];
 
         assert!(rebuild.contains("|| build_engine(None)"));
         assert!(rebuild.contains("Ok((fresh, rgb_pad_status, ir_pad_status))"));
@@ -19673,6 +19795,7 @@ mod tests {
             "SecretVerification::for_account(",
             "SecretVerification::clear_for_account(",
             "dispatch_using(",
+            "dispatch_using_prechecked(",
             "dispatch_prechecked(",
             "dispatch_status_with_diagnostics_prechecked(",
             "admit_unseal_password_request(",
@@ -19702,6 +19825,8 @@ mod tests {
             "keyring_info(",
             "keyring_info_with(",
             "has_sealed_password_for_account(",
+            "inspect_sealed_envelope(",
+            "inspect_sealed_envelope_at(",
             "arrival_uid(",
             "record_on_arrival(",
             "summary_owner(",
@@ -42325,6 +42450,417 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn inspect_sealed_envelope_handles_missing_unreadable_symlink_and_concurrent_disarm() {
+        use std::os::unix::fs::symlink;
+
+        let _g = env_lock();
+        let _sb = sandbox("inspect-env-toctou");
+        let path = irlume_core::keyring::envelope_path("carol");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        // Missing file -> Absent (not unreadable).
+        assert!(!has_sealed_password_for_account("carol", |_| {
+            irlume_core::account::Resolution::Uid(4100)
+        })
+        .unwrap());
+        assert!(matches!(
+            keyring_info_with(
+                "carol",
+                |_| irlume_core::account::Resolution::Uid(4100),
+                |_| panic!("absent envelope must not diagnose"),
+            ),
+            Response::KeyringInfo {
+                armed: false,
+                policy: None,
+                drifted: None,
+                kind: None,
+                ref pcrs,
+            } if pcrs.is_empty()
+        ));
+
+        // Symlink at envelope path -> Unreadable armed envelope.
+        let outside = path.parent().unwrap().join("outside.json");
+        std::fs::write(&outside, b"{}").unwrap();
+        symlink(&outside, &path).unwrap();
+        assert!(has_sealed_password_for_account("carol", |_| {
+            irlume_core::account::Resolution::Uid(4100)
+        })
+        .unwrap());
+        assert!(matches!(
+            keyring_info_with(
+                "carol",
+                |_| irlume_core::account::Resolution::Uid(4100),
+                |_| panic!("symlink envelope must not diagnose"),
+            ),
+            Response::KeyringInfo {
+                armed: true,
+                policy: None,
+                drifted: None,
+                kind: None,
+                ..
+            }
+        ));
+        std::fs::remove_file(&path).unwrap();
+
+        // Concurrent arm/disarm must never report a valid envelope being
+        // unlinked as armed+unreadable (`armed: true, policy: None`).
+        let envelope = irlume_core::envelope::SealedEnvelope {
+            version: irlume_core::envelope::CURRENT_VERSION,
+            policy: irlume_core::envelope::PolicyKind::PcrLiteral,
+            secret: irlume_core::envelope::SecretKind::LoginPassword,
+            pcrs: vec![7],
+            public: Vec::new(),
+            private: Vec::new(),
+            pcr_values: vec![],
+            password_wrap: None,
+            uid: Some(4100),
+            parent: None,
+        };
+        let payload = serde_json::to_vec(&envelope).unwrap();
+        let tmp = path.parent().unwrap().join("carol.json.tmp");
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_done = std::sync::Arc::clone(&done);
+        let writer_path = path.clone();
+        let writer_tmp = tmp.clone();
+        let writer = std::thread::spawn(move || {
+            for _ in 0..300 {
+                std::fs::write(&writer_tmp, &payload).unwrap();
+                std::fs::rename(&writer_tmp, &writer_path).unwrap();
+                let _ = std::fs::remove_file(&writer_path);
+            }
+            writer_done.store(true, std::sync::atomic::Ordering::Release);
+        });
+        while !done.load(std::sync::atomic::Ordering::Acquire) {
+            let resp = keyring_info_with(
+                "carol",
+                |_| irlume_core::account::Resolution::Uid(4100),
+                |_| Some(false),
+            );
+            match resp {
+                Response::KeyringInfo {
+                    armed: false,
+                    policy: None,
+                    ..
+                }
+                | Response::KeyringInfo {
+                    armed: true,
+                    policy: Some(_),
+                    ..
+                } => {}
+                other => {
+                    panic!(
+                        "concurrent disarm must never misreport armed+unreadable, got {other:?}"
+                    );
+                }
+            }
+        }
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn root_keyring_info_without_held_uid_resolves_fresh_ignoring_other_threads_hold() {
+        let _g = env_lock();
+        let mut e = engine();
+        let _sb = sandbox("krinfo-fresh");
+        let _tpm = NoTpm::install();
+
+        let envelope = irlume_core::envelope::SealedEnvelope {
+            version: irlume_core::envelope::CURRENT_VERSION,
+            policy: irlume_core::envelope::PolicyKind::PcrLiteral,
+            secret: irlume_core::envelope::SecretKind::LoginPassword,
+            pcrs: vec![7],
+            public: Vec::new(),
+            private: Vec::new(),
+            pcr_values: vec![],
+            password_wrap: None,
+            uid: Some(4100),
+            parent: None,
+        };
+        let path = irlume_core::keyring::envelope_path("carol");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+
+        // Another concurrent request holds uid 4100 for "carol", while fresh
+        // NSS resolution now maps "carol" to recycled uid 4200.
+        let _other_request_hold = irlume_core::account::hold("carol", 4100).unwrap();
+        let _fresh_nss = irlume_core::account::remember("carol", 4200);
+
+        let req = Request::KeyringInfo {
+            user: "carol".into(),
+        };
+        let diag = diagnostics::DiagnosticState::default();
+        let scope = diag.begin_for(
+            diagnostic_operation_class(&req),
+            diagnostics::Owner::Unresolved,
+        );
+        let mut completion = None;
+        let mut delivery = Delivery::none();
+        let resp = dispatch_scoped_session_inner(
+            req,
+            &peer(0),
+            &mut e,
+            &scope,
+            None,
+            None,
+            None,
+            &mut completion,
+            &mut delivery,
+            false,
+        );
+        assert!(
+            matches!(
+                resp,
+                Response::KeyringInfo {
+                    armed: false,
+                    policy: None,
+                    drifted: None,
+                    kind: None,
+                    ref pcrs,
+                } if pcrs.is_empty()
+            ),
+            "root KeyringInfo with no held UID must resolve_fresh (4200 != 4100), got {resp:?}"
+        );
+    }
+
+    #[test]
+    fn read_sealed_envelope_at_distinguishes_leaf_symlink_ancestor_loop_and_permission_denied() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+        struct Cleanup {
+            root: std::path::PathBuf,
+            restore: Vec<std::path::PathBuf>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for p in &self.restore {
+                    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
+                }
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "irlume-read-env-edge-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cleanup = Cleanup {
+            root: root.clone(),
+            restore: Vec::new(),
+        };
+
+        // 1. Dangling leaf symlink at the envelope path is an unreadable entry.
+        let leaf_link = root.join("leaf.json");
+        symlink(root.join("missing.json"), &leaf_link).unwrap();
+        assert!(matches!(
+            read_sealed_envelope_at(&leaf_link),
+            Ok(EnvelopeRead::Unreadable)
+        ));
+
+        // 2. Self-referential ancestor symlink loop propagates Err(Io) rather than Unreadable.
+        let loop_dir = root.join("loop_dir");
+        symlink(&loop_dir, &loop_dir).unwrap();
+        assert!(matches!(
+            read_sealed_envelope_at(&loop_dir.join("env.json")),
+            Err(irlume_common::Error::Io(_))
+        ));
+
+        // 3. When running non-root, a 0000 envelope file yields Unreadable while
+        //    an unsearchable 0000 parent directory propagates Err(Io).
+        // SAFETY: geteuid has no preconditions or side effects.
+        if unsafe { libc::geteuid() } != 0 {
+            let unreadable_file = root.join("no_read.json");
+            std::fs::write(&unreadable_file, b"{}").unwrap();
+            std::fs::set_permissions(&unreadable_file, std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+            cleanup.restore.push(unreadable_file.clone());
+            assert!(matches!(
+                read_sealed_envelope_at(&unreadable_file),
+                Ok(EnvelopeRead::Unreadable)
+            ));
+
+            let locked_dir = root.join("locked_dir");
+            std::fs::create_dir_all(&locked_dir).unwrap();
+            let inside = locked_dir.join("env.json");
+            std::fs::write(&inside, b"{}").unwrap();
+            std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+            cleanup.restore.push(locked_dir.clone());
+            assert!(matches!(
+                read_sealed_envelope_at(&inside),
+                Err(irlume_common::Error::Io(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn panic_recovery_delivers_reply_before_rebuild_and_releases_slot_after() {
+        let source = include_str!("main.rs");
+        let start = source
+            .find("finish_guard.begin_rebuild();")
+            .expect("panic recovery must mark arbiter rebuilding");
+        let ready = start
+            + source[start..]
+                .find("LiveStage::Ready")
+                .expect("panic recovery must return to Ready");
+        let section = &source[start..ready];
+
+        let rebuilding_stage = section
+            .find("LiveStage::Rebuilding")
+            .expect("LiveStage::Rebuilding in panic arm");
+        let synthetic_err = section
+            .find("Response::Error(\"request failed\"")
+            .expect("synthetic request failed response");
+        let send_reply = section
+            .find("reply.send(resp)")
+            .expect("reply.send(resp) in panic arm");
+        let rebuild_call = section
+            .find("match backend_payload::rebuild_after_panic(")
+            .expect("rebuild_after_panic call");
+        let trim_call = section
+            .find("trim_glibc_arenas();")
+            .expect("trim_glibc_arenas call");
+        let finish_call = section
+            .find("finish_guard.finish();")
+            .expect("finish_guard.finish call");
+
+        assert!(
+            rebuilding_stage < synthetic_err
+                && synthetic_err < send_reply
+                && send_reply < rebuild_call
+                && rebuild_call < trim_call
+                && trim_call < finish_call,
+            "panic arm must deliver reply before rebuild_after_panic and release slot after rebuild"
+        );
+    }
+
+    #[test]
+    fn list_profiles_cache_misses_are_subject_to_plain_rate_limit() {
+        struct ResetPlainRate {
+            prev_plain: Option<std::ffi::OsString>,
+            prev_refusal: Option<std::ffi::OsString>,
+        }
+        impl Drop for ResetPlainRate {
+            fn drop(&mut self) {
+                match &self.prev_plain {
+                    Some(v) => std::env::set_var("IRLUME_PLAIN_RATE", v),
+                    None => std::env::remove_var("IRLUME_PLAIN_RATE"),
+                }
+                match &self.prev_refusal {
+                    Some(v) => std::env::set_var("IRLUME_REFUSAL_RATE", v),
+                    None => std::env::remove_var("IRLUME_REFUSAL_RATE"),
+                }
+                plain_rate_state().lock().unwrap().clear();
+                refusal_state().lock().unwrap().clear();
+            }
+        }
+
+        let _g = env_lock();
+        let _sb = sandbox("list-profiles-rate");
+        let _reset = ResetPlainRate {
+            prev_plain: std::env::var_os("IRLUME_PLAIN_RATE"),
+            prev_refusal: std::env::var_os("IRLUME_REFUSAL_RATE"),
+        };
+        plain_rate_state().lock().unwrap().clear();
+        refusal_state().lock().unwrap().clear();
+        // Keep refusal throttle disabled so we isolate plain_rate_limited.
+        std::env::set_var("IRLUME_REFUSAL_RATE", "0");
+        std::env::set_var("IRLUME_PLAIN_RATE", "0.001");
+
+        // SAFETY: geteuid has no preconditions or side effects.
+        let my_uid = unsafe { libc::geteuid() };
+        if my_uid == 0 {
+            // Non-root rate limit does not apply to uid 0; verify helper gate directly.
+            assert!(!plain_rate_limited(0, 100.0));
+            return;
+        }
+        let me = crate::users::name_for_uid(my_uid).expect("running uid resolves");
+        let arbiter = std::sync::Arc::new(arbiter::Arbiter::<Queued>::new());
+        let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let diagnostic_state = std::sync::Arc::new(diagnostics::DiagnosticState::default());
+
+        // Worker drains queued ListProfiles misses without publishing a summary
+        // (matching LiteRT / non-zero generation / failed-unseal misses).
+        let worker_arbiter = std::sync::Arc::clone(&arbiter);
+        let worker = std::thread::spawn(move || {
+            while let Some(arbiter::Work::Job(job)) = worker_arbiter.take_work() {
+                let Queued { reply, link, .. } = job.payload;
+                let _ = link.released();
+                worker_arbiter.finish(job.class, job.uid);
+                link.finish_activity();
+                let _ = reply.send(Response::Error("simulated unseal miss".into()).into());
+            }
+        });
+
+        let mut tripped = false;
+        for _ in 0..15 {
+            let resp = with_serve_as_peer_and_diagnostics(
+                &arbiter,
+                &ready,
+                &diagnostic_state,
+                peer(my_uid),
+                |client| {
+                    let req = Request::ListProfiles {
+                        user: me.clone(),
+                        structured_errors: false,
+                        handles: false,
+                        report_backend_generation: false,
+                    };
+                    let mut line = serde_json::to_vec(&req).unwrap();
+                    line.push(b'\n');
+                    std::io::Write::write_all(&mut &*client, &line).unwrap();
+                    let mut buf = String::new();
+                    std::io::BufRead::read_line(&mut std::io::BufReader::new(client), &mut buf)
+                        .unwrap();
+                    serde_json::from_str::<Response>(&buf).unwrap()
+                },
+            );
+            if matches!(
+                resp,
+                Response::Error(ref msg)
+                    if msg == "too many daemon requests; wait a moment and try again"
+            ) {
+                tripped = true;
+                break;
+            }
+        }
+        assert!(
+            tripped,
+            "repeated non-root ListProfiles cache misses must trip plain_rate_limited"
+        );
+
+        // Root peer sending ListProfiles misses is never plain-rate-limited.
+        let root_resp = with_serve_as_peer_and_diagnostics(
+            &arbiter,
+            &ready,
+            &diagnostic_state,
+            peer(0),
+            |client| {
+                let req = Request::ListProfiles {
+                    user: me.clone(),
+                    structured_errors: false,
+                    handles: false,
+                    report_backend_generation: false,
+                };
+                let mut line = serde_json::to_vec(&req).unwrap();
+                line.push(b'\n');
+                std::io::Write::write_all(&mut &*client, &line).unwrap();
+                let mut buf = String::new();
+                std::io::BufRead::read_line(&mut std::io::BufReader::new(client), &mut buf)
+                    .unwrap();
+                serde_json::from_str::<Response>(&buf).unwrap()
+            },
+        );
+        assert!(
+            matches!(root_resp, Response::Error(ref msg) if msg == "simulated unseal miss"),
+            "root ListProfiles miss must not be plain-rate-limited, got {root_resp:?}"
+        );
+
+        arbiter.close();
+        worker.join().unwrap();
     }
 }
 

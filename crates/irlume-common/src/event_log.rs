@@ -496,15 +496,11 @@ pub fn verified_pcr7<'a>(log: &'a [u8], value: &[u8; 32]) -> Result<Pcr7<'a>, Un
 
 /// A PCR value as the kernel's `pcr-sha256` files print it: 64 hex digits.
 pub fn pcr_value(text: &str) -> Option<[u8; 32]> {
-    let text = text.trim();
-    if text.len() != 64 || !text.is_ascii() {
+    let trimmed = text.trim();
+    if trimmed.len() != 64 {
         return None;
     }
-    let mut out = [0u8; 32];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
-    }
-    Some(out)
+    crate::decode_hex(trimmed)?.try_into().ok()
 }
 
 /// Whether securityfs shows at `dir` ([`SECURITYFS`]): mounted, it always
@@ -1060,6 +1056,7 @@ pub(crate) mod tests {
         assert_eq!(pcr_value("19"), None);
         assert_eq!(pcr_value(&"zz".repeat(32)), None);
         assert_eq!(pcr_value(&"é".repeat(32)), None);
+        assert_eq!(pcr_value(&format!("+1{}", "00".repeat(31))), None);
 
         let dir = std::env::temp_dir().join(format!("irlume-securityfs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

@@ -409,6 +409,8 @@ struct Run<'a, 'f> {
     /// meets irlume's original storage key (0x81010002 by default) in the
     /// endorsement primaries' range.
     persistent: Vec<(u32, ObjectHandle)>,
+    /// Cached `TPM_PT_NV_BUFFER_MAX` chunk size for NV index reads in this run.
+    nv_buffer_max: Option<usize>,
 }
 
 impl Run<'_, '_> {
@@ -523,31 +525,70 @@ impl Run<'_, '_> {
         if size > MAX_INDEX_BYTES {
             return Ok(Err(Error::Tpm(format!("the index holds {size} octets"))));
         }
-        let chunk = match self.property(PropertyTag::NvBufferMax)? {
-            Some(max) => usize::try_from(max)
-                .unwrap_or(1024)
-                .clamp(64, MaxNvBuffer::MAX_SIZE),
-            None => 1024,
+        let chunk = match self.nv_buffer_max {
+            Some(chunk) => chunk,
+            None => {
+                let chunk = match self.property(PropertyTag::NvBufferMax)? {
+                    Some(max) => usize::try_from(max)
+                        .unwrap_or(1024)
+                        .clamp(64, MaxNvBuffer::MAX_SIZE),
+                    None => 1024,
+                };
+                self.nv_buffer_max = Some(chunk);
+                chunk
+            }
         };
-        let mut data = Vec::with_capacity(size);
-        while data.len() < size {
-            let length = (size - data.len()).min(chunk);
-            let (length, offset) = (
-                u16::try_from(length).expect("bounded by MAX_INDEX_BYTES"),
-                u16::try_from(data.len()).expect("bounded by MAX_INDEX_BYTES"),
-            );
-            match self.tpm(|ctx| {
+        read_nv_chunks(size, chunk, |length, offset| {
+            self.tpm(|ctx| {
                 ctx.execute_with_session(Some(AuthSession::Password), |ctx| {
                     ctx.nv_read(auth, nv, length, offset)
                 })
-            }) {
-                Ok(buffer) => data.extend_from_slice(&buffer),
-                Err(Stop::Tpm(e)) => return Ok(Err(Error::Tpm(e))),
-                Err(Stop::Time) => return Err(Stop::Time),
-            }
-        }
-        Ok(Ok(data))
+            })
+            .map(|b| b.to_vec())
+        })
     }
+}
+
+/// Assemble `size` bytes from sequential NV read calls of up to `chunk` bytes.
+/// Fails immediately if `chunk` is zero, or if the TPM returns an empty buffer
+/// (preventing an infinite spin loop) or more bytes than requested.
+fn read_nv_chunks(
+    size: usize,
+    chunk: usize,
+    mut read_chunk: impl FnMut(u16, u16) -> std::result::Result<Vec<u8>, Stop>,
+) -> std::result::Result<Result<Vec<u8>>, Stop> {
+    if chunk == 0 && size > 0 {
+        return Ok(Err(Error::Tpm(
+            "NV read chunk size must be positive".into(),
+        )));
+    }
+    let mut data = Vec::with_capacity(size);
+    while data.len() < size {
+        let length = (size - data.len()).min(chunk);
+        let (length, offset) = (
+            u16::try_from(length).expect("bounded by MAX_INDEX_BYTES"),
+            u16::try_from(data.len()).expect("bounded by MAX_INDEX_BYTES"),
+        );
+        match read_chunk(length, offset) {
+            Ok(bytes) => {
+                if bytes.is_empty() {
+                    return Ok(Err(Error::Tpm(format!(
+                        "the TPM returned an empty NV read at offset {offset} of {size}"
+                    ))));
+                }
+                if bytes.len() > usize::from(length) {
+                    return Ok(Err(Error::Tpm(format!(
+                        "the TPM returned {} octets for an NV read of {length}",
+                        bytes.len()
+                    ))));
+                }
+                data.extend_from_slice(&bytes);
+            }
+            Err(Stop::Tpm(e)) => return Ok(Err(Error::Tpm(e))),
+            Err(Stop::Time) => return Err(Stop::Time),
+        }
+    }
+    Ok(Ok(data))
 }
 
 /// Run the check through `IRLUME_TCTI` (or the default transports), with
@@ -568,6 +609,7 @@ pub fn endorsement_report(
         ctx: &mut ctx,
         before_command,
         persistent: Vec::new(),
+        nv_buffer_max: None,
     };
     let mut identity = None;
     let mut report = match report_through(&mut run, anchors, &mut identity) {
@@ -1353,9 +1395,7 @@ fn find_storage_key(
         return Ok(None);
     }
     let persistent = persistent_srk_handle().map_err(|e| Stop::Tpm(e.to_string()))?;
-    if run
-        .tpm(|ctx| tpm_handle_exists(ctx, TPM2_HR_PERSISTENT, TpmHandle::Persistent(persistent)))?
-    {
+    if run.tpm(|ctx| handle_present(ctx, TpmHandle::Persistent(persistent)))? {
         let srk = srk_template().map_err(|e| Stop::Tpm(e.to_string()))?;
         // An original key that cannot be read is replaced by a derivation,
         // as `load_or_create_srk` does; failing to give ESYS its empty

@@ -23,6 +23,49 @@ fn fixture_properties(words: &[(PropertyTag, [u8; 4])]) -> CapabilityData {
 }
 
 #[test]
+fn read_nv_chunks_rejects_empty_and_oversized_reads_without_spinning() {
+    // Empty first read must return an error immediately instead of looping.
+    let mut calls = 0usize;
+    let empty_first = read_nv_chunks(64, 32, |_, _| {
+        calls += 1;
+        Ok(Vec::new())
+    });
+    assert_eq!(calls, 1, "must terminate on the first empty read");
+    assert!(matches!(empty_first, Ok(Err(Error::Tpm(msg))) if msg.contains("empty NV read")));
+
+    // Empty read after partial progress must terminate immediately.
+    let mut replies: Vec<Vec<u8>> = vec![vec![0xaa; 16], Vec::new()];
+    let mut calls = 0usize;
+    let empty_second = read_nv_chunks(64, 32, |_, offset| {
+        calls += 1;
+        if calls == 1 {
+            assert_eq!(offset, 0);
+        } else {
+            assert_eq!(offset, 16);
+        }
+        Ok(replies.remove(0))
+    });
+    assert_eq!(calls, 2);
+    assert!(matches!(empty_second, Ok(Err(Error::Tpm(msg))) if msg.contains("empty NV read")));
+
+    // Oversized read (exceeding the requested chunk length, even within total
+    // remaining size) and zero chunk size must error without spinning.
+    let oversized = read_nv_chunks(16, 4, |_, _| Ok(vec![0xbb; 5]));
+    assert!(matches!(oversized, Ok(Err(Error::Tpm(_)))));
+    let zero_chunk = read_nv_chunks(8, 0, |_, _| unreachable!("chunk 0 must fail before read"));
+    assert!(matches!(zero_chunk, Ok(Err(Error::Tpm(_)))));
+
+    // Normal multi-chunk assembly concatenates chunks in offset order.
+    let assembled = read_nv_chunks(5, 2, |len, offset| {
+        Ok((offset as u8..offset as u8 + len as u8).collect())
+    });
+    assert_eq!(
+        assembled.ok().and_then(Result::ok),
+        Some(vec![0, 1, 2, 3, 4])
+    );
+}
+
+#[test]
 fn widened_property_read_failure_does_not_discard_the_manufacturer() {
     let stm = (PropertyTag::Manufacturer, *b"STM ");
     let sw = (PropertyTag::VendorString1, *b"SW  ");
@@ -822,6 +865,7 @@ fn tpm_endorsement_a_credential_bound_to_another_key_is_refused_by_the_tpm() {
             ctx: &mut ctx,
             before_command: &mut always,
             persistent: Vec::new(),
+            nv_buffer_max: None,
         };
         let found = find_storage_key(&mut run, false)
             .unwrap_or_else(|_| panic!("the storage key"))

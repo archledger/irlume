@@ -1234,6 +1234,23 @@ fn tpm_storage_keys_says_what_the_original_keys_retirement_waits_for() {
             "{wait:?} offers no eviction: {detail}"
         );
     }
+    let (state, detail) = check(Ok(DaExemptKey {
+        handle: Some(0x8101_0003),
+        original_key: waiting(RetirementWait::NextStart),
+        on_original_key: Some(OriginalKeyEnvelopes {
+            named: vec![],
+            total: 0,
+        }),
+        da_exempt_auth_checked: Some(false),
+        ..Default::default()
+    }));
+    assert_eq!(state, State::Info, "{detail}");
+    assert!(
+        detail.contains("if the DA-exempt storage key accepts sealing authorization")
+            && detail.contains("not checked by this read-only poll")
+            && !detail.contains(EVICT),
+        "{detail}"
+    );
     let (state, detail) = check(report(
         waiting(RetirementWait::UnsettledMoves {
             envelopes: vec![OriginalKeyEnvelope {

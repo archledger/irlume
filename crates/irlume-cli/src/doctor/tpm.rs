@@ -678,13 +678,25 @@ pub(crate) fn tpm_storage_keys_check(
                  retires it at its first start in a later boot"
             ),
         ),
-        RetirementWait::NextStart => (
-            State::Info,
-            format!(
-                "{key} has had no envelope under it since a start in an earlier boot; \
-                 irlumed retires it at its next start"
-            ),
-        ),
+        RetirementWait::NextStart => {
+            let auth_unchecked = da_exempt_key
+                .as_ref()
+                .ok()
+                .is_some_and(|d| d.da_exempt_auth_checked == Some(false));
+            let detail = if auth_unchecked {
+                format!(
+                    "{key} has had no envelope under it since a start in an earlier boot; \
+                     irlumed retires it at its next start if the DA-exempt storage key accepts \
+                     sealing authorization (not checked by this read-only poll)"
+                )
+            } else {
+                format!(
+                    "{key} has had no envelope under it since a start in an earlier boot; \
+                     irlumed retires it at its next start"
+                )
+            };
+            (State::Info, detail)
+        }
         RetirementWait::DaExemptKey => (
             State::Warn,
             format!(

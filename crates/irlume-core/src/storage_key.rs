@@ -10,7 +10,7 @@
 //! New seals go under the key once it is persisted, and each envelope records
 //! it as its parent (`crate::tpm`, ADR-0034 §3.3); envelopes sealed before
 //! move onto it at their move points. The key costs one owner persistent
-//! handle, and uninstall evicts it (`tpm::evict_da_exempt_srks`).
+//! handle, and uninstall evicts it (`tpm::evict_da_exempt_srks_through`).
 
 use crate::{keyring, template_key, tpm};
 use irlume_common::backend::Backend;
@@ -235,8 +235,12 @@ pub(crate) trait KeyTpm {
     /// key.
     fn evict(&mut self, handle: u32, name: &[u8]) -> Result<bool>;
     /// Whether the persistent key at `handle` has the TPM name `name` and
-    /// the DA-exempt template's shape, as a seal requires of the key it
-    /// seals under.
+    /// the DA-exempt template's shape (via `ReadPublic` only, without running
+    /// `TPM2_Create`).
+    fn has_da_exempt_shape(&mut self, handle: u32, name: &[u8]) -> Result<bool>;
+    /// Whether the persistent key at `handle` has the TPM name `name`, the
+    /// DA-exempt template's shape, and accepts irlume's empty authorization
+    /// (verified via `TPM2_Create`).
     fn holds_da_exempt_key(&mut self, handle: u32, name: &[u8]) -> Result<bool>;
     /// Whether the persistent key at `handle` carries the ROCA fingerprint
     /// (CVE-2017-15361); `false` for a free handle.
@@ -273,6 +277,9 @@ impl KeyTpm for Unopened {
         Err(unopened())
     }
     fn evict(&mut self, _: u32, _: &[u8]) -> Result<bool> {
+        Err(unopened())
+    }
+    fn has_da_exempt_shape(&mut self, _: u32, _: &[u8]) -> Result<bool> {
         Err(unopened())
     }
     fn holds_da_exempt_key(&mut self, _: u32, _: &[u8]) -> Result<bool> {
@@ -339,11 +346,24 @@ pub enum Outcome {
     ReplacementDeferred { from: u32, refusal: KeyRefusal },
 }
 
-/// irlumed's start-up step (ADR-0034 §3.2). It runs while any envelope
-/// exists: those on the original key need the DA-exempt key persisted for
-/// their move, and those on it need it still there. With none it returns
-/// `None` and derives or persists no DA-exempt key, and a refusal recorded
-/// earlier is cleared, since no envelope is left for it to concern.
+/// Test helper wrapping [`ensure_at_start_reporting`] and dropping the
+/// derivation flag.
+#[cfg(test)]
+pub(crate) fn ensure_at_start() -> Result<Option<Outcome>> {
+    ensure_at_start_reporting().map(|(outcome, _)| outcome)
+}
+
+/// irlumed's start-up step (ADR-0034 §3.2), returning both its outcome and
+/// whether this start derived an RSA-2048 key (the DA-exempt key, or the
+/// original key for its record). [`settle_at_start`] derives nothing in a
+/// start that did (ADR-0034, Phase 3 amendment, condition 2). A check of the
+/// original key that fails counts as one.
+///
+/// It runs while any envelope exists: those on the original key need the
+/// DA-exempt key persisted for their move, and those on it need it still
+/// there. With none it returns `None` and derives or persists no DA-exempt
+/// key, and a refusal recorded earlier is cleared, since no envelope is left
+/// for it to concern.
 ///
 /// Either way it keeps the record of the original key (§3.4, `original_with`):
 /// that key can outlive the last envelope, and its name must be recorded
@@ -364,18 +384,6 @@ pub enum Outcome {
 /// When an envelope directory cannot be read, the TPM cannot be opened or
 /// read, or the record cannot be written. A key persisted before a failed
 /// write is adopted at the next start.
-pub fn ensure_at_start() -> Result<Option<Outcome>> {
-    ensure_at_start_reporting().map(|(outcome, _)| outcome)
-}
-
-/// [`ensure_at_start`], and whether this start derived an RSA-2048 key: the
-/// DA-exempt key, or the original key for its record. [`settle_at_start`]
-/// derives nothing in a start that did (ADR-0034, Phase 3 amendment,
-/// condition 2). A check of the original key that fails counts as one.
-///
-/// # Errors
-///
-/// As [`ensure_at_start`].
 pub fn ensure_at_start_reporting() -> Result<(Option<Outcome>, bool)> {
     let envelope = any_envelope()?;
     // One transaction: two starts that overlap (a direct start beside the
@@ -480,43 +488,194 @@ fn checked_original(
     }
 }
 
+/// One scanned envelope file across the template-key, LiteRT-key, and keyring
+/// stores, reused across every readiness query so status polls scan the
+/// filesystem once.
+struct ScannedEnvelope {
+    kind: EnvelopeKind,
+    user: Option<String>,
+    /// `Ok(None)` = original storage key; `Ok(Some(name))` = parent key name;
+    /// `Err(())` = unreadable or unparseable envelope file.
+    parent: std::result::Result<Option<String>, ()>,
+}
+
+/// Snapshot of all envelope files in the three stores, collected in one pass.
+pub(crate) struct EnvelopeInventory {
+    entries: Vec<ScannedEnvelope>,
+}
+
+impl EnvelopeInventory {
+    pub(crate) fn scan() -> Result<Self> {
+        let mut entries = Vec::new();
+        for (dir, kind) in [
+            (template_key::key_dir(), EnvelopeKind::TemplateKey),
+            (litert_key_dir(), EnvelopeKind::TemplateKey),
+            (keyring::keyring_dir(), EnvelopeKind::KeyringSecret),
+        ] {
+            for path in envelope_paths(&dir)? {
+                let user = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .filter(|user| is_account_name(user))
+                    .map(str::to_owned);
+                let parent = match crate::envelope::SealedEnvelope::load(&path) {
+                    Ok(envelope) => Ok(envelope.parent.map(|parent| parent.name)),
+                    Err(_) => Err(()),
+                };
+                entries.push(ScannedEnvelope { kind, user, parent });
+            }
+        }
+        Ok(Self { entries })
+    }
+
+    fn any_envelope(&self) -> bool {
+        !self.entries.is_empty()
+    }
+
+    fn any_under_original_key(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| matches!(entry.parent, Ok(None) | Err(())))
+    }
+
+    /// Count and name envelopes whose parsed parent satisfies `matches_parent`,
+    /// also reporting whether any envelope could not be parsed.
+    fn envelopes_matching(
+        &self,
+        matches_parent: impl Fn(Option<&str>) -> bool,
+    ) -> (OriginalKeyEnvelopes, bool) {
+        let mut named = Vec::new();
+        let mut total = 0u32;
+        let mut unreadable = false;
+        for entry in &self.entries {
+            let parent = match &entry.parent {
+                Ok(parent) => parent.as_deref(),
+                Err(()) => {
+                    unreadable = true;
+                    continue;
+                }
+            };
+            if !matches_parent(parent) {
+                continue;
+            }
+            total = total.saturating_add(1);
+            if let Some(user) = &entry.user {
+                named.push(OriginalKeyEnvelope {
+                    user: user.clone(),
+                    kind: entry.kind,
+                });
+            }
+        }
+        named.sort();
+        named.truncate(MAX_NAMED_ENVELOPES);
+        (OriginalKeyEnvelopes { named, total }, unreadable)
+    }
+
+    fn on_original_key(&self) -> OriginalKeyEnvelopes {
+        self.envelopes_matching(|parent| parent.is_none()).0
+    }
+
+    fn envelopes_naming(&self, name: &str) -> (OriginalKeyEnvelopes, bool) {
+        self.envelopes_matching(|parent| parent == Some(name))
+    }
+
+    pub(crate) fn every_envelope_on(&self, names: &[&str]) -> bool {
+        self.entries.iter().all(|entry| match &entry.parent {
+            Ok(Some(parent)) => names.contains(&parent.as_str()),
+            Ok(None) | Err(()) => false,
+        })
+    }
+}
+
+fn clone_error(error: &Error) -> Error {
+    match error {
+        Error::Tpm(msg) => Error::Tpm(msg.clone()),
+        Error::Io(msg) => Error::Io(msg.clone()),
+        Error::Policy(msg) => Error::Policy(msg.clone()),
+        Error::Protocol(msg) => Error::Protocol(msg.clone()),
+        other => Error::Tpm(other.to_string()),
+    }
+}
+
 /// What `irlume doctor` reports (ADR-0034 §4): the record, with the recorded
-/// handle kept only while the key there has the recorded name, a recorded
-/// refusal only while any envelope exists, the envelopes still under the
-/// original storage key (`on_original_key`), and that key's retirement
-/// (`original_key_state`, the Phase 3 amendment).
+/// handle kept only while it is in the owner persistent range and holds a key
+/// with the recorded name and DA-exempt shape (checked via `ReadPublic`, never
+/// `TPM2_Create`), a recorded refusal only while any envelope exists, the
+/// envelopes still under the original storage key (`on_original_key`), and
+/// that key's retirement (`original_key_state`, the Phase 3 amendment).
 ///
 /// # Errors
 ///
 /// When an envelope directory cannot be read, or the record names a key and
 /// the TPM cannot be opened or read.
 pub fn report() -> Result<DaExemptKey> {
-    let mut record = load_record();
-    let any_envelope = any_envelope()?;
+    let envelopes = EnvelopeInventory::scan()?;
+    let record = load_record();
+    let mut tpm = match (&record.persisted, &record.original) {
+        (None, None) => None,
+        _ => Some(tpm::DaExemptKeyTpm::open()?),
+    };
+    report_with(
+        tpm.as_mut(),
+        record,
+        &envelopes,
+        tpm::da_exempt_key_plan().ok().map(|plan| plan.original),
+        irlume_common::boot_id().as_deref(),
+    )
+}
+
+/// [`report`] reusing an already-open TPM context (if opening succeeded) and a
+/// pre-scanned [`EnvelopeInventory`].
+pub(crate) fn report_on(
+    ctx: std::result::Result<&mut tss_esapi::Context, &Error>,
+    envelopes: &EnvelopeInventory,
+) -> Result<DaExemptKey> {
+    let record = load_record();
+    let mut tpm = match (&record.persisted, &record.original) {
+        (None, None) => None,
+        _ => Some(tpm::DaExemptKeyTpm::borrowed(ctx.map_err(clone_error)?)),
+    };
+    report_with(
+        tpm.as_mut(),
+        record,
+        envelopes,
+        tpm::da_exempt_key_plan().ok().map(|plan| plan.original),
+        irlume_common::boot_id().as_deref(),
+    )
+}
+
+fn report_with(
+    mut tpm: Option<&mut impl KeyTpm>,
+    mut record: Record,
+    envelopes: &EnvelopeInventory,
+    original_handle: Option<u32>,
+    boot: Option<&str>,
+) -> Result<DaExemptKey> {
+    let any_envelope = envelopes.any_envelope();
     // With no envelope left a refusal concerns nothing, and irlumed's next
     // start clears it: a refused replacement goes with the refused persist.
     if !any_envelope {
         record.refused = None;
         record.replacement_refused = None;
     }
-    let mut tpm = match (&record.persisted, &record.original) {
-        (None, None) => None,
-        _ => Some(tpm::DaExemptKeyTpm::open()?),
-    };
-    let handle = match (&record.persisted, tpm.as_mut()) {
-        (Some(persisted), Some(tpm)) => {
-            let name = tpm_name_hex(tpm, persisted.handle)?;
-            (name.as_deref() == Some(persisted.name.as_str())).then_some(persisted.handle)
+    let handle = match (&record.persisted, tpm.as_deref_mut()) {
+        (Some(persisted), Some(tpm)) if tpm::OWNER_PERSISTENT.contains(&persisted.handle) => {
+            match irlume_common::decode_hex(&persisted.name) {
+                Some(name) => tpm
+                    .has_da_exempt_shape(persisted.handle, &name)?
+                    .then_some(persisted.handle),
+                None => None,
+            }
         }
         _ => None,
     };
-    let original_key = match tpm.as_mut() {
+    let original_key = match tpm {
         Some(tpm) => original_key_state(
             tpm,
             &record,
-            any_under_original_key()?,
-            tpm::da_exempt_key_plan().ok().map(|plan| plan.original),
-            irlume_common::boot_id().as_deref(),
+            envelopes.any_under_original_key(),
+            original_handle,
+            boot,
         )?,
         None => OriginalKey::NotRecorded,
     };
@@ -529,7 +688,7 @@ pub fn report() -> Result<DaExemptKey> {
             // one bounded line with no control characters.
             detail: irlume_common::single_line(&refused.detail, MAX_DETAIL_CHARS),
         }),
-        on_original_key: Some(on_original_key()?),
+        on_original_key: Some(envelopes.on_original_key()),
         original_key: Some(original_key),
         derivation_weak: record.weak_derivation.is_some(),
         replacement_refused: record.replacement_refused.map(|refused| KeyRefusal {
@@ -537,6 +696,7 @@ pub fn report() -> Result<DaExemptKey> {
             detail: irlume_common::single_line(&refused.detail, MAX_DETAIL_CHARS),
         }),
         any_envelope,
+        da_exempt_auth_checked: handle.map(|_| false),
     })
 }
 
@@ -550,6 +710,11 @@ const MAX_NAME_HEX: usize = 160;
 /// census (an envelope under the key, or one that cannot be read),
 /// `original_handle` the original key's handle today (`None` for a refused
 /// `IRLUME_SRK_HANDLE`), and `boot` this boot.
+///
+/// Status polls verify the recorded DA-exempt key's owner range, name, and
+/// shape from `ReadPublic` (`has_da_exempt_shape`) rather than running
+/// `TPM2_Create`; startup retirement (`retire_with`) still runs the live
+/// authorization check (`holds_da_exempt_key`).
 fn original_key_state(
     tpm: &mut impl KeyTpm,
     record: &Record,
@@ -583,7 +748,7 @@ fn original_key_state(
     let Some(at_handle) = tpm.name_at(handle)? else {
         return Ok(OriginalKey::Retired { handle });
     };
-    if unhex(&original.name).as_deref() != Some(at_handle.as_slice()) {
+    if irlume_common::decode_hex(&original.name).as_deref() != Some(at_handle.as_slice()) {
         return Ok(waiting(RetirementWait::Unchecked));
     }
     if !original.matched {
@@ -604,11 +769,13 @@ fn original_key_state(
         }));
     }
     let usable = match &record.persisted {
-        Some(persisted) => match unhex(&persisted.name) {
-            Some(da_exempt) => tpm.holds_da_exempt_key(persisted.handle, &da_exempt)?,
-            None => false,
-        },
-        None => false,
+        Some(persisted) if tpm::OWNER_PERSISTENT.contains(&persisted.handle) => {
+            match irlume_common::decode_hex(&persisted.name) {
+                Some(da_exempt) => tpm.has_da_exempt_shape(persisted.handle, &da_exempt)?,
+                None => false,
+            }
+        }
+        _ => false,
     };
     if !usable {
         return Ok(waiting(RetirementWait::DaExemptKey));
@@ -653,33 +820,9 @@ fn original_key_state(
 /// account name irlumed accepts is named, at most [`MAX_NAMED_ENVELOPES`], and
 /// every one counts in the total. An envelope that cannot be parsed is not
 /// counted: it is under no key this census can tell.
+#[cfg(test)]
 pub(crate) fn on_original_key() -> Result<OriginalKeyEnvelopes> {
-    let mut named = Vec::new();
-    let mut total = 0u32;
-    for (dir, kind) in [
-        (template_key::key_dir(), EnvelopeKind::TemplateKey),
-        (litert_key_dir(), EnvelopeKind::TemplateKey),
-        (keyring::keyring_dir(), EnvelopeKind::KeyringSecret),
-    ] {
-        for path in envelope_paths(&dir)? {
-            let on_original = crate::envelope::SealedEnvelope::load(&path)
-                .is_ok_and(|envelope| envelope.parent.is_none());
-            if !on_original {
-                continue;
-            }
-            total = total.saturating_add(1);
-            let user = path.file_stem().and_then(|stem| stem.to_str());
-            if let Some(user) = user.filter(|user| is_account_name(user)) {
-                named.push(OriginalKeyEnvelope {
-                    user: user.to_owned(),
-                    kind,
-                });
-            }
-        }
-    }
-    named.sort();
-    named.truncate(MAX_NAMED_ENVELOPES);
-    Ok(OriginalKeyEnvelopes { named, total })
+    Ok(EnvelopeInventory::scan()?.on_original_key())
 }
 
 /// [`ensure_with`], keeping `record`'s account of the original key's use
@@ -998,7 +1141,7 @@ fn retire_with(
     let Some(persisted) = &next.persisted else {
         return Ok(None);
     };
-    let Some(da_exempt) = unhex(&persisted.name) else {
+    let Some(da_exempt) = irlume_common::decode_hex(&persisted.name) else {
         return Ok(None);
     };
     let da_exempt_handle = persisted.handle;
@@ -1011,7 +1154,7 @@ fn retire_with(
     else {
         return Ok(None);
     };
-    let Some(name) = unhex(&original.name) else {
+    let Some(name) = irlume_common::decode_hex(&original.name) else {
         return Ok(None);
     };
     if tpm.name_at(handle)?.as_deref() != Some(name.as_slice()) {
@@ -1031,7 +1174,9 @@ fn retire_with(
             return Ok(Some(Retirement::Deferred { handle, detail }));
         }
     }
-    if !tpm.holds_da_exempt_key(da_exempt_handle, &da_exempt)? {
+    if !tpm::OWNER_PERSISTENT.contains(&da_exempt_handle)
+        || !tpm.holds_da_exempt_key(da_exempt_handle, &da_exempt)?
+    {
         return Ok(None);
     }
     next.retirement_attempt = Some(RetirementAttempt {
@@ -1114,8 +1259,12 @@ fn mark_superseded(next: &mut Record, boot: Option<&str>) -> Result<()> {
         .filter(|name| recorded.as_ref() != Some(name))
         .collect();
     next.superseded_unused.retain(|name, _| kept.contains(name));
+    if kept.is_empty() {
+        return Ok(());
+    }
+    let envelopes = EnvelopeInventory::scan()?;
     for name in kept {
-        let (named, unreadable) = envelopes_naming(&name)?;
+        let (named, unreadable) = envelopes.envelopes_naming(&name);
         if named.total > 0 || unreadable {
             next.superseded_unused.remove(&name);
         } else if let Some(boot) = boot {
@@ -1125,45 +1274,6 @@ fn mark_superseded(next: &mut Record, boot: Option<&str>) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// The envelopes (sealed template keys and keyring secrets) that record the
-/// key with TPM name `name` (hex) as their parent, named as
-/// [`on_original_key`] names them, and whether some envelope cannot be read,
-/// which may name it.
-fn envelopes_naming(name: &str) -> Result<(OriginalKeyEnvelopes, bool)> {
-    let mut named = Vec::new();
-    let mut total = 0u32;
-    let mut unreadable = false;
-    for (dir, kind) in [
-        (template_key::key_dir(), EnvelopeKind::TemplateKey),
-        (litert_key_dir(), EnvelopeKind::TemplateKey),
-        (keyring::keyring_dir(), EnvelopeKind::KeyringSecret),
-    ] {
-        for path in envelope_paths(&dir)? {
-            let parent = match crate::envelope::SealedEnvelope::load(&path) {
-                Ok(envelope) => envelope.parent,
-                Err(_) => {
-                    unreadable = true;
-                    continue;
-                }
-            };
-            if parent.is_none_or(|parent| parent.name != name) {
-                continue;
-            }
-            total = total.saturating_add(1);
-            let user = path.file_stem().and_then(|stem| stem.to_str());
-            if let Some(user) = user.filter(|user| is_account_name(user)) {
-                named.push(OriginalKeyEnvelope {
-                    user: user.to_owned(),
-                    kind,
-                });
-            }
-        }
-    }
-    named.sort();
-    named.truncate(MAX_NAMED_ENVELOPES);
-    Ok((OriginalKeyEnvelopes { named, total }, unreadable))
 }
 
 /// Every storage key irlume knows of, for doctor's `tpm-firmware` check
@@ -1183,9 +1293,32 @@ fn envelopes_naming(name: &str) -> Result<(OriginalKeyEnvelopes, bool)> {
 pub fn storage_keys(
     original: Option<irlume_common::tpm_readiness::StorageKeyCheck>,
 ) -> Result<Vec<irlume_common::tpm_readiness::StorageKeyEntry>> {
+    let envelopes = EnvelopeInventory::scan()?;
+    let record = load_record();
+    let configured = tpm::persistent_srk_raw();
+    if original.is_none() && recorded_keys(&record, configured).is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ctx = tpm::open_context()?;
+    storage_keys_on(Ok(&mut ctx), original, &envelopes)
+}
+
+/// [`storage_keys`] reusing an already-open TPM context and a pre-scanned
+/// [`EnvelopeInventory`].
+pub(crate) fn storage_keys_on(
+    ctx: std::result::Result<&mut tss_esapi::Context, &Error>,
+    original: Option<irlume_common::tpm_readiness::StorageKeyCheck>,
+    envelopes: &EnvelopeInventory,
+) -> Result<Vec<irlume_common::tpm_readiness::StorageKeyEntry>> {
     use irlume_common::tpm_readiness::{StorageKeyCheck, StorageKeyEntry, StorageKeyRole};
     let mut record = load_record();
     bound_superseded(&mut record.superseded);
+    let configured = tpm::persistent_srk_raw();
+    let keys = recorded_keys(&record, configured);
+    if original.is_none() && keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ctx = ctx.map_err(clone_error)?;
     let boot = irlume_common::boot_id();
     let bounded = |name: &str| {
         if name.len() <= MAX_NAME_HEX && name.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -1196,50 +1329,41 @@ pub fn storage_keys(
     };
     let mut entries = Vec::new();
     if let Some(check) = original {
-        let handle = tpm::persistent_srk_raw();
-        let mut names = tpm::DaExemptKeyTpm::open()?;
+        let mut names = tpm::DaExemptKeyTpm::borrowed(ctx);
         let name = names
-            .name_at(handle)?
+            .name_at(configured)?
             .map(|name| hex(&name))
             .unwrap_or_default();
         entries.push(StorageKeyEntry {
             role: StorageKeyRole::Original,
-            handle,
+            handle: configured,
             name,
             check,
             envelopes: None,
             unused_across_boots: false,
         });
     }
-    let keyed = |role, handle, name: &str| -> Result<StorageKeyEntry> {
-        let check = match unhex(name) {
-            Some(raw) => tpm::da_exempt_key_check(handle, &raw)?,
+    for (role, handle, name) in keys {
+        let check = match irlume_common::decode_hex(&name) {
+            Some(raw) => tpm::da_exempt_key_check_on(ctx, handle, &raw)?,
             None => StorageKeyCheck::Absent,
         };
-        let (envelopes, unreadable) = envelopes_naming(name)?;
+        let (matching, unreadable) = envelopes.envelopes_naming(&name);
         let unused_across_boots = role == StorageKeyRole::Superseded
-            && envelopes.total == 0
+            && matching.total == 0
             && !unreadable
             && matches!(
-                (record.superseded_unused.get(name), boot.as_deref()),
+                (record.superseded_unused.get(&name), boot.as_deref()),
                 (Some(since), Some(now)) if since != now
             );
-        Ok(StorageKeyEntry {
+        entries.push(StorageKeyEntry {
             role,
             handle,
-            name: bounded(name),
+            name: bounded(&name),
             check,
-            envelopes: Some(envelopes),
+            envelopes: (role != StorageKeyRole::Original).then_some(matching),
             unused_across_boots,
-        })
-    };
-    for (role, handle, name) in recorded_keys(&record, tpm::persistent_srk_raw()) {
-        let mut entry = keyed(role, handle, &name)?;
-        if role == StorageKeyRole::Original {
-            // An envelope under the original key records no parent.
-            entry.envelopes = None;
-        }
-        entries.push(entry);
+        });
     }
     Ok(entries)
 }
@@ -1362,17 +1486,25 @@ pub enum RepointOutcome {
     Unwritten(u32, String),
 }
 
+/// Test helper wrapping [`repoint_at_start_in`] for the hybrid enrollment
+/// store.
+#[cfg(test)]
+pub(crate) fn repoint_at_start() -> Result<Vec<Repointed>> {
+    repoint_at_start_in(crate::backend_enrollment::EnrollmentStore::HYBRID)
+}
+
 /// irlumed's start-up recovery by name (ADR-0034 §3.3: the recorded name
-/// decides and the handle is a hint). A template key that records a parent
-/// whose handle does not hold a key with the recorded TPM name, as when
-/// another stack took the handle after the key left it, records instead the
-/// owner handle where a key with that name is persisted. Only the handle in
-/// the envelope changes: the sealed object is not touched, so nothing is
-/// unsealed or sealed. It runs after [`ensure_at_start`], which persists the
-/// DA-exempt key again when it went missing, so the envelope finds the key
-/// where that step put it. With no envelope recording a parent it asks the
-/// TPM nothing. An authentication never does this: it uses only the key at
-/// the envelope's handle, or at the handle irlumed recorded for the same name.
+/// decides and the handle is a hint), scoped to `store`'s template keys. A
+/// template key that records a parent whose handle does not hold a key with
+/// the recorded TPM name, as when another stack took the handle after the key
+/// left it, records instead the owner handle where a key with that name is
+/// persisted. Only the handle in the envelope changes: the sealed object is
+/// not touched, so nothing is unsealed or sealed. It runs after
+/// [`ensure_at_start_reporting`], which persists the DA-exempt key again when
+/// it went missing, so the envelope finds the key where that step put it. With
+/// no envelope recording a parent it asks the TPM nothing. An authentication
+/// never does this: it uses only the key at the envelope's handle, or at the
+/// handle irlumed recorded for the same name.
 ///
 /// A keyring envelope is checked but never rewritten here. Its writers
 /// (`keyring arm`, a login's reseal) take no lock of their own: irlumed's
@@ -1386,14 +1518,6 @@ pub enum RepointOutcome {
 ///
 /// When an envelope directory cannot be read, or the TPM cannot be opened or
 /// read. An envelope that cannot be rewritten is reported in the result.
-pub fn repoint_at_start() -> Result<Vec<Repointed>> {
-    repoint_at_start_in(crate::backend_enrollment::EnrollmentStore::HYBRID)
-}
-
-/// Repoint only the active face namespace's template keys at startup.
-///
-/// # Errors
-/// As [`repoint_at_start`].
 pub fn repoint_at_start_in(
     store: crate::backend_enrollment::EnrollmentStore,
 ) -> Result<Vec<Repointed>> {
@@ -1443,7 +1567,7 @@ fn recorded_parents_in(
     Ok(found)
 }
 
-/// [`repoint_at_start`] over `tpm` for `envelopes`. The owner handles are
+/// [`repoint_at_start_in`] over `tpm` for `envelopes`. The owner handles are
 /// scanned at most once, and only when an envelope's handle is stale.
 pub(crate) fn repoint_with(
     tpm: &mut impl KeyTpm,
@@ -1453,7 +1577,7 @@ pub(crate) fn repoint_with(
     let mut repointed = Vec::new();
     for (path, kind, user, parent) in envelopes {
         // A name that is not hex names no key, at its handle or elsewhere.
-        let name = unhex(&parent.name);
+        let name = irlume_common::decode_hex(&parent.name);
         if let Some(name) = &name {
             if tpm::OWNER_PERSISTENT.contains(&parent.handle)
                 && tpm.name_at(parent.handle)?.as_deref() == Some(name.as_slice())
@@ -1535,9 +1659,9 @@ fn is_account_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'$'))
 }
 
-/// [`ensure_at_start`] over `tpm`, from `record`, in boot `boot`, with the
-/// handle `plan` or the reason the `IRLUME_SRK_HANDLE` override is refused.
-/// Returns the record to keep and what happened.
+/// [`ensure_at_start_reporting`] over `tpm`, from `record`, in boot `boot`,
+/// with the handle `plan` or the reason the `IRLUME_SRK_HANDLE` override is
+/// refused. Returns the record to keep and what happened.
 pub(crate) fn ensure_with(
     tpm: &mut impl KeyTpm,
     record: &Record,
@@ -1567,21 +1691,26 @@ pub(crate) fn ensure_with(
         Err(detail) => return Ok(refuse(RefusalReason::HandleOverride, detail.clone())),
     };
     if let Some(persisted) = &record.persisted {
-        if tpm_name_hex(tpm, persisted.handle)?.as_deref() == Some(persisted.name.as_str()) {
-            return Ok((
-                record.clone(),
-                Outcome::Present {
-                    handle: persisted.handle,
-                },
-            ));
-        }
-        // The handle is a hint and the name decides (ADR-0034 §3.3): the
-        // recorded key persisted at another handle, where irlume can still
-        // seal under it, is followed there rather than replaced, so the
-        // envelopes under it keep their key and nothing is derived.
-        if let Some(name) = unhex(&persisted.name) {
+        if let Some(name) = irlume_common::decode_hex(&persisted.name) {
+            if tpm::OWNER_PERSISTENT.contains(&persisted.handle)
+                && tpm.holds_da_exempt_key(persisted.handle, &name)?
+            {
+                return Ok((
+                    record.clone(),
+                    Outcome::Present {
+                        handle: persisted.handle,
+                    },
+                ));
+            }
+            // The handle is a hint and the name decides (ADR-0034 §3.3): the
+            // recorded key persisted at another handle, where irlume can still
+            // seal under it, is followed there rather than replaced, so the
+            // envelopes under it keep their key and nothing is derived.
             for (handle, found) in tpm.owner_names()? {
-                if found == name && tpm.holds_da_exempt_key(handle, &name)? {
+                if tpm::OWNER_PERSISTENT.contains(&handle)
+                    && found == name
+                    && tpm.holds_da_exempt_key(handle, &name)?
+                {
                     let mut next = record.clone();
                     next.persisted = Some(Persisted {
                         handle,
@@ -1787,7 +1916,7 @@ fn keep_superseded(tpm: &mut impl KeyTpm, record: &Record, next: &mut Record) ->
     let mut owners = None;
     if let (Some(old), Some(new)) = (&record.persisted, &next.persisted) {
         if old.name != new.name {
-            if let Some(name) = unhex(&old.name) {
+            if let Some(name) = irlume_common::decode_hex(&old.name) {
                 if let Some(handle) = persisted_by_name(tpm, &mut owners, &name)? {
                     let old = Persisted {
                         handle,
@@ -1799,10 +1928,12 @@ fn keep_superseded(tpm: &mut impl KeyTpm, record: &Record, next: &mut Record) ->
         }
     }
     for index in 0..next.superseded.len() {
-        let Some(name) = unhex(&next.superseded[index].name) else {
+        let Some(name) = irlume_common::decode_hex(&next.superseded[index].name) else {
             continue;
         };
-        if tpm.holds_da_exempt_key(next.superseded[index].handle, &name)? {
+        if tpm::OWNER_PERSISTENT.contains(&next.superseded[index].handle)
+            && tpm.holds_da_exempt_key(next.superseded[index].handle, &name)?
+        {
             continue;
         }
         if let Some(handle) = persisted_by_name(tpm, &mut owners, &name)? {
@@ -2002,42 +2133,25 @@ fn persisted_record(handle: u32, name: &[u8]) -> Record {
     }
 }
 
-fn tpm_name_hex(tpm: &mut impl KeyTpm, handle: u32) -> Result<Option<String>> {
-    Ok(tpm.name_at(handle)?.map(|name| hex(&name)))
-}
-
 /// The DA-exempt key irlumed recorded, as its handle and TPM name: what a
 /// seal checks at that handle before it seals under it ([`crate::tpm`]).
 /// `None` without a record of a persisted key, or with a name that is not
 /// hex. Reads the record only.
 pub(crate) fn recorded_key() -> Option<(u32, Vec<u8>)> {
     let persisted = load_record().persisted?;
-    Some((persisted.handle, unhex(&persisted.name)?))
+    Some((
+        persisted.handle,
+        irlume_common::decode_hex(&persisted.name)?,
+    ))
 }
 
 /// Whether every envelope (sealed template key or keyring secret) records
 /// one of `names`, TPM names in hex, as its parent, so that a TPM lockout
 /// blocks none of them. An envelope that cannot be parsed counts as not on
 /// any.
+#[cfg(test)]
 pub(crate) fn every_envelope_on(names: &[&str]) -> Result<bool> {
-    for dir in [
-        template_key::key_dir(),
-        litert_key_dir(),
-        keyring::keyring_dir(),
-    ] {
-        for path in envelope_paths(&dir)? {
-            // The bounded loader: an oversized, linked or unreadable file
-            // counts as not on the key, and cannot exhaust irlumed's memory.
-            let on_key = crate::envelope::SealedEnvelope::load(&path)
-                .ok()
-                .and_then(|envelope| envelope.parent)
-                .is_some_and(|parent| names.contains(&parent.name.as_str()));
-            if !on_key {
-                return Ok(false);
-            }
-        }
-    }
-    Ok(true)
+    Ok(EnvelopeInventory::scan()?.every_envelope_on(names))
 }
 
 /// The `*.json` envelope files in `dir`; none for a missing directory, and
@@ -2062,17 +2176,6 @@ fn envelope_paths(dir: &Path) -> Result<Vec<PathBuf>> {
 /// `bytes` in lowercase hex.
 pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// `text` read as hex ([`hex`]), or `None` when it is not.
-pub(crate) fn unhex(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
-        return None;
-    }
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
-        .collect()
 }
 
 /// Whether some envelope exists: a sealed template key or keyring secret.
@@ -2244,7 +2347,7 @@ pub fn kept_keys_in(state_dir: &Path) -> Result<Vec<KeptKey>> {
     for (role, handle, name) in original.into_iter().chain(recorded).chain(superseded) {
         let valid = tpm::OWNER_PERSISTENT.contains(&handle)
             && name.len() <= MAX_NAME_HEX
-            && unhex(&name).is_some();
+            && irlume_common::decode_hex(&name).is_some();
         if valid
             && !kept
                 .iter()
@@ -2273,7 +2376,7 @@ pub fn still_persisted_through(tcti: Option<&str>, kept: &[KeptKey]) -> Result<V
 fn still_persisted(tpm: &mut impl KeyTpm, kept: &[KeptKey]) -> Result<Vec<KeptKey>> {
     let mut left = Vec::new();
     for key in kept {
-        let Some(name) = unhex(&key.name) else {
+        let Some(name) = irlume_common::decode_hex(&key.name) else {
             continue;
         };
         if tpm.name_at(key.handle)?.as_deref() == Some(name.as_slice()) {
@@ -2345,6 +2448,8 @@ mod tests {
         /// those whose key refuses irlume's empty authorization.
         other_shape: Vec<u32>,
         other_auth: Vec<u32>,
+        /// How many times `holds_da_exempt_key` (`TPM2_Create` auth probe) ran.
+        holds_calls: usize,
         /// The handles whose key carries the ROCA fingerprint, whether the
         /// next derived key does, and the firmware version the TPM reads.
         weak: Vec<u32>,
@@ -2370,6 +2475,7 @@ mod tests {
                 evict_error: None,
                 other_shape: Vec::new(),
                 other_auth: Vec::new(),
+                holds_calls: 0,
                 weak: Vec::new(),
                 derived_weak: false,
                 firmware: [0x0007_0055, 0],
@@ -2416,8 +2522,15 @@ mod tests {
             self.evicted.push(handle);
             Ok(true)
         }
+        fn has_da_exempt_shape(&mut self, handle: u32, name: &[u8]) -> Result<bool> {
+            Ok(tpm::OWNER_PERSISTENT.contains(&handle)
+                && self.objects.get(&handle).map(Vec::as_slice) == Some(name)
+                && !self.other_shape.contains(&handle))
+        }
         fn holds_da_exempt_key(&mut self, handle: u32, name: &[u8]) -> Result<bool> {
-            Ok(self.objects.get(&handle).map(Vec::as_slice) == Some(name)
+            self.holds_calls += 1;
+            Ok(tpm::OWNER_PERSISTENT.contains(&handle)
+                && self.objects.get(&handle).map(Vec::as_slice) == Some(name)
                 && !self.other_shape.contains(&handle)
                 && !self.other_auth.contains(&handle))
         }
@@ -2432,7 +2545,12 @@ mod tests {
         }
         fn owner_names(&mut self) -> Result<Vec<(u32, Vec<u8>)>> {
             self.scans += 1;
-            Ok(self.objects.iter().map(|(h, n)| (*h, n.clone())).collect())
+            Ok(self
+                .objects
+                .iter()
+                .filter(|(h, _)| tpm::OWNER_PERSISTENT.contains(h))
+                .map(|(h, n)| (*h, n.clone()))
+                .collect())
         }
         fn persist(&mut self, handle: u32) -> std::result::Result<(), Failure> {
             let answer = if self.persist.is_empty() {
@@ -2464,6 +2582,94 @@ mod tests {
             Outcome::Refused(refusal) | Outcome::Deferred(refusal) => refusal.reason,
             other => panic!("not a refusal: {other:?}"),
         }
+    }
+
+    /// A tampered state file pointing `record.persisted` at a name-matched
+    /// non-DA-exempt key (wrong template shape, wrong authorization, or a
+    /// handle outside `OWNER_PERSISTENT`) must never be trusted as `Present`
+    /// by `ensure_with` or reported as active by `report_with`.
+    #[test]
+    fn ensure_and_report_reject_name_matched_non_da_exempt_recorded_handle() {
+        let non_da_name = b"original-non-da".to_vec();
+        let record = persisted_record(PLAN.original, &non_da_name);
+
+        // Wrong shape (e.g., original non-DA-exempt SRK at its real handle).
+        let mut tpm = FakeTpm::new();
+        tpm.objects.insert(PLAN.original, non_da_name.clone());
+        tpm.other_shape.push(PLAN.original);
+        let (next, outcome) = run(&mut tpm, &record, BOOT);
+        assert_eq!(
+            outcome,
+            Outcome::Persisted {
+                handle: PLAN.preferred
+            },
+            "must not accept non-DA-exempt handle as Present"
+        );
+        assert_eq!(tpm.derived, 1);
+        assert_eq!(
+            next.persisted.as_ref().map(|p| p.handle),
+            Some(PLAN.preferred)
+        );
+
+        // Report must also reject the non-DA-exempt handle without running TPM2_Create.
+        let mut report_tpm = FakeTpm::new();
+        report_tpm
+            .objects
+            .insert(PLAN.original, non_da_name.clone());
+        report_tpm.other_shape.push(PLAN.original);
+        let empty = EnvelopeInventory {
+            entries: Vec::new(),
+        };
+        let reported = report_with(
+            Some(&mut report_tpm),
+            record.clone(),
+            &empty,
+            Some(PLAN.original),
+            Some(BOOT),
+        )
+        .expect("report");
+        assert_eq!(reported.handle, None);
+        assert_eq!(
+            report_tpm.holds_calls, 0,
+            "report must verify shape via ReadPublic without TPM2_Create"
+        );
+
+        // Same-shape key requiring another auth value must fail ensure_with.
+        let mut auth_tpm = FakeTpm::new();
+        auth_tpm.objects.insert(PLAN.preferred, non_da_name.clone());
+        auth_tpm.other_auth.push(PLAN.preferred);
+        let (_, outcome) = run(
+            &mut auth_tpm,
+            &persisted_record(PLAN.preferred, &non_da_name),
+            BOOT,
+        );
+        assert!(
+            !matches!(outcome, Outcome::Present { .. }),
+            "must not return Present when empty auth fails: {outcome:?}"
+        );
+        assert!(auth_tpm.holds_calls >= 1);
+
+        // Handle outside OWNER_PERSISTENT must fail both ensure_with and report_with.
+        let platform_handle = 0x8180_0001;
+        let platform_record = persisted_record(platform_handle, &non_da_name);
+        let mut platform_tpm = FakeTpm::new();
+        platform_tpm.objects.insert(platform_handle, non_da_name);
+        let (_, outcome) = run(&mut platform_tpm, &platform_record, BOOT);
+        assert_eq!(
+            outcome,
+            Outcome::Persisted {
+                handle: PLAN.preferred
+            }
+        );
+        let reported = report_with(
+            Some(&mut platform_tpm),
+            platform_record,
+            &empty,
+            Some(PLAN.original),
+            Some(BOOT),
+        )
+        .expect("report");
+        assert_eq!(reported.handle, None);
     }
 
     /// ADR-0034 acceptance: `TPM_PT_HR_PERSISTENT_AVAIL` reading 0 does not
@@ -2747,10 +2953,16 @@ mod tests {
     fn a_tpm_name_round_trips_through_hex() {
         let name = [0x00, 0x0b, 0xde, 0xad, 0xbe, 0xef];
         assert_eq!(hex(&name), "000bdeadbeef");
-        assert_eq!(unhex("000bdeadbeef").as_deref(), Some(&name[..]));
-        assert_eq!(unhex("000BDEADBEEF").as_deref(), Some(&name[..]));
-        for bad in ["0", "0g", "000bdeadbee", "é0"] {
-            assert_eq!(unhex(bad), None, "{bad:?}");
+        assert_eq!(
+            irlume_common::decode_hex("000bdeadbeef").as_deref(),
+            Some(&name[..])
+        );
+        assert_eq!(
+            irlume_common::decode_hex("000BDEADBEEF").as_deref(),
+            Some(&name[..])
+        );
+        for bad in ["0", "0g", "000bdeadbee", "é0", "+1", "+a"] {
+            assert_eq!(irlume_common::decode_hex(bad), None, "{bad:?}");
         }
     }
 
@@ -4104,6 +4316,9 @@ mod tests {
         fn evict(&mut self, handle: u32, name: &[u8]) -> Result<bool> {
             (**self).evict(handle, name)
         }
+        fn has_da_exempt_shape(&mut self, handle: u32, name: &[u8]) -> Result<bool> {
+            (**self).has_da_exempt_shape(handle, name)
+        }
         fn holds_da_exempt_key(&mut self, handle: u32, name: &[u8]) -> Result<bool> {
             (**self).holds_da_exempt_key(handle, name)
         }
@@ -4720,9 +4935,56 @@ mod tests {
             state(&mut no_da_exempt, &record, false),
             waiting(DaExemptKey)
         );
+        // Status polls verify DA-exempt shape via ReadPublic without running
+        // TPM2_Create (`holds_da_exempt_key`), so a non-DA-exempt key reports
+        // waiting on DaExemptKey while never invoking `holds_da_exempt_key`.
+        let mut other_shape = retiring_tpm();
+        other_shape.other_shape.push(DA_EXEMPT);
+        assert_eq!(
+            state(&mut other_shape, &record, false),
+            waiting(DaExemptKey)
+        );
+        assert_eq!(
+            other_shape.holds_calls, 0,
+            "status poll must not invoke TPM2_Create"
+        );
+        // A key with the recorded name and DA-exempt shape can still reject
+        // empty authorization; read-only status polls never run TPM2_Create,
+        // so they report `da_exempt_auth_checked: Some(false)` alongside
+        // NextStart while `retire_with` still enforces the live check.
         let mut other_auth = retiring_tpm();
         other_auth.other_auth.push(DA_EXEMPT);
-        assert_eq!(state(&mut other_auth, &record, false), waiting(DaExemptKey));
+        let empty = EnvelopeInventory {
+            entries: Vec::new(),
+        };
+        let other_auth_report = report_with(
+            Some(&mut other_auth),
+            record.clone(),
+            &empty,
+            Some(ORIGINAL),
+            now,
+        )
+        .expect("read");
+        assert_eq!(other_auth_report.handle, Some(DA_EXEMPT));
+        assert_eq!(other_auth_report.da_exempt_auth_checked, Some(false));
+        assert_eq!(other_auth_report.original_key, Some(waiting(NextStart)));
+        assert_eq!(
+            other_auth.holds_calls, 0,
+            "status poll must not invoke TPM2_Create"
+        );
+        let mut out_of_range = retiring_tpm();
+        out_of_range.objects.insert(0x8180_0001, b"da".to_vec());
+        let platform_record = with(&|r| {
+            r.persisted = Some(Persisted {
+                handle: 0x8180_0001,
+                name: hex(b"da"),
+            });
+        });
+        assert_eq!(
+            state(&mut out_of_range, &platform_record, false),
+            waiting(DaExemptKey)
+        );
+        assert_eq!(out_of_range.holds_calls, 0);
         let entry = |user: &str, boot: Option<&str>| UnsettledMove {
             user: user.into(),
             kind: EnvelopeKind::KeyringSecret,

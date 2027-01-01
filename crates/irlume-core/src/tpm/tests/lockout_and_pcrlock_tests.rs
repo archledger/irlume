@@ -1693,7 +1693,7 @@ fn reprovisioned_pcrlock_unknown_binding_never_authorizes_replacement() {
         ),
         (
             "pcrValues",
-            serde_json::json!([{"pcr": 11, "values": vec!["ab".repeat(32); 9]}]),
+            serde_json::json!([{"pcr": 11, "values": vec!["ab".repeat(32); 32_769]}]),
         ),
         (
             "pcrValues",
@@ -1718,6 +1718,20 @@ fn reprovisioned_pcrlock_unknown_binding_never_authorizes_replacement() {
     std::fs::create_dir(&prediction.path).unwrap();
     refuse();
     std::fs::remove_dir(&prediction.path).unwrap();
+
+    // 9 and 65 predicted values (depth 2 and depth 3 nested PolicyOR) are valid
+    // systemd-pcrlock bindings and must be recognized as usable firmware policies.
+    for count in [9usize, 65] {
+        let mut multi = valid.clone();
+        multi["pcrValues"] =
+            serde_json::json!([{"pcr": 7, "values": vec!["ab".repeat(32); count]}]);
+        std::fs::write(&prediction.path, serde_json::to_vec(&multi).unwrap()).unwrap();
+        assert_eq!(
+            pcrlock_for_sealing(),
+            Some(PredictionFixture::NV),
+            "{count} predicted values must be accepted as a nested PolicyOR binding"
+        );
+    }
 }
 
 /// The upgrade predicate: a signed envelope, or a literal one over no
@@ -1849,6 +1863,247 @@ fn seal_unseal_pcrlock_roundtrip_provisioned_nv() {
     // Cleanup is the fixture's Drop, which also runs if an assertion above
     // fails; the hand-rolled version here did not.
     drop(fixture);
+}
+
+/// Nested balanced 8-way `PolicyOR` trees (> 8 predicted values per PCR,
+/// covering depth 2 for 9 branches and depth 3 for 65 branches) round-trip
+/// through `pcrlock_seals_here`, `seal_with_pcrlock`, `unseal`, and
+/// `diagnose_pcrs` on swtpm, including moving PCR 16 across predicted branches
+/// (no false drift) and to an unpredicted value (detected as PCR 16 drift).
+#[test]
+#[ignore = "needs swtpm (moves PCR 16); scripts/with-swtpm.sh runs it anywhere"]
+fn tpm_pcrlock_nested_policy_or_9_and_65_branches_roundtrip() {
+    require_swtpm();
+    let _g = crate::testenv::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _dirs = StateDirs::new("pcrlock-nested-or");
+    const NV_INDEX: u32 = 0x0181_C065;
+    let secret = b"irlume-nested-policy-or-secret!!";
+
+    let _reset = Pcr16Reset::new();
+    let mut ctx = open_context().expect("tpm context");
+    let pcr7: [u8; 32] = read_pcr_values(&mut ctx, &[7]).expect("read pcr 7")[0]
+        .value
+        .clone()
+        .try_into()
+        .expect("32-byte sha256");
+    let v0: [u8; 32] = read_pcr_values(&mut ctx, &[16]).expect("read pcr 16")[0]
+        .value
+        .clone()
+        .try_into()
+        .expect("32-byte sha256");
+    drop(ctx);
+
+    let next_pcr = |prev: &[u8; 32]| -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(prev);
+        h.update([0x16u8; 32]);
+        h.finalize().into()
+    };
+    let v1 = next_pcr(&v0);
+    let v2 = next_pcr(&v1);
+
+    let fixture = PcrlockFixture::provision(NV_INDEX);
+    for count in [9usize, 65] {
+        reset_pcr_16().expect("reset pcr 16");
+        let mut values: Vec<[u8; 32]> = (0..count)
+            .map(|i| {
+                let mut val = [0xa5u8; 32];
+                val[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                val
+            })
+            .collect();
+        values[0] = v0;
+        values[count / 2] = v1;
+        values[count - 1] = v2;
+        fixture.reprovision_entries(&[(7, vec![pcr7]), (16, values)]);
+
+        // Branch index 0 (initial seal state).
+        assert!(
+            pcrlock_seals_here().expect("seals at branch 0"),
+            "depth check for {count} branches at index 0"
+        );
+        let env = seal_with_pcrlock(secret, NV_INDEX).expect("pcrlock seal");
+        assert_eq!(&*unseal(&env).expect("unseal at branch 0"), secret);
+        assert_eq!(
+            diagnose_pcrs(&env).expect("diagnose at branch 0"),
+            Vec::<u32>::new()
+        );
+
+        // Branch index count/2 (live PCR 16 moved from seal value, still predicted).
+        extend_pcr_16();
+        assert!(
+            pcrlock_seals_here().expect("seals at middle branch"),
+            "{count} branches at index {}",
+            count / 2
+        );
+        assert_eq!(&*unseal(&env).expect("unseal at middle branch"), secret);
+        assert_eq!(
+            diagnose_pcrs(&env).expect("diagnose at middle branch"),
+            Vec::<u32>::new(),
+            "moving to another predicted branch must not report false PCR drift"
+        );
+
+        // Branch index count - 1 (last leaf of the balanced tree).
+        extend_pcr_16();
+        assert!(
+            pcrlock_seals_here().expect("seals at last branch"),
+            "{count} branches at index {}",
+            count - 1
+        );
+        assert_eq!(&*unseal(&env).expect("unseal at last branch"), secret);
+        assert_eq!(
+            diagnose_pcrs(&env).expect("diagnose at last branch"),
+            Vec::<u32>::new()
+        );
+
+        // Unpredicted PCR 16 value: must refuse and diagnose PCR 16 drift.
+        extend_pcr_16();
+        assert!(
+            !pcrlock_seals_here().expect("unpredicted must not seal"),
+            "unpredicted PCR 16 must not satisfy {count}-branch policy"
+        );
+        let err = unseal(&env).expect_err("unpredicted PCR 16 must not unseal");
+        assert!(
+            is_pcr_mismatch(&err),
+            "expected PCR mismatch error: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("[16]"),
+            "drift error should name PCR 16: {err}"
+        );
+        assert_eq!(diagnose_pcrs(&env).expect("diagnose unpredicted"), vec![16]);
+    }
+    drop(fixture);
+}
+
+/// `readiness_snapshot` gathers identity, lockout, storage key, DA-exempt key,
+/// and PCR bank readiness over a single TPM context open instead of opening a
+/// fresh context per check.
+#[test]
+#[ignore = "needs swtpm; scripts/with-swtpm.sh runs it anywhere"]
+fn tpm_readiness_snapshot_uses_single_context_and_populates_all_sections() {
+    require_swtpm();
+    let _g = crate::testenv::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _dirs = StateDirs::new("readiness-snapshot");
+
+    let (snapshot, opened) = contexts_opened_during(readiness_snapshot);
+    assert_eq!(
+        opened, 1,
+        "readiness_snapshot must reuse one TPM context across all checks"
+    );
+    assert!(
+        snapshot.identity.is_ok(),
+        "identity: {:?}",
+        snapshot.identity
+    );
+    assert!(
+        snapshot.pcr_bank.is_ok(),
+        "pcr_bank: {:?}",
+        snapshot.pcr_bank
+    );
+    assert!(
+        snapshot.storage_key.is_ok(),
+        "storage_key: {:?}",
+        snapshot.storage_key
+    );
+    assert!(snapshot.lockout.is_ok(), "lockout: {:?}", snapshot.lockout);
+    assert!(
+        snapshot.da_exempt_key.is_ok(),
+        "da_exempt_key: {:?}",
+        snapshot.da_exempt_key
+    );
+    assert!(
+        snapshot.storage_keys.is_ok(),
+        "storage_keys: {:?}",
+        snapshot.storage_keys
+    );
+}
+
+/// `handle_present` probes exact persistent and NV handles via single-handle
+/// `GetCapability` queries (unaffected by capability list pagination).
+#[test]
+#[ignore = "needs swtpm; scripts/with-swtpm.sh runs it anywhere"]
+fn tpm_handle_present_probes_persistent_and_nv_handles() {
+    require_swtpm();
+    let _g = crate::testenv::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    const PERSISTENT: u32 = 0x8101_0077;
+    const NV_INDEX: u32 = 0x0181_C077;
+    evict_fixture_at(PERSISTENT - 1);
+    evict_fixture_at(PERSISTENT);
+
+    let p_handle = TpmHandle::Persistent(PersistentTpmHandle::new(PERSISTENT).unwrap());
+    let p_lower = TpmHandle::Persistent(PersistentTpmHandle::new(PERSISTENT - 1).unwrap());
+    let nv_handle = TpmHandle::NvIndex(NvIndexTpmHandle::new(NV_INDEX).unwrap());
+    let nv_lower = TpmHandle::NvIndex(NvIndexTpmHandle::new(NV_INDEX - 1).unwrap());
+
+    let mut ctx = open_context().expect("tpm context");
+    assert!(!handle_present(&mut ctx, p_handle).expect("absent persistent"));
+    assert!(!handle_present(&mut ctx, nv_handle).expect("absent nv"));
+    let (key, _) = create_storage_key(&mut ctx, srk_template().unwrap()).expect("key");
+    persist_at(&mut ctx, key, PERSISTENT);
+    assert!(handle_present(&mut ctx, p_handle).expect("present persistent"));
+    assert!(
+        !handle_present(&mut ctx, p_lower).expect("absent lower persistent"),
+        "GetCapability returning next higher persistent handle must not false-match"
+    );
+    drop(ctx);
+
+    let fixture = PcrlockFixture::provision(NV_INDEX);
+    let mut ctx = open_context().expect("tpm context");
+    assert!(handle_present(&mut ctx, nv_handle).expect("present nv"));
+    assert!(
+        !handle_present(&mut ctx, nv_lower).expect("absent lower nv"),
+        "GetCapability returning next higher NV handle must not false-match"
+    );
+    drop(ctx);
+
+    drop(fixture);
+    evict_fixture_at(PERSISTENT);
+
+    let mut ctx = open_context().expect("tpm context");
+    assert!(!handle_present(&mut ctx, p_handle).expect("evicted persistent"));
+    assert!(!handle_present(&mut ctx, nv_handle).expect("undefined nv"));
+}
+
+/// `policy_aware_err` only attaches the PCR-mismatch marker for `PolicyFail`
+/// and `Value`; non-policy errors (Lockout, BadAuth, NvLocked) remain plain
+/// `Error::Tpm` even when a bound PCR has moved.
+#[test]
+#[ignore = "needs swtpm (moves PCR 16); scripts/with-swtpm.sh runs it anywhere"]
+fn tpm_policy_aware_err_never_tags_non_policy_errors_as_pcr_mismatch() {
+    require_swtpm();
+    let _g = crate::testenv::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _dirs = StateDirs::new("policy-aware-err");
+    let _reset = Pcr16Reset::new();
+
+    let env = seal_with_pcrs(b"irlume-policy-aware-err-secret!!", &[16]).expect("seal");
+    extend_pcr_16();
+
+    let mut ctx = open_context().expect("tpm context");
+    for rc in [0x921_u32, 0x0a2, 0x148] {
+        let err = policy_aware_err(&mut ctx, tss_esapi::Error::Tss2Error(rc.into()), &env);
+        assert!(
+            matches!(err, Error::Tpm(_)) && !is_pcr_mismatch(&err),
+            "rc {rc:#x} must stay Error::Tpm without PCR mismatch marker: {err:?}"
+        );
+    }
+    let policy_err = policy_aware_err(
+        &mut ctx,
+        tss_esapi::Error::Tss2Error(0x09d_u32.into()),
+        &env,
+    );
+    assert!(
+        is_pcr_mismatch(&policy_err),
+        "PolicyFail with drifted PCR 16 must carry PCR mismatch marker: {policy_err:?}"
+    );
 }
 
 /// The software digests must equal what a trial session produces.

@@ -50,7 +50,6 @@ pub mod template_key;
 pub mod tier2_challenge;
 pub mod tpm;
 pub mod tpm_credential;
-pub mod tpm_pcrlock;
 pub mod tracking;
 
 /// Fallible file-presence check using `symlink_metadata`, so dangling symlinks

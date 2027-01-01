@@ -142,7 +142,7 @@ strip = true
 # archledger/rust-tss-esapi @ irlume-patches: a stable tss-esapi RELEASE plus the
 # minimal patches irlume needs. Today that is (1) Context::policy_authorize_nv
 # (TPM2_PolicyAuthorizeNV), required by the Tier-2 systemd-pcrlock seal implemented
-# in crates/irlume-core/src/tpm.rs (design notes in tpm_pcrlock.rs), and (2) the upstream PR #530 fix that
+# in crates/irlume-core/src/tpm.rs, and (2) the upstream PR #530 fix that
 # flushes the session handle when tr_sess_set_attributes fails. That fix covers
 # three call sites: execute_with_nullauth_session (which irlume calls on every
 # seal/unseal) plus the AK helpers load_ak and create_ak_2; a 7.7.0 failure path

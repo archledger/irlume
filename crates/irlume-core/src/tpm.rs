@@ -37,8 +37,8 @@ use zeroize::Zeroizing;
 
 use tss_esapi::attributes::{ObjectAttributesBuilder, SessionAttributesBuilder};
 use tss_esapi::constants::tss::{
-    TPM2_HR_HMAC_SESSION, TPM2_HR_NV_INDEX, TPM2_HR_PERSISTENT, TPM2_HR_POLICY_SESSION,
-    TPM2_HR_TRANSIENT, TPM2_PERSISTENT_FIRST, TPM2_PERSISTENT_LAST,
+    TPM2_HR_HMAC_SESSION, TPM2_HR_POLICY_SESSION, TPM2_HR_TRANSIENT, TPM2_PERSISTENT_FIRST,
+    TPM2_PERSISTENT_LAST,
 };
 use tss_esapi::constants::{CapabilityType, PropertyTag, SessionType};
 use tss_esapi::handles::{
@@ -142,13 +142,14 @@ impl std::ops::DerefMut for TpmContext {
 
 #[cfg(test)]
 thread_local! {
-    /// `(live, peak)`: the TPM contexts this thread holds now, and the most it
-    /// held at once since a test last reset the peak. An unseal whose
-    /// diagnosis opened a second context beside its own (#1320) peaks at two.
-    /// Per thread, and only contexts built by `open_context_from`: one opened
-    /// on another thread, or with `Context::new` directly, is not counted.
-    static OPEN_CONTEXTS: std::cell::Cell<(usize, usize)> =
-        const { std::cell::Cell::new((0, 0)) };
+    /// `(live, peak, total)`: the TPM contexts this thread holds now, the most
+    /// it held at once, and the total opened since a test last reset it. An
+    /// unseal whose diagnosis opened a second context beside its own (#1320)
+    /// peaks at two. Per thread, and only contexts built by `open_context_from`:
+    /// one opened on another thread, or with `Context::new` directly, is not
+    /// counted.
+    static OPEN_CONTEXTS: std::cell::Cell<(usize, usize, usize)> =
+        const { std::cell::Cell::new((0, 0, 0)) };
 }
 
 /// One live `TpmContext`, counted in `OPEN_CONTEXTS`.
@@ -159,8 +160,8 @@ struct CountedContext;
 impl CountedContext {
     fn new() -> Self {
         let _ = OPEN_CONTEXTS.try_with(|open| {
-            let (live, peak) = open.get();
-            open.set((live + 1, peak.max(live + 1)));
+            let (live, peak, total) = open.get();
+            open.set((live + 1, peak.max(live + 1), total + 1));
         });
         Self
     }
@@ -170,13 +171,13 @@ impl CountedContext {
 impl Drop for CountedContext {
     fn drop(&mut self) {
         let _ = OPEN_CONTEXTS.try_with(|open| {
-            let (live, peak) = open.get();
-            open.set((live.saturating_sub(1), peak));
+            let (live, peak, total) = open.get();
+            open.set((live.saturating_sub(1), peak, total));
         });
     }
 }
 
-fn open_context() -> Result<TpmContext> {
+pub(crate) fn open_context() -> Result<TpmContext> {
     open_context_through(std::env::var("IRLUME_TCTI").ok().as_deref())
 }
 
@@ -793,10 +794,77 @@ fn property_text(words: &[u32]) -> String {
         .join(" ")
 }
 
+/// All sections of a daemon `TpmReadiness` response, collected on one TPM
+/// context and one envelope-directory scan.
+pub struct ReadinessSnapshot {
+    pub identity: Result<TpmIdentity>,
+    pub pcr_bank: Result<PcrBankReadiness>,
+    pub storage_key: Result<StorageKeyCheck>,
+    pub lockout: Result<TpmLockout>,
+    pub da_exempt_key: Result<irlume_common::tpm_readiness::DaExemptKey>,
+    pub storage_keys: Result<Vec<irlume_common::tpm_readiness::StorageKeyEntry>>,
+}
+
+/// Read all TPM readiness sections for `irlume doctor` using a single TPM
+/// context and a single envelope-directory scan.
+pub fn readiness_snapshot() -> ReadinessSnapshot {
+    let envelopes = storage_key::EnvelopeInventory::scan();
+    let clone_err = |e: &Error| match e {
+        Error::Tpm(msg) => Error::Tpm(msg.clone()),
+        Error::Io(msg) => Error::Io(msg.clone()),
+        Error::Policy(msg) => Error::Policy(msg.clone()),
+        Error::Protocol(msg) => Error::Protocol(msg.clone()),
+        other => Error::Tpm(other.to_string()),
+    };
+    let mut ctx = match open_context() {
+        Ok(ctx) => ctx,
+        Err(open_err) => {
+            let (da_exempt_key, storage_keys) = match &envelopes {
+                Ok(inv) => (
+                    storage_key::report_on(Err(&open_err), inv),
+                    storage_key::storage_keys_on(Err(&open_err), None, inv),
+                ),
+                Err(io_err) => (Err(clone_err(io_err)), Err(clone_err(io_err))),
+            };
+            return ReadinessSnapshot {
+                identity: Err(clone_err(&open_err)),
+                pcr_bank: Err(clone_err(&open_err)),
+                storage_key: Err(clone_err(&open_err)),
+                lockout: Err(clone_err(&open_err)),
+                da_exempt_key,
+                storage_keys,
+            };
+        }
+    };
+    let storage_key = storage_key_check_on(&mut ctx);
+    let identity = tpm_identity_on(&mut ctx);
+    let pcr_bank = pcr_bank_readiness_on(&mut ctx);
+    let lockout = lockout_state_on(&mut ctx, envelopes.as_ref().ok());
+    let (da_exempt_key, storage_keys) = match &envelopes {
+        Ok(inv) => (
+            storage_key::report_on(Ok(&mut ctx), inv),
+            storage_key::storage_keys_on(Ok(&mut ctx), storage_key.as_ref().ok().cloned(), inv),
+        ),
+        Err(io_err) => (Err(clone_err(io_err)), Err(clone_err(io_err))),
+    };
+    ReadinessSnapshot {
+        identity,
+        pcr_bank,
+        storage_key,
+        lockout,
+        da_exempt_key,
+        storage_keys,
+    }
+}
+
 /// Read this TPM's manufacturer, vendor string and firmware version.
 #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
 pub fn tpm_identity() -> Result<TpmIdentity> {
     let mut ctx = open_context()?;
+    tpm_identity_on(&mut ctx)
+}
+
+fn tpm_identity_on(ctx: &mut Context) -> Result<TpmIdentity> {
     let mut property = |tag| ctx.get_tpm_property(tag).map_err(tpm_err);
     identity_from(
         property(PropertyTag::Manufacturer)?,
@@ -821,12 +889,20 @@ pub fn tpm_identity() -> Result<TpmIdentity> {
 /// the properties, which every TPM 2.0 reports.
 pub fn lockout_state() -> Result<TpmLockout> {
     let mut ctx = open_context()?;
+    let envelopes = storage_key::EnvelopeInventory::scan().ok();
+    lockout_state_on(&mut ctx, envelopes.as_ref())
+}
+
+fn lockout_state_on(
+    ctx: &mut Context,
+    envelopes: Option<&storage_key::EnvelopeInventory>,
+) -> Result<TpmLockout> {
     // One command from TPM_PT_PERMANENT (0x200) through
     // TPM_PT_LOCKOUT_RECOVERY (0x211), so the lockout bit and the counter
     // are one reading: separate reads (tss-esapi's `get_tpm_property` asks
     // for four properties at a time) could straddle a failure or a recovery
-    // and disagree. A context of its own also keeps `get_tpm_property`'s
-    // per-context cache out of the way.
+    // and disagree. Calling `get_capability` directly also bypasses
+    // `get_tpm_property`'s per-context cache.
     let first = u32::from(PropertyTag::Permanent);
     let last = u32::from(PropertyTag::LockoutRecovery);
     let (data, _more) = ctx
@@ -846,7 +922,7 @@ pub fn lockout_state() -> Result<TpmLockout> {
             value(PropertyTag::LockoutInterval),
             value(PropertyTag::LockoutRecovery),
         ],
-        lockout_spares_irlume(&mut ctx),
+        lockout_spares_irlume(ctx, envelopes),
     )
 }
 
@@ -857,7 +933,13 @@ pub fn lockout_state() -> Result<TpmLockout> {
 /// (it is DA-exempt too), so new seals and every unseal go through a key a
 /// lockout does not block. An envelope store that cannot be read, or a TPM
 /// read that fails, answers no, which keeps doctor's lockout warning.
-fn lockout_spares_irlume(ctx: &mut Context) -> bool {
+fn lockout_spares_irlume(
+    ctx: &mut Context,
+    envelopes: Option<&storage_key::EnvelopeInventory>,
+) -> bool {
+    let Some(envelopes) = envelopes else {
+        return false;
+    };
     let Some((handle, name)) = storage_key::recorded_key() else {
         return false;
     };
@@ -866,7 +948,7 @@ fn lockout_spares_irlume(ctx: &mut Context) -> bool {
     }
     let mut names = vec![storage_key::hex(&name)];
     for (superseded, superseded_name) in storage_key::superseded_keys() {
-        let present = storage_key::unhex(&superseded_name).is_some_and(|raw| {
+        let present = irlume_common::decode_hex(&superseded_name).is_some_and(|raw| {
             da_exempt_key_at(ctx, superseded, &raw, true).is_ok_and(|key| key.is_some())
         });
         if present {
@@ -874,7 +956,7 @@ fn lockout_spares_irlume(ctx: &mut Context) -> bool {
         }
     }
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    storage_key::every_envelope_on(&names).unwrap_or(false)
+    envelopes.every_envelope_on(&names)
 }
 
 /// A [`TpmLockout`] from the properties `GetCapability` returned, in the
@@ -958,20 +1040,19 @@ fn classify_pcr_bank(values: &[PcrValue]) -> PcrBankReadiness {
 #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
 pub fn storage_key_check() -> Result<StorageKeyCheck> {
     let mut ctx = open_context()?;
+    storage_key_check_on(&mut ctx)
+}
+
+fn storage_key_check_on(ctx: &mut Context) -> Result<StorageKeyCheck> {
     let handle = persistent_srk_raw();
-    let wanted = TpmHandle::Persistent(PersistentTpmHandle::new(handle).map_err(tpm_err)?);
-    if !tpm_handle_exists(&mut ctx, TPM2_HR_PERSISTENT, wanted)? {
+    let Some((_, public, _)) = read_persistent_public(ctx, handle)? else {
         return Ok(StorageKeyCheck::Absent);
-    }
-    let object = ctx.tr_from_tpm_public(wanted).map_err(tpm_err)?;
-    let (public, _, _) = ctx
-        .read_public(KeyHandle::from(ESYS_TR::from(object)))
-        .map_err(tpm_err)?;
+    };
     if !is_irlume_srk(&public)? {
         return Ok(StorageKeyCheck::Absent);
     }
     let roca = matches!(&public, Public::Rsa { unique, .. } if roca_fingerprint(unique.value()));
-    roca_verdict(roca, handle, || derived_srk(&mut ctx, &public))
+    roca_verdict(roca, handle, || derived_srk(ctx, &public))
 }
 
 /// The ROCA check of a DA-exempt key at `handle` whose TPM name the record
@@ -981,19 +1062,18 @@ pub fn storage_key_check() -> Result<StorageKeyCheck> {
 /// within its client's budget on a slow TPM: whether today's derivation is
 /// weak too is irlumed's start's to find, and its record says so. A weak key
 /// reports no comparison (`derived: None`).
-pub(crate) fn da_exempt_key_check(handle: u32, name: &[u8]) -> Result<StorageKeyCheck> {
-    let mut ctx = open_context()?;
-    if !OWNER_PERSISTENT.contains(&handle) || !persistent_handle_present(&mut ctx, handle)? {
+pub(crate) fn da_exempt_key_check_on(
+    ctx: &mut Context,
+    handle: u32,
+    name: &[u8],
+) -> Result<StorageKeyCheck> {
+    if !OWNER_PERSISTENT.contains(&handle) {
         return Ok(StorageKeyCheck::Absent);
     }
-    let persistent = PersistentTpmHandle::new(handle).map_err(tpm_err)?;
-    let object = ctx
-        .tr_from_tpm_public(TpmHandle::Persistent(persistent))
-        .map_err(tpm_err)?;
-    let (public, found, _) = ctx
-        .read_public(KeyHandle::from(ESYS_TR::from(object)))
-        .map_err(tpm_err)?;
-    if found.value() != name {
+    let Some((_, public, found)) = read_persistent_public(ctx, handle)? else {
+        return Ok(StorageKeyCheck::Absent);
+    };
+    if found.as_slice() != name {
         return Ok(StorageKeyCheck::Absent);
     }
     if !weak_key(&public, name) {
@@ -1035,15 +1115,12 @@ fn derived_srk(ctx: &mut Context, persisted: &Public) -> Result<DerivedKey> {
 }
 
 /// The public area of the key `template` derives under the owner hierarchy
-/// today. Derives a transient primary, reads it and flushes it.
+/// today. Derives a transient primary, keeps the returned public area, and
+/// flushes the handle without an extra `TPM2_ReadPublic`.
 fn derive_public(ctx: &mut Context, template: Public) -> Result<Public> {
-    let transient = create_storage_key(ctx, template)?;
-    let derived = ctx.read_public(transient);
+    let (transient, public) = create_storage_key(ctx, template)?;
     let _ = ctx.flush_context(transient.into());
-    // A read failure is a transport error, not evidence about identity (the
-    // #757 review caught every-error-is-foreign).
-    let (derived, _, _) = derived.map_err(tpm_err)?;
-    Ok(derived)
+    Ok(public)
 }
 
 /// [`DerivedKey::compare`] of two keys' moduli; a non-RSA key is
@@ -1066,10 +1143,11 @@ fn derives_from_srk_template(ctx: &mut Context, persisted: &Public) -> Result<bo
 #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
 pub fn pcr_bank_readiness() -> Result<PcrBankReadiness> {
     let mut ctx = open_context()?;
-    Ok(classify_pcr_bank(&read_pcr_values(
-        &mut ctx,
-        &policy_pcrs(),
-    )?))
+    pcr_bank_readiness_on(&mut ctx)
+}
+
+fn pcr_bank_readiness_on(ctx: &mut Context) -> Result<PcrBankReadiness> {
+    Ok(classify_pcr_bank(&read_pcr_values(ctx, &policy_pcrs())?))
 }
 
 /// The PCRs to bind to: `IRLUME_PCRS` (comma-separated) or `DEFAULT_PCRS`.
@@ -1379,7 +1457,7 @@ fn sealed_template(policy_digest: Digest) -> Result<Public> {
 fn create_srk(ctx: &mut Context) -> Result<KeyHandle> {
     #[cfg(test)]
     ORIGINAL_DERIVATIONS.with(|count| count.set(count.get() + 1));
-    create_storage_key(ctx, srk_template()?)
+    create_storage_key(ctx, srk_template()?).map(|(handle, _)| handle)
 }
 
 #[cfg(test)]
@@ -1390,14 +1468,15 @@ thread_local! {
 }
 
 /// Derive the primary key `template` describes under the owner hierarchy, as
-/// a transient object, with an empty owner authorization.
-fn create_storage_key(ctx: &mut Context, template: Public) -> Result<KeyHandle> {
+/// a transient object, with an empty owner authorization, returning both its
+/// handle and the public area `TPM2_CreatePrimary` already sent back.
+fn create_storage_key(ctx: &mut Context, template: Public) -> Result<(KeyHandle, Public)> {
     let primary = ctx
         .execute_with_nullauth_session(|ctx| {
             ctx.create_primary(Hierarchy::Owner, template, None, None, None, None)
         })
         .map_err(tpm_err)?;
-    Ok(primary.key_handle)
+    Ok((primary.key_handle, primary.out_public))
 }
 
 /// irlume's persistent SRK handle: `IRLUME_SRK_HANDLE` (hex) or
@@ -1457,17 +1536,42 @@ pub(crate) fn da_exempt_key_plan_for(
     })
 }
 
-/// [`storage_key::KeyTpm`] over one TPM context. Dropping it flushes the
-/// derived key, which persists only as the copy `persist` made.
-pub(crate) struct DaExemptKeyTpm {
-    ctx: TpmContext,
-    derived: Option<KeyHandle>,
+enum KeyContext<'a> {
+    Owned(TpmContext),
+    Borrowed(&'a mut Context),
 }
 
-impl DaExemptKeyTpm {
+impl std::ops::Deref for KeyContext<'_> {
+    type Target = Context;
+    fn deref(&self) -> &Context {
+        match self {
+            Self::Owned(ctx) => ctx,
+            Self::Borrowed(ctx) => ctx,
+        }
+    }
+}
+
+impl std::ops::DerefMut for KeyContext<'_> {
+    fn deref_mut(&mut self) -> &mut Context {
+        match self {
+            Self::Owned(ctx) => ctx,
+            Self::Borrowed(ctx) => ctx,
+        }
+    }
+}
+
+/// [`storage_key::KeyTpm`] over one TPM context (owned or borrowed). Dropping
+/// it flushes any derived transient key, which persists only as the copy
+/// `persist` made.
+pub(crate) struct DaExemptKeyTpm<'a> {
+    ctx: KeyContext<'a>,
+    derived: Option<(KeyHandle, Public, Vec<u8>)>,
+}
+
+impl DaExemptKeyTpm<'static> {
     pub(crate) fn open() -> Result<Self> {
         Ok(Self {
-            ctx: open_context()?,
+            ctx: KeyContext::Owned(open_context()?),
             derived: None,
         })
     }
@@ -1476,36 +1580,32 @@ impl DaExemptKeyTpm {
     /// takes it.
     pub(crate) fn open_through(tcti: Option<&str>) -> Result<Self> {
         Ok(Self {
-            ctx: open_context_through(tcti)?,
+            ctx: KeyContext::Owned(open_context_through(tcti)?),
             derived: None,
         })
     }
 }
 
-impl Drop for DaExemptKeyTpm {
+impl<'a> DaExemptKeyTpm<'a> {
+    pub(crate) fn borrowed(ctx: &'a mut Context) -> Self {
+        Self {
+            ctx: KeyContext::Borrowed(ctx),
+            derived: None,
+        }
+    }
+}
+
+impl Drop for DaExemptKeyTpm<'_> {
     fn drop(&mut self) {
-        if let Some(derived) = self.derived.take() {
+        if let Some((derived, _, _)) = self.derived.take() {
             let _ = self.ctx.flush_context(derived.into());
         }
     }
 }
 
-impl storage_key::KeyTpm for DaExemptKeyTpm {
+impl storage_key::KeyTpm for DaExemptKeyTpm<'_> {
     fn name_at(&mut self, handle: u32) -> Result<Option<Vec<u8>>> {
-        // Probed first, so that a free handle logs no esys error (#601).
-        if !persistent_handle_present(&mut self.ctx, handle)? {
-            return Ok(None);
-        }
-        let persistent = PersistentTpmHandle::new(handle).map_err(tpm_err)?;
-        let object = self
-            .ctx
-            .tr_from_tpm_public(TpmHandle::Persistent(persistent))
-            .map_err(tpm_err)?;
-        let (_, name, _) = self
-            .ctx
-            .read_public(KeyHandle::from(ESYS_TR::from(object)))
-            .map_err(tpm_err)?;
-        Ok(Some(name.value().to_vec()))
+        Ok(persistent_name(&mut self.ctx, handle)?.map(|(_, name)| name))
     }
 
     fn persistent_avail(&mut self) -> Result<u32> {
@@ -1532,30 +1632,26 @@ impl storage_key::KeyTpm for DaExemptKeyTpm {
                 ctx.create_primary(Hierarchy::Owner, template, None, None, None, None)
             })
             .map_err(classify_failure)?;
-        if let Some(earlier) = self.derived.replace(primary.key_handle) {
+        let name = match self.ctx.tr_get_name(primary.key_handle.into()) {
+            Ok(name) => name.value().to_vec(),
+            Err(error) => {
+                let _ = self.ctx.flush_context(primary.key_handle.into());
+                return Err(classify_failure(error));
+            }
+        };
+        if let Some((earlier, _, _)) =
+            self.derived
+                .replace((primary.key_handle, primary.out_public, name.clone()))
+        {
             let _ = self.ctx.flush_context(earlier.into());
         }
-        let (_, name, _) = self
-            .ctx
-            .read_public(primary.key_handle)
-            .map_err(classify_failure)?;
-        Ok(name.value().to_vec())
+        Ok(name)
     }
 
     fn derives_original(&mut self, handle: u32) -> Result<Option<bool>> {
-        // Probed first, so that a free handle logs no esys error (#601).
-        if !persistent_handle_present(&mut self.ctx, handle)? {
+        let Some((_, public, _)) = read_persistent_public(&mut self.ctx, handle)? else {
             return Ok(None);
-        }
-        let persistent = PersistentTpmHandle::new(handle).map_err(tpm_err)?;
-        let object = self
-            .ctx
-            .tr_from_tpm_public(TpmHandle::Persistent(persistent))
-            .map_err(tpm_err)?;
-        let (public, _, _) = self
-            .ctx
-            .read_public(KeyHandle::from(ESYS_TR::from(object)))
-            .map_err(tpm_err)?;
+        };
         if !is_irlume_srk(&public)? {
             return Ok(None);
         }
@@ -1576,59 +1672,35 @@ impl storage_key::KeyTpm for DaExemptKeyTpm {
     }
 
     fn evict(&mut self, handle: u32, name: &[u8]) -> Result<bool> {
-        // Probed first, so that a free handle logs no esys error (#601).
-        if !persistent_handle_present(&mut self.ctx, handle)? {
+        let Some((object, found)) = persistent_name(&mut self.ctx, handle)? else {
+            return Ok(false);
+        };
+        // The name is checked again just before the eviction, so a key another
+        // stack put at the handle since the proof is never evicted.
+        if found.as_slice() != name {
             return Ok(false);
         }
         let persistent = PersistentTpmHandle::new(handle).map_err(tpm_err)?;
-        let object = self
-            .ctx
-            .tr_from_tpm_public(TpmHandle::Persistent(persistent))
-            .map_err(tpm_err)?;
-        let (_, found, _) = self
-            .ctx
-            .read_public(KeyHandle::from(ESYS_TR::from(object)))
-            .map_err(tpm_err)?;
-        // The name is read again just before the eviction, so a key another
-        // stack put at the handle since the proof is never evicted.
-        if found.value() != name {
-            return Ok(false);
-        }
         self.ctx
             .execute_with_nullauth_session(|ctx| {
-                ctx.evict_control(
-                    Provision::Owner,
-                    ObjectHandle::from(ESYS_TR::from(object)),
-                    Persistent::Persistent(persistent),
-                )
+                ctx.evict_control(Provision::Owner, object, Persistent::Persistent(persistent))
             })
             .map_err(tpm_err)?;
         Ok(true)
     }
 
     fn is_weak(&mut self, handle: u32) -> Result<bool> {
-        // Probed first, so that a free handle logs no esys error (#601).
-        if !persistent_handle_present(&mut self.ctx, handle)? {
+        let Some((_, public, name)) = read_persistent_public(&mut self.ctx, handle)? else {
             return Ok(false);
-        }
-        let persistent = PersistentTpmHandle::new(handle).map_err(tpm_err)?;
-        let object = self
-            .ctx
-            .tr_from_tpm_public(TpmHandle::Persistent(persistent))
-            .map_err(tpm_err)?;
-        let (public, name, _) = self
-            .ctx
-            .read_public(KeyHandle::from(ESYS_TR::from(object)))
-            .map_err(tpm_err)?;
-        Ok(weak_key(&public, name.value()))
+        };
+        Ok(weak_key(&public, &name))
     }
 
     fn derived_is_weak(&mut self) -> Result<bool> {
-        let Some(derived) = self.derived else {
+        let Some((_, public, name)) = &self.derived else {
             return Err(Error::Tpm("no derived key to check".into()));
         };
-        let (public, name, _) = self.ctx.read_public(derived).map_err(tpm_err)?;
-        Ok(weak_key(&public, name.value()))
+        Ok(weak_key(public, name))
     }
 
     fn firmware(&mut self) -> Result<[u32; 2]> {
@@ -1641,6 +1713,10 @@ impl storage_key::KeyTpm for DaExemptKeyTpm {
             .get_tpm_property(PropertyTag::FirmwareVersion2)
             .map_err(tpm_err)?;
         Ok([first.unwrap_or(0), second.unwrap_or(0)])
+    }
+
+    fn has_da_exempt_shape(&mut self, handle: u32, name: &[u8]) -> Result<bool> {
+        Ok(da_exempt_key_at(&mut self.ctx, handle, name, true)?.is_some())
     }
 
     fn holds_da_exempt_key(&mut self, handle: u32, name: &[u8]) -> Result<bool> {
@@ -1667,7 +1743,7 @@ impl storage_key::KeyTpm for DaExemptKeyTpm {
     }
 
     fn persist(&mut self, handle: u32) -> std::result::Result<(), storage_key::Failure> {
-        let Some(derived) = self.derived else {
+        let Some((derived, _, _)) = self.derived else {
             return Err(other_failure("no derived key to persist"));
         };
         let persistent = PersistentTpmHandle::new(handle).map_err(other_failure)?;
@@ -1739,22 +1815,67 @@ fn other_failure(detail: impl std::fmt::Display) -> storage_key::Failure {
     }
 }
 
-/// Whether a persistent object is at `handle`. GetCapability lists handles
-/// from the one asked for, so a one-handle query from `handle` answers it
-/// without paging.
-fn persistent_handle_present(ctx: &mut Context, handle: u32) -> Result<bool> {
+/// Whether `wanted` (a persistent handle or NV index) exists on this TPM.
+/// `GetCapability(Handles, u32::from(wanted), 1)` starts at `wanted`, so a
+/// single-handle query answers without pagination or ESYS missing-handle
+/// error logs (#601).
+fn handle_present(ctx: &mut Context, wanted: TpmHandle) -> Result<bool> {
+    let raw = u32::from(wanted);
     let (data, _more) = ctx
-        .get_capability(CapabilityType::Handles, handle, 1)
+        .get_capability(CapabilityType::Handles, raw, 1)
         .map_err(tpm_err)?;
     let CapabilityData::Handles(list) = data else {
         return Err(Error::Tpm(
             "TPM returned a non-handle capability for a handle query".into(),
         ));
     };
-    Ok(list
-        .into_inner()
-        .into_iter()
-        .any(|listed| u32::from(listed) == handle))
+    Ok(list.into_inner().contains(&wanted))
+}
+
+/// Whether a persistent object is at `handle`. Returns `false` for handles
+/// outside the persistent range without logging an ESYS error.
+fn persistent_handle_present(ctx: &mut Context, handle: u32) -> Result<bool> {
+    let Ok(persistent) = PersistentTpmHandle::new(handle) else {
+        return Ok(false);
+    };
+    handle_present(ctx, TpmHandle::Persistent(persistent))
+}
+
+/// Resolve a persistent handle and return its local ESYS object handle and
+/// cached TPM Name via `tr_get_name`, avoiding an extra `TPM2_ReadPublic`.
+/// Probes with [`handle_present`] first so a free handle logs no ESYS error
+/// (#601).
+fn persistent_name(ctx: &mut Context, handle: u32) -> Result<Option<(ObjectHandle, Vec<u8>)>> {
+    let Ok(persistent) = PersistentTpmHandle::new(handle) else {
+        return Ok(None);
+    };
+    let wanted = TpmHandle::Persistent(persistent);
+    if !handle_present(ctx, wanted)? {
+        return Ok(None);
+    }
+    let object = ctx.tr_from_tpm_public(wanted).map_err(tpm_err)?;
+    let name = ctx.tr_get_name(object).map_err(tpm_err)?;
+    Ok(Some((object, name.value().to_vec())))
+}
+
+/// Resolve a persistent handle and read its public area and TPM Name.
+/// Probes with [`handle_present`] first so a free handle logs no ESYS error
+/// (#601).
+fn read_persistent_public(
+    ctx: &mut Context,
+    handle: u32,
+) -> Result<Option<(KeyHandle, Public, Vec<u8>)>> {
+    let Ok(persistent) = PersistentTpmHandle::new(handle) else {
+        return Ok(None);
+    };
+    let wanted = TpmHandle::Persistent(persistent);
+    if !handle_present(ctx, wanted)? {
+        return Ok(None);
+    }
+    let object = ctx.tr_from_tpm_public(wanted).map_err(tpm_err)?;
+    let key = KeyHandle::from(ESYS_TR::from(object));
+    let (public, name, _) = ctx.read_public(key).map_err(tpm_err)?;
+    Ok(Some((key, public, name.value().to_vec())))
 }
 
 /// Outcome of an uninstall-time attempt to evict the persisted SRK.
@@ -1778,7 +1899,21 @@ fn rsa_modulus(public: &Public) -> Option<&[u8]> {
     }
 }
 
-/// Evict irlume's persisted SRK from its owner-hierarchy persistent handle.
+/// Test helper wrapping [`evict_persistent_srk_through`] with `IRLUME_TCTI`
+/// and `IRLUME_SRK_HANDLE` from the current environment.
+#[cfg(test)]
+pub(crate) fn evict_persistent_srk() -> Result<SrkEviction> {
+    evict_persistent_srk_through(
+        std::env::var("IRLUME_TCTI").ok().as_deref(),
+        persistent_srk_raw(),
+    )
+}
+
+/// Evict irlume's persisted SRK from its owner-hierarchy persistent handle
+/// `handle` through the TPM transport `tcti` (a value `IRLUME_TCTI` could
+/// hold, or the default transports for `None`), as irlumed's own settings
+/// name them: uninstall reads them from irlumed's unit, since its own process
+/// need not carry them (#1088).
 ///
 /// The uninstall path calls this only after every sealed envelope on the host
 /// is provably gone, because envelopes are children of this key: evicting
@@ -1788,47 +1923,29 @@ fn rsa_modulus(public: &Public) -> Option<&[u8]> {
 /// selection (`is_irlume_srk`: attributes + empty policy + RSA-2048) also
 /// matches another stack's plain RSA-2048 primary, which is acceptable when
 /// choosing a parent to USE but not when destroying a key. `create_primary`
-/// over our SRK template is deterministic on a given
-/// TPM, so our persisted SRK's modulus equals a fresh derivation bit-for-bit;
-/// the eviction compares those moduli. The cost is one extra primary
-/// derivation (seconds; the same one-time cost first use pays), acceptable at
-/// uninstall time. A key at our handle with any other modulus is never
-/// touched, and a missing handle is a success (the clean state), not an error.
+/// over our SRK template is deterministic on a given TPM, so our persisted
+/// SRK's modulus equals a fresh derivation bit-for-bit; the eviction compares
+/// those moduli. The cost is one extra primary derivation (seconds; the same
+/// one-time cost first use pays), acceptable at uninstall time. A key at our
+/// handle with any other modulus is never touched, and a missing handle is a
+/// success (the clean state), not an error.
 ///
 /// # Errors
 ///
-/// `Error::Tpm` when the TPM cannot be opened, its capabilities or public
-/// areas cannot be read, the comparison primary cannot be derived, or the
-/// eviction command itself is refused; callers treat this as a non-fatal
-/// orphan (the key is harmless without irlume's data).
-pub fn evict_persistent_srk() -> Result<SrkEviction> {
-    evict_persistent_srk_through(
-        std::env::var("IRLUME_TCTI").ok().as_deref(),
-        persistent_srk_raw(),
-    )
-}
-
-/// [`evict_persistent_srk`] through the TPM transport `tcti` (a value
-/// `IRLUME_TCTI` could hold, or the default transports for `None`) and at
-/// `handle`, as irlumed's own settings name them: uninstall reads them from
-/// irlumed's unit, since its own process need not carry them (#1088).
-///
-/// # Errors
-///
-/// As [`evict_persistent_srk`], and when `handle` is not a persistent handle.
+/// `Error::Tpm` when `handle` is not a persistent handle, the TPM cannot be
+/// opened, its capabilities or public areas cannot be read, the comparison
+/// primary cannot be derived, or the eviction command itself is refused;
+/// callers treat this as a non-fatal orphan (the key is harmless without
+/// irlume's data).
 pub fn evict_persistent_srk_through(tcti: Option<&str>, handle: u32) -> Result<SrkEviction> {
     let mut ctx = open_context_through(tcti)?;
     let persistent = PersistentTpmHandle::new(handle).map_err(tpm_err)?;
-    let wanted = TpmHandle::Persistent(persistent);
-    if !tpm_handle_exists(&mut ctx, TPM2_HR_PERSISTENT, wanted)? {
-        return Ok(SrkEviction::Absent);
-    }
-    let object = ctx.tr_from_tpm_public(wanted).map_err(tpm_err)?;
-    let key_handle = KeyHandle::from(ESYS_TR::from(object));
     // A read failure is a transport error, not evidence about identity (the
     // #757 review caught every-error-is-foreign): propagate it, so the
     // uninstall reports a failed check instead of a preserved foreign key.
-    let (persisted_public, _, _) = ctx.read_public(key_handle).map_err(tpm_err)?;
+    let Some((key_handle, persisted_public, _)) = read_persistent_public(&mut ctx, handle)? else {
+        return Ok(SrkEviction::Absent);
+    };
     if !derives_from_srk_template(&mut ctx, &persisted_public)? {
         // A persistent object is never flushed (the load path's rule); the
         // ESYS reference goes away with the context.
@@ -1847,16 +1964,26 @@ pub fn evict_persistent_srk_through(tcti: Option<&str>, handle: u32) -> Result<S
     Ok(SrkEviction::Evicted)
 }
 
+/// Test helper wrapping [`evict_da_exempt_srks_through`] with `IRLUME_TCTI`
+/// from the current environment.
+#[cfg(test)]
+pub(crate) fn evict_da_exempt_srks() -> Result<Vec<u32>> {
+    evict_da_exempt_srks_through(std::env::var("IRLUME_TCTI").ok().as_deref())
+}
+
 /// Evict irlume's DA-exempt storage key (ADR-0034 §3, the template
 /// `da_exempt_srk_template` builds) from every owner persistent handle that
-/// holds it, and return those handles; none is a success.
+/// holds it, through the TPM transport `tcti` as
+/// [`evict_persistent_srk_through`] takes it (#1088), and return those
+/// handles; none is a success.
 ///
 /// The key's handle is recorded in irlume's state directory, which uninstall
 /// wipes first, so the handles are scanned instead. A key with the template's
 /// shape is compared with one fresh derivation of the template and evicted
-/// only when its modulus is the same, the rule of [`evict_persistent_srk`];
-/// the label in the template's `unique` keeps another stack's TCG storage key
-/// from matching. The derivation runs only when some key has that shape.
+/// only when its modulus is the same, the rule of
+/// [`evict_persistent_srk_through`]; the label in the template's `unique`
+/// keeps another stack's TCG storage key from matching. The derivation runs
+/// only when some key has that shape.
 ///
 /// # Errors
 ///
@@ -1864,16 +1991,6 @@ pub fn evict_persistent_srk_through(tcti: Option<&str>, handle: u32) -> Result<S
 /// be read, the comparison key cannot be derived, or an eviction is refused.
 /// Handles evicted before the error are not reported; a later call finds the
 /// rest.
-pub fn evict_da_exempt_srks() -> Result<Vec<u32>> {
-    evict_da_exempt_srks_through(std::env::var("IRLUME_TCTI").ok().as_deref())
-}
-
-/// [`evict_da_exempt_srks`] through the TPM transport `tcti`, as
-/// [`evict_persistent_srk_through`] takes it (#1088).
-///
-/// # Errors
-///
-/// As [`evict_da_exempt_srks`].
 pub fn evict_da_exempt_srks_through(tcti: Option<&str>) -> Result<Vec<u32>> {
     let mut ctx = open_context_through(tcti)?;
     let template = da_exempt_srk_template()?;
@@ -1888,7 +2005,7 @@ pub fn evict_da_exempt_srks_through(tcti: Option<&str>) -> Result<Vec<u32>> {
             .tr_from_tpm_public(TpmHandle::Persistent(persistent))
             .map_err(tpm_err)?;
         let key_handle = KeyHandle::from(ESYS_TR::from(object));
-        // As in `evict_persistent_srk`, a read failure is not evidence.
+        // As in `evict_persistent_srk_through`, a read failure is not evidence.
         let (public, _, _) = ctx.read_public(key_handle).map_err(tpm_err)?;
         if !has_template_shape(&public, &template) {
             continue;
@@ -1962,7 +2079,7 @@ fn next_handle_page(more: bool, from: u32, page: &[u32]) -> Result<Option<u32>> 
 /// persistent handle (clevis / systemd-cryptenroll keys carry a non-empty
 /// authPolicy, and may be ECC), so it fails the comparison and we fall back to
 /// a transient SRK. A match is enough to use the key as a parent, not to
-/// destroy it ([`evict_persistent_srk`] derives the key to compare).
+/// destroy it ([`evict_persistent_srk_through`] derives the key to compare).
 fn is_irlume_srk(public: &Public) -> Result<bool> {
     Ok(has_template_shape(public, &srk_template()?))
 }
@@ -2036,7 +2153,7 @@ fn load_or_create_srk(ctx: &mut Context, mode: SrkMode) -> Result<(KeyHandle, bo
     // missing handle is the EXPECTED state on a fresh install's first enroll.
     // Ask GetCapability first, so the expected miss never prints as an error;
     // the probe below then only runs against a handle that is really there.
-    if tpm_handle_exists(ctx, TPM2_HR_PERSISTENT, wanted)? {
+    if handle_present(ctx, wanted)? {
         if let Ok(object) = ctx.tr_from_tpm_public(wanted) {
             let key_handle = KeyHandle::from(ESYS_TR::from(object));
             let is_ours = match ctx.read_public(key_handle) {
@@ -2212,7 +2329,7 @@ fn with_envelope_parent<T>(
     let Some(parent) = &env.parent else {
         return with_srk_mode(ctx, mode, body);
     };
-    let name = storage_key::unhex(&parent.name)
+    let name = irlume_common::decode_hex(&parent.name)
         .ok_or_else(|| Error::Protocol("the envelope's storage key name is not hex".into()))?;
     // The handle is a hint and the name decides (ADR-0034 §3.3). irlumed
     // records the key with this name, as its DA-exempt key or as a weak key a
@@ -2228,7 +2345,7 @@ fn with_envelope_parent<T>(
     let mut handles: Vec<u32> = recorded
         .into_iter()
         .chain(superseded)
-        .filter(|(_, hex)| storage_key::unhex(hex).as_deref() == Some(name.as_slice()))
+        .filter(|(_, hex)| irlume_common::decode_hex(hex).as_deref() == Some(name.as_slice()))
         .map(|(handle, _)| handle)
         .collect();
     handles.push(parent.handle);
@@ -2251,28 +2368,36 @@ fn with_envelope_parent<T>(
 
 /// The persistent key at `handle` when its TPM name is `name` and, with
 /// `check_shape`, it has the DA-exempt template's shape; `None` otherwise.
-/// The handle is probed first, so that a free one logs no esys error (#601).
-/// A persistent object is never flushed.
+/// When `check_shape` is false, checks the cached name via `tr_get_name`
+/// without an extra `TPM2_ReadPublic` round-trip. The handle is probed first,
+/// so that a free one logs no esys error (#601). A persistent object is never
+/// flushed.
 fn da_exempt_key_at(
     ctx: &mut Context,
     handle: u32,
     name: &[u8],
     check_shape: bool,
 ) -> Result<Option<KeyHandle>> {
-    if !OWNER_PERSISTENT.contains(&handle) || !persistent_handle_present(ctx, handle)? {
+    if !OWNER_PERSISTENT.contains(&handle) {
         return Ok(None);
     }
-    let persistent = PersistentTpmHandle::new(handle).map_err(tpm_err)?;
-    let object = ctx
-        .tr_from_tpm_public(TpmHandle::Persistent(persistent))
-        .map_err(tpm_err)?;
-    let key = KeyHandle::from(ESYS_TR::from(object));
-    let (public, found, _) = ctx.read_public(key).map_err(tpm_err)?;
-    if found.value() != name
-        || (check_shape && !has_template_shape(&public, &da_exempt_srk_template()?))
-    {
-        return Ok(None);
-    }
+    let (object, key) = if check_shape {
+        let Some((key, public, found)) = read_persistent_public(ctx, handle)? else {
+            return Ok(None);
+        };
+        if found.as_slice() != name || !has_template_shape(&public, &da_exempt_srk_template()?) {
+            return Ok(None);
+        }
+        (ObjectHandle::from(ESYS_TR::from(key)), key)
+    } else {
+        let Some((object, found)) = persistent_name(ctx, handle)? else {
+            return Ok(None);
+        };
+        if found.as_slice() != name {
+            return Ok(None);
+        }
+        (object, KeyHandle::from(ESYS_TR::from(object)))
+    };
     // The key's authValue is empty; tell ESYS so, as for the original key.
     ctx.tr_set_auth(object, Auth::default()).map_err(tpm_err)?;
     Ok(Some(key))
@@ -2458,8 +2583,7 @@ fn stronger_tier_than(
 ///     is provisioned ([`pcrlock_for_sealing`]), a `PolicyAuthorizeNV`
 ///     against its NV index.
 ///     `make-policy` re-predicts the index across firmware / Secure Boot
-///     updates, so those don't require a reseal either. Explicit sealing at
-///     this tier is also available via [`seal_with_pcrlock`].
+///     updates, so those don't require a reseal either.
 ///   * Tier 3: otherwise a literal `PolicyPCR` over the configured PCRs
 ///     ([`policy_pcrs`], default PCR 7). If those PCRs move (dbx/Secure Boot
 ///     update) the envelope stops unsealing and the user re-runs `keyring arm`.
@@ -2474,18 +2598,13 @@ fn stronger_tier_than(
 /// the higher one genuinely does not unseal on this machine.
 #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
 pub fn seal(secret: &[u8]) -> Result<SealedEnvelope> {
-    if let Some(nv_index) = pcrlock_for_sealing() {
+    if let Some((nv_index, plock)) = read_pcrlock_for_sealing() {
         // A pcrlock seal can SUCCEED yet be un-unsealable on this boot (e.g.
         // the policy predicts a PCR this OS never extends, so the super-PCR
         // replay fails): the "sealed but unusable" trap. Only trust it after
         // a round-trip; otherwise fall back to the literal PCR seal, which is
         // bound to values read from this TPM.
-        match seal_pcrlock(secret, nv_index) {
-            // The prediction is read again to seal, so a policy rewritten in
-            // between is checked on the envelope it produced as well.
-            Ok(env) if !crate::envelope::binds_firmware_state(&env.pcrs) => eprintln!(
-                "irlume: the pcrlock policy covers no firmware-measured PCR; using the literal PCR seal"
-            ),
+        match seal_pcrlock(secret, nv_index, &plock) {
             Ok(env) => match unseal(&env) {
                 Ok(rt) if rt.as_slice() == secret => return Ok(env),
                 Ok(_) => eprintln!(
@@ -2866,43 +2985,56 @@ fn unseal_authorized(
                 .map_err(retryable_tpm_err)?;
             let approved = ctx.policy_get_digest(policy_session).map_err(tpm_err)?;
 
-            // 2. Find a signature for exactly this PCR set + policy digest.
+            // 2. Find candidate signatures for exactly this PCR set + policy digest.
             let sigs = crate::pcrsig::load_signatures(crate::pcrsig::DEFAULT_BANK)?;
-            let sig = crate::pcrsig::find_for_policy(&sigs, &env.pcrs, approved.value())
-                .ok_or_else(|| {
-                    Error::Policy(
-                        "no signed PCR policy matches the current boot state \
-                         (kernel/UKI not yet enrolled; re-sign required)"
-                            .into(),
-                    )
-                })?;
+            let candidates: Vec<_> =
+                crate::pcrsig::all_for_policy(&sigs, &env.pcrs, approved.value()).collect();
+            if candidates.is_empty() {
+                return Err(Error::Policy(
+                    "no signed PCR policy matches the current boot state \
+                     (kernel/UKI not yet enrolled; re-sign required)"
+                        .into(),
+                ));
+            }
 
-            // 3. Verify the signature over aHash = H(approvedPolicy ‖ ref)
-            //    under the public key, yielding a verification ticket. The key
-            //    is flushed as soon as the ticket exists, BEFORE the sealed
-            //    object is loaded: the ticket and the key's Name are all
-            //    PolicyAuthorize needs, so the conversation never holds more
-            //    than one transient object at a time. On the raw device that
-            //    leaves a minimum chip (three transient slots) two free slots
-            //    for concurrent resource-manager clients (ADR-0026).
+            // 3. Verify a candidate signature over aHash = H(approvedPolicy ‖ ref)
+            //    under the envelope's public key, yielding a verification ticket.
+            //    When multiple signatures exist for the same (pcrs, pol) (e.g.
+            //    dual-signed during key rotation), try each candidate until one
+            //    verifies. The key is flushed as soon as the ticket exists,
+            //    BEFORE the sealed object is loaded: the ticket and the key's
+            //    Name are all PolicyAuthorize needs, so the conversation never
+            //    holds more than one transient object at a time. On the raw
+            //    device that leaves a minimum chip (three transient slots) two
+            //    free slots for concurrent resource-manager clients (ADR-0026).
             let key_handle = load_external_pubkey(ctx, pubkey_pem)?;
             let verified: Result<(
                 tss_esapi::structures::Name,
                 tss_esapi::structures::VerifiedTicket,
             )> = (|| {
                 let key_name = ctx.tr_get_name(key_handle.into()).map_err(tpm_err)?;
-                let a_hash = a_hash(approved.value(), policy_ref)?;
-                let signature = Signature::RsaSsa(
-                    RsaSignature::create(
-                        HashingAlgorithm::Sha256,
-                        PublicKeyRsa::try_from(sig.sig.clone()).map_err(tpm_err)?,
+                let digest = a_hash(approved.value(), policy_ref)?;
+                let mut last_err = None;
+                for sig in candidates {
+                    let signature = match PublicKeyRsa::try_from(sig.sig.clone())
+                        .and_then(|rsa_sig| RsaSignature::create(HashingAlgorithm::Sha256, rsa_sig))
+                    {
+                        Ok(rsa_sig) => Signature::RsaSsa(rsa_sig),
+                        Err(e) => {
+                            last_err = Some(tpm_err(e));
+                            continue;
+                        }
+                    };
+                    match ctx.verify_signature(key_handle, digest.clone(), signature) {
+                        Ok(ticket) => return Ok((key_name, ticket)),
+                        Err(e) => last_err = Some(tpm_err(e)),
+                    }
+                }
+                Err(last_err.unwrap_or_else(|| {
+                    Error::Policy(
+                        "no candidate PCR signature verified against the envelope key".into(),
                     )
-                    .map_err(tpm_err)?,
-                );
-                let ticket = ctx
-                    .verify_signature(key_handle, a_hash, signature)
-                    .map_err(tpm_err)?;
-                Ok((key_name, ticket))
+                }))
             })();
             let _ = ctx.flush_context(key_handle.into());
             let (key_name, ticket) = verified?;
@@ -2951,12 +3083,10 @@ fn load_external_pubkey(ctx: &mut Context, pubkey_pem: &str) -> Result<KeyHandle
 
 /// Parse a SubjectPublicKeyInfo PEM into the RSA modulus and exponent.
 ///
-/// Pure and unit-tested against a real key fixture. This deliberately parses
-/// only the public SPKI/PKCS#1 structure: the systemd PCR-signing key is
-/// public data, no RSA operation of any kind runs here, and the TPM performs
-/// every verification. It needs the der/spki parsers only, not the rsa crate
-/// (which irlume uses outside its tests for public-key operations only, in
-/// `ek_cert` and `tpm_credential`).
+/// Pure and unit-tested against a real key fixture. Strictly validates the
+/// public SPKI/PKCS#1 structure via `der`/`spki` before either loading the key
+/// into the TPM (`rsa_pem_to_public`) or constructing a public verification key
+/// for policy diagnosis (`authorized_rsa_key`).
 fn rsa_spki_parts(pubkey_pem: &str) -> Result<(Vec<u8>, u32)> {
     use der::asn1::ObjectIdentifier;
     use der::asn1::UintRef;
@@ -3088,20 +3218,187 @@ fn a_hash(approved_policy: &[u8], policy_ref: &[u8]) -> Result<Digest> {
     Digest::try_from(h.finalize().to_vec()).map_err(tpm_err)
 }
 
+/// Build an RSA public verification key from an envelope's `pubkey_pem` with
+/// the same SPKI validation and key-size bounds as [`rsa_pem_to_public`].
+fn authorized_rsa_key(pubkey_pem: &str) -> Result<rsa::PublicKey> {
+    let (modulus, exponent) = rsa_spki_parts(pubkey_pem)?;
+    match modulus.len() * 8 {
+        2048 | 3072 | 4096 => {}
+        other => {
+            return Err(Error::Policy(format!(
+                "unsupported PCR key size: {other} bits"
+            )));
+        }
+    }
+    rsa::PublicKey::new_with_size_limits(
+        rsa::BoxedUint::from_be_slice_vartime(&modulus),
+        rsa::BoxedUint::from(u64::from(exponent)),
+        2048..=4096,
+    )
+    .map_err(|_| Error::Policy("PCR public key has an unusable RSA modulus or exponent".into()))
+}
+
+/// Verify an RSASSA-PKCS1-v1_5 / SHA-256 signature over `a_hash` under `key`
+/// (matching `TPM2_VerifySignature` with `TPM_ALG_RSASSA` + `TPM_ALG_SHA256`).
+fn verify_authorized_signature(key: &rsa::PublicKey, digest: &Digest, sig: &[u8]) -> bool {
+    key.verify(rsa::Pkcs1v15Sign::new::<Sha256>(), digest.value(), sig)
+        .is_ok()
+}
+
 // ---------------------------------------------------------------------------
-// Tier 2: systemd-pcrlock PolicyAuthorizeNV (GRUB2 + Secure Boot/dbx). Binds the
-// object to a pcrlock NV index that holds the currently-valid PCR policy; the
-// admin re-runs `systemd-pcrlock make-policy` to re-predict it across firmware
-// updates. See [`crate::tpm_pcrlock`] for the verified seal/unseal spec this
-// implements. The seal side is a trial-session `PolicyAuthorizeNV` over the NV
-// index; the unseal side replays systemd's "super PCR" policy (one PolicyPCR
-// over the single-value PCRs, then PolicyPCR+PolicyOR per multi-value PCR) into
-// a live policy session before the PolicyAuthorizeNV, exactly reproducing the
-// digest `make-policy` stored in the index.
+// Tier 2: systemd-pcrlock PolicyAuthorizeNV (GRUB2 + Secure Boot/dbx).
+//
+// `systemd-pcrlock make-policy` predicts acceptable PCR states from the TPM
+// event log and writes the resulting "super PCR" policy digest (marshalled
+// TPMT_HA: 2-byte alg id + SHA-256 digest) into a TPM NV index recorded in
+// `/var/lib/systemd/pcrlock.json`. The seal/unseal scheme follows systemd's
+// `src/shared/tpm2-util.c` and `src/pcrlock/pcrlock.c` (LGPL-2.1-or-later):
+//   * Seal: compute authPolicy via a trial `PolicyAuthorizeNV` over the
+//     written NV index (whose Name includes TPMA_NV_WRITTEN), then create
+//     the policy-only sealed object under the SRK.
+//   * Unseal: start a live Policy session, replay one `PolicyPCR` over all
+//     single-value PCRs, then for each multi-value PCR (ascending) run live
+//     `PolicyPCR` followed by `PolicyOR` (flat for <= 8 branches, or
+//     systemd's balanced 8-way nested `PolicyOR` tree up to 5 levels for > 8
+//     branches), then owner-auth `PolicyAuthorizeNV`, then `Unseal`.
+// Re-running `make-policy` after firmware/dbx updates rewrites the NV index
+// without resealing the object. `Context::policy_authorize_nv` is supplied by
+// the pinned `tss-esapi` fork in `[patch.crates-io]`.
 // ---------------------------------------------------------------------------
 
 /// systemd's pcrlock prediction, read from `/var/lib/systemd/pcrlock.json`.
 const PCRLOCK_JSON: &str = "/var/lib/systemd/pcrlock.json";
+
+/// Maximum digests accepted by a single `TPM2_PolicyOR` command
+/// (`TPM2_POLICY_OR_MAX_BRANCHES` in systemd).
+const POLICY_OR_MAX_BRANCHES: usize = 8;
+
+/// Maximum nesting levels for a balanced `PolicyOR` tree
+/// (`TPM2_POLICY_OR_MAX_DEPTH` in systemd; 8^5 = 32,768 alternatives per PCR).
+const POLICY_OR_MAX_DEPTH: usize = 5;
+
+/// Number of `PolicyOR` groups needed to fold `n` nodes up one tree level.
+fn policy_or_n_groups(n: usize) -> usize {
+    n.div_ceil(POLICY_OR_MAX_BRANCHES)
+}
+
+/// Number of nested `PolicyOR` levels needed to fold `n` branches to one root.
+fn policy_or_depth(mut n: usize) -> usize {
+    let mut depth = 0;
+    while n > 1 {
+        n = policy_or_n_groups(n);
+        depth += 1;
+    }
+    depth
+}
+
+/// Whether `n` alternative branches fit within [`POLICY_OR_MAX_DEPTH`] levels.
+fn policy_or_branches_supported(n: usize) -> bool {
+    n > 0 && policy_or_depth(n) <= POLICY_OR_MAX_DEPTH
+}
+
+/// Evenly distribute `level` across `policy_or_n_groups(level.len())` groups,
+/// matching systemd's `tpm2_policy_or_tree_group_slice` so the first `n % g`
+/// groups take one extra element and no single-branch OR occurs.
+fn policy_or_group_slice<T>(level: &[T], group: usize) -> &[T] {
+    let n = level.len();
+    let g = policy_or_n_groups(n);
+    let base = n / g;
+    let rem = n % g;
+    let size = base + usize::from(group < rem);
+    let start = if group < rem {
+        group * (base + 1)
+    } else {
+        rem * (base + 1) + (group - rem) * base
+    };
+    &level[start..start + size]
+}
+
+/// Inverse of [`policy_or_group_slice`]: which group in a level of `n` nodes
+/// contains `index` (matches systemd's `tpm2_policy_or_tree_group_of`).
+fn policy_or_group_of(n: usize, index: usize) -> usize {
+    let g = policy_or_n_groups(n);
+    let base = n / g;
+    let rem = n % g;
+    let first_big = rem * (base + 1);
+    if index < first_big {
+        index / (base + 1)
+    } else {
+        rem + (index - first_big) / base
+    }
+}
+
+/// Materialized balanced 8-way `PolicyOR` tree: `levels[0]` holds the leaves,
+/// each subsequent level holds the flat `PolicyOR` digest of each group below,
+/// and the final level holds the single root digest.
+#[derive(Clone)]
+struct PolicyOrTree {
+    levels: Vec<Vec<Digest>>,
+}
+
+impl PolicyOrTree {
+    fn build(branches: Vec<Digest>) -> Result<Self> {
+        let n = branches.len();
+        if n == 0 {
+            return Err(Error::Policy(
+                "PolicyOR requires at least one branch".into(),
+            ));
+        }
+        if !policy_or_branches_supported(n) {
+            return Err(Error::Policy(format!(
+                "PolicyOR over {n} branches exceeds the {POLICY_OR_MAX_DEPTH}-level limit"
+            )));
+        }
+        if n <= POLICY_OR_MAX_BRANCHES {
+            let root = policy_or_digest(&branches)?;
+            return Ok(Self {
+                levels: vec![branches, vec![root]],
+            });
+        }
+        let depth = policy_or_depth(n);
+        let mut levels = Vec::with_capacity(depth + 1);
+        levels.push(branches);
+        for _ in 0..depth {
+            let prev = levels
+                .last()
+                .ok_or_else(|| Error::Policy("empty PolicyOR tree".into()))?;
+            let n_groups = policy_or_n_groups(prev.len());
+            let mut next = Vec::with_capacity(n_groups);
+            for g in 0..n_groups {
+                next.push(policy_or_digest(policy_or_group_slice(prev, g))?);
+            }
+            levels.push(next);
+        }
+        Ok(Self { levels })
+    }
+
+    fn leaves(&self) -> &[Digest] {
+        &self.levels[0]
+    }
+
+    fn root(&self) -> &Digest {
+        &self.levels[self.levels.len() - 1][0]
+    }
+}
+
+#[cfg(test)]
+fn policy_or_tree_digest(branches: &[Digest]) -> Result<Digest> {
+    if branches.is_empty() {
+        return Err(Error::Policy(
+            "PolicyOR requires at least one branch".into(),
+        ));
+    }
+    if !policy_or_branches_supported(branches.len()) {
+        return Err(Error::Policy(format!(
+            "PolicyOR over {} branches exceeds the {POLICY_OR_MAX_DEPTH}-level limit",
+            branches.len()
+        )));
+    }
+    if branches.len() <= POLICY_OR_MAX_BRANCHES {
+        return policy_or_digest(branches);
+    }
+    Ok(PolicyOrTree::build(branches.to_vec())?.root().clone())
+}
 
 #[derive(serde::Deserialize)]
 struct PcrlockJson {
@@ -3135,12 +3432,12 @@ impl PcrlockJson {
         NvIndexTpmHandle::new(nv_index).ok()?;
         // Validate every entry before calling an OS-only policy weak. The
         // parser checks the bank and nonempty mask; hex32 is also used by the
-        // real policy replay. Duplicates and unsupported PCRs/OR fanout cannot
+        // real policy replay. Duplicates and unsupported PCRs/OR depth cannot
         // describe a usable systemd super-PCR policy.
         let mut seen = [false; 24];
         for entry in &self.pcr_values {
             let selected = seen.get_mut(entry.pcr as usize)?;
-            if *selected || entry.values.len() > 8 {
+            if *selected || !policy_or_branches_supported(entry.values.len()) {
                 return None;
             }
             *selected = true;
@@ -3202,26 +3499,8 @@ fn parse_pcrlock_json(raw: &[u8], source: &str) -> Result<PcrlockJson> {
 }
 
 fn hex32(s: &str) -> Result<[u8; 32]> {
-    // Guard BEFORE the byte-indexed slice below: a multibyte UTF-8 char (with
-    // s.len() still even) or an odd length would make `s[i..i+2]` split a char
-    // boundary or run past the end and PANIC, turning a corrupt/partial
-    // pcrlock.json into a login outage instead of a clean password fallback.
-    // Same hardening as pcrsig::from_hex (a fuzzer found this class there).
-    if !s.is_ascii() {
-        return Err(Error::Policy(
-            "non-hex characters in pcrlock.json PCR value".into(),
-        ));
-    }
-    if !s.len().is_multiple_of(2) {
-        return Err(Error::Policy(
-            "odd-length hex in pcrlock.json PCR value".into(),
-        ));
-    }
-    let bytes = (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16))
-        .collect::<std::result::Result<Vec<u8>, _>>()
-        .map_err(|e| Error::Policy(format!("bad hex in pcrlock.json: {e}")))?;
+    let bytes = irlume_common::decode_hex(s)
+        .ok_or_else(|| Error::Policy("bad hex in pcrlock.json PCR value".into()))?;
     <[u8; 32]>::try_from(bytes.as_slice())
         .map_err(|_| Error::Policy("pcrlock PCR value is not 32 bytes".into()))
 }
@@ -3237,47 +3516,34 @@ fn pcr_composite_digest(values: &[[u8; 32]]) -> Result<Digest> {
     Digest::try_from(h.finalize().to_vec()).map_err(tpm_err)
 }
 
-fn nv_index_handle(ctx: &mut Context, nv_index: u32) -> Result<NvIndexHandle> {
+fn try_nv_index_handle(ctx: &mut Context, nv_index: u32) -> Result<Option<NvIndexHandle>> {
     let tpm_handle = NvIndexTpmHandle::new(nv_index).map_err(tpm_err)?;
     let wanted = TpmHandle::NvIndex(tpm_handle);
     // Same quiet-probe rationale as the SRK (#601): an undefined NV index is
     // the pcrlock-not-provisioned state, not an error worth three esys lines.
-    if !tpm_handle_exists(ctx, TPM2_HR_NV_INDEX, wanted)? {
-        return Err(Error::Tpm(format!(
-            "NV index {nv_index:#x} is not defined on this TPM (pcrlock not provisioned)"
-        )));
+    if !handle_present(ctx, wanted)? {
+        return Ok(None);
     }
     let obj: ObjectHandle = ctx.tr_from_tpm_public(wanted).map_err(tpm_err)?;
-    Ok(NvIndexHandle::from(obj))
+    Ok(Some(NvIndexHandle::from(obj)))
 }
 
-/// Whether a handle of `handle_type` (a TPM2_HT_* constant) exists, from one
-/// GetCapability call. Exists so the expected-miss paths never reach
-/// `tr_from_tpm_public`, whose library logging prints the miss as ERROR (#601).
-fn tpm_handle_exists(ctx: &mut Context, handle_type: u32, wanted: TpmHandle) -> Result<bool> {
-    let (data, _more) = ctx
-        .get_capability(CapabilityType::Handles, handle_type, 0xff)
-        .map_err(tpm_err)?;
-    let CapabilityData::Handles(list) = data else {
-        return Err(Error::Tpm(
-            "TPM returned a non-handle capability for a handle query".into(),
-        ));
-    };
-    Ok(capability_list_has(list, wanted))
-}
-
-/// Pure matching core of [`tpm_handle_exists`], testable without a TPM.
-fn capability_list_has(list: HandleList, wanted: TpmHandle) -> bool {
-    list.into_inner().contains(&wanted)
+fn nv_index_handle(ctx: &mut Context, nv_index: u32) -> Result<NvIndexHandle> {
+    try_nv_index_handle(ctx, nv_index)?.ok_or_else(|| {
+        Error::Tpm(format!(
+            "NV index {nv_index:#x} is not defined on this TPM (pcrlock not provisioned)"
+        ))
+    })
 }
 
 /// One step of a systemd super-PCR policy, replayable in a trial session to
 /// derive intermediate digests (the OR-branch digests the live session needs).
+#[cfg(test)]
 #[derive(Clone)]
 enum PolicyStep {
     /// `TPM2_PolicyPCR` over `sel` committing to the given composite `digest`.
     Pcr { sel: Vec<u32>, digest: Digest },
-    /// `TPM2_PolicyOR` over precomputed branch digests.
+    /// `TPM2_PolicyOR` over precomputed branch digests (flat or nested tree).
     Or(Vec<Digest>),
 }
 
@@ -3352,12 +3618,13 @@ fn policy_or_digest(branches: &[Digest]) -> Result<Digest> {
 /// TCG Part 3 §23.19 says PolicyGetDigest ALLOWS the TPM to precompute a
 /// policy, not that it is required, and systemd computes the same values the
 /// same way.
+#[cfg(test)]
 fn software_replay(steps: &[PolicyStep]) -> Result<Digest> {
     let mut digest = Digest::try_from(vec![0u8; 32]).map_err(tpm_err)?;
     for step in steps {
         digest = match step {
             PolicyStep::Pcr { sel, digest: pcr } => policy_pcr_digest(&digest, sel, pcr)?,
-            PolicyStep::Or(branches) => policy_or_digest(branches)?,
+            PolicyStep::Or(branches) => policy_or_tree_digest(branches)?,
         };
     }
     Ok(digest)
@@ -3390,12 +3657,16 @@ fn trial_replay(ctx: &mut Context, steps: &[PolicyStep]) -> Result<Digest> {
     })
 }
 
-fn digest_list(digests: &[Digest]) -> Result<DigestList> {
+fn raw_digest_list(digests: &[Digest]) -> tss_esapi::Result<DigestList> {
     let mut list = DigestList::new();
     for d in digests {
-        list.add(d.clone()).map_err(tpm_err)?;
+        list.add(d.clone())?;
     }
     Ok(list)
+}
+
+fn digest_list(digests: &[Digest]) -> Result<DigestList> {
+    raw_digest_list(digests).map_err(tpm_err)
 }
 
 /// A single-value PCR group plus the ordered multi-value PCRs of a super policy.
@@ -3403,22 +3674,20 @@ fn digest_list(digests: &[Digest]) -> Result<DigestList> {
 struct SuperPcr {
     /// Single-value PCRs, ascending (replayed live as one PolicyPCR at unseal).
     singles: Vec<u32>,
-    /// Multi-value PCRs, ascending: the PCR and its OR-branch policy digests.
-    multis: Vec<(u32, Vec<Digest>)>,
+    /// Multi-value PCRs, ascending: the PCR and its PolicyOR tree.
+    multis: Vec<(u32, PolicyOrTree)>,
+    /// The final super-PCR policy digest written into the pcrlock NV index.
+    #[cfg(test)]
+    root: Digest,
 }
 
-/// Reconstruct systemd's super-PCR policy structure from the prediction, deriving
-/// each multi-value PCR's OR-branch digests via trial replays of the growing
-/// prefix (mirrors `tpm2_calculate_policy_super_pcr`).
-/// Reconstruct systemd's super-PCR policy structure from the prediction.
+/// Reconstruct systemd's super-PCR policy structure from the prediction
+/// (mirrors `tpm2_calculate_policy_super_pcr`).
 ///
 /// Pure: the branch digests are hash recurrences defined by TCG Part 3 (§23.7
-/// for PolicyPCR, §23.6 for PolicyOR), so no TPM is consulted. This used to run
-/// one TRIAL SESSION per predicted branch, measured at 8.2s on a ThinkPad X13
-/// with 17 branches on a discrete TPM, which then needed a memo to survive
-/// repeat unseals and a startup warm-up so the first login did not pay it. Both
-/// of those are deleted with this change (#248); `software_digests_match_a_trial_session`
-/// pins the arithmetic against real hardware.
+/// for PolicyPCR, §23.6 for PolicyOR), so no TPM is consulted. When a PCR has
+/// more than 8 predicted values, branches are folded into systemd's balanced
+/// 8-way nested `PolicyOR` tree up to [`POLICY_OR_MAX_DEPTH`] levels.
 fn build_super_pcr(plock: &PcrlockJson) -> Result<SuperPcr> {
     let mut entries: Vec<(u32, Vec<[u8; 32]>)> = plock
         .pcr_values
@@ -3433,6 +3702,11 @@ fn build_super_pcr(plock: &PcrlockJson) -> Result<SuperPcr> {
         })
         .collect::<Result<Vec<_>>>()?;
     entries.sort_by_key(|(pcr, _)| *pcr);
+    if entries.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(Error::Policy(
+            "pcrlock policy lists the same PCR more than once".into(),
+        ));
+    }
 
     let singles: Vec<u32> = entries
         .iter()
@@ -3445,38 +3719,68 @@ fn build_super_pcr(plock: &PcrlockJson) -> Result<SuperPcr> {
         .map(|(_, v)| v[0])
         .collect();
 
-    // The growing prefix of policy steps, replayed in trial sessions to derive
-    // each multi-value PCR's branch digests from the correct intermediate state.
-    let mut prefix: Vec<PolicyStep> = Vec::new();
+    let mut running = Digest::try_from(vec![0u8; 32]).map_err(tpm_err)?;
     if !singles.is_empty() {
-        prefix.push(PolicyStep::Pcr {
-            sel: singles.clone(),
-            digest: pcr_composite_digest(&single_values)?,
-        });
+        running = policy_pcr_digest(&running, &singles, &pcr_composite_digest(&single_values)?)?;
     }
 
-    let mut multis: Vec<(u32, Vec<Digest>)> = Vec::new();
+    let mut multis: Vec<(u32, PolicyOrTree)> = Vec::new();
     for (pcr, values) in entries.iter().filter(|(_, v)| v.len() > 1) {
+        if !policy_or_branches_supported(values.len()) {
+            return Err(Error::Policy(format!(
+                "PCR {pcr} has {} predicted values, exceeding the {POLICY_OR_MAX_DEPTH}-level PolicyOR limit",
+                values.len()
+            )));
+        }
         let mut branches = Vec::with_capacity(values.len());
         for val in values {
-            let mut steps = prefix.clone();
-            steps.push(PolicyStep::Pcr {
-                sel: vec![*pcr],
-                digest: pcr_composite_digest(&[*val])?,
-            });
-            branches.push(software_replay(&steps)?);
+            let pcr_digest = pcr_composite_digest(&[*val])?;
+            branches.push(policy_pcr_digest(&running, &[*pcr], &pcr_digest)?);
         }
-        // Advance the prefix past this PCR: PolicyPCR (any branch value; the
-        // following PolicyOR collapses them to one digest) then PolicyOR.
-        prefix.push(PolicyStep::Pcr {
-            sel: vec![*pcr],
-            digest: pcr_composite_digest(&[values[0]])?,
-        });
-        prefix.push(PolicyStep::Or(branches.clone()));
-        multis.push((*pcr, branches));
+        let tree = PolicyOrTree::build(branches)?;
+        running = tree.root().clone();
+        multis.push((*pcr, tree));
     }
 
-    Ok(SuperPcr { singles, multis })
+    Ok(SuperPcr {
+        singles,
+        multis,
+        #[cfg(test)]
+        root: running,
+    })
+}
+
+enum ReplayOrError {
+    Tpm(tss_esapi::Error),
+    NoBranchMatch,
+}
+
+/// Replay one multi-value PCR's [`PolicyOrTree`] into a live policy session
+/// right after `PolicyPCR(pcr)` updated the session digest (matches systemd's
+/// `tpm2_policy_or`).
+fn replay_policy_or(
+    ctx: &mut Context,
+    policy: PolicySession,
+    tree: &PolicyOrTree,
+) -> std::result::Result<(), ReplayOrError> {
+    let leaves = tree.leaves();
+    if leaves.len() <= POLICY_OR_MAX_BRANCHES {
+        let list = raw_digest_list(leaves).map_err(ReplayOrError::Tpm)?;
+        ctx.policy_or(policy, list).map_err(ReplayOrError::Tpm)?;
+        return Ok(());
+    }
+    let current = ctx.policy_get_digest(policy).map_err(ReplayOrError::Tpm)?;
+    let Some(mut index) = leaves.iter().position(|d| d.value() == current.value()) else {
+        return Err(ReplayOrError::NoBranchMatch);
+    };
+    for level in &tree.levels[..tree.levels.len() - 1] {
+        let group = policy_or_group_of(level.len(), index);
+        let slice = policy_or_group_slice(level, group);
+        let list = raw_digest_list(slice).map_err(ReplayOrError::Tpm)?;
+        ctx.policy_or(policy, list).map_err(ReplayOrError::Tpm)?;
+        index = group;
+    }
+    Ok(())
 }
 
 /// Compute the sealed object's `authPolicy` (a `PolicyAuthorizeNV` over the NV
@@ -3493,10 +3797,10 @@ fn pcrlock_auth_policy(ctx: &mut Context, nv: NvIndexHandle) -> Result<Digest> {
     })
 }
 
-/// Seal `secret` bound to the systemd-pcrlock NV index at `nv_index`.
-fn seal_pcrlock(secret: &[u8], nv_index: u32) -> Result<SealedEnvelope> {
+/// Seal `secret` bound to the systemd-pcrlock NV index at `nv_index` using a
+/// prediction already read from `pcrlock.json`.
+fn seal_pcrlock(secret: &[u8], nv_index: u32, plock: &PcrlockJson) -> Result<SealedEnvelope> {
     let sensitive = SensitiveData::try_from(secret).map_err(tpm_err)?;
-    let plock = read_pcrlock_json()?;
     let mut pcrs: Vec<u32> = plock.pcr_values.iter().map(|e| e.pcr).collect();
     pcrs.sort_unstable();
 
@@ -3557,10 +3861,8 @@ fn unseal_pcrlock(
 
                 // Super-PCR replay against LIVE PCRs (empty digest => the TPM
                 // reads current PCRs). Single-value PCRs first as one PolicyPCR,
-                // then each multi-value PCR: live PolicyPCR + PolicyOR over the
-                // precomputed branch digests. Unseal fails here if the live PCRs
-                // don't match any predicted branch (i.e. the box booted into a
-                // state make-policy didn't authorize).
+                // then each multi-value PCR: live PolicyPCR + PolicyOR (flat or
+                // balanced nested tree) over the precomputed branch digests.
                 if !super_pcr.singles.is_empty() {
                     ctx.policy_pcr(
                         policy,
@@ -3569,11 +3871,20 @@ fn unseal_pcrlock(
                     )
                     .map_err(retryable_tpm_err)?;
                 }
-                for (pcr, branches) in &super_pcr.multis {
+                for (pcr, tree) in &super_pcr.multis {
                     ctx.policy_pcr(policy, Digest::default(), pcr_selection(&[*pcr])?)
                         .map_err(retryable_tpm_err)?;
-                    ctx.policy_or(policy, digest_list(branches)?)
-                        .map_err(retryable_tpm_err)?;
+                    match replay_policy_or(ctx, policy, tree) {
+                        Ok(()) => {}
+                        Err(ReplayOrError::Tpm(e)) => return Err(policy_aware_err(ctx, e, env)),
+                        Err(ReplayOrError::NoBranchMatch) => {
+                            return Err(policy_mismatch_err(
+                                ctx,
+                                "live PCR state does not match any predicted pcrlock branch".into(),
+                                env,
+                            ));
+                        }
+                    }
                 }
 
                 ctx.execute_with_session(Some(AuthSession::Password), |ctx| {
@@ -3593,11 +3904,12 @@ fn unseal_pcrlock(
     })
 }
 
-/// Public entry point used by the CLI / daemon to arm a pcrlock-bound seal once
-/// a pcrlock policy has been provisioned at `nv_index`.
-#[expect(clippy::missing_errors_doc, reason = "doc backlog")]
-pub fn seal_with_pcrlock(secret: &[u8], nv_index: u32) -> Result<SealedEnvelope> {
-    seal_pcrlock(secret, nv_index)
+/// Test helper sealing directly under a provisioned pcrlock NV index.
+#[cfg(test)]
+pub(crate) fn seal_with_pcrlock(secret: &[u8], nv_index: u32) -> Result<SealedEnvelope> {
+    let _ = SensitiveData::try_from(secret).map_err(tpm_err)?;
+    let plock = read_pcrlock_json()?;
+    seal_pcrlock(secret, nv_index, &plock)
 }
 
 /// The NV index of a usable systemd-pcrlock policy, or `None` when this
@@ -3609,14 +3921,21 @@ pub fn pcrlock_provisioned() -> Option<u32> {
     u32::try_from(plock.nv_index?).ok()
 }
 
+/// Read and validate `pcrlock.json` once for sealing: returns the NV index and
+/// parsed prediction only when the policy covers a firmware-measured PCR.
+fn read_pcrlock_for_sealing() -> Option<(u32, PcrlockJson)> {
+    let plock = read_pcrlock_json().ok()?;
+    let binding = plock.binding()?;
+    (binding.rank > 0).then_some((binding.nv_index, plock))
+}
+
 /// The NV index of the provisioned pcrlock policy when [`seal`] uses it: one
 /// that covers a firmware-measured PCR (0 to 7). A policy over OS-measured
 /// PCRs only (PCR 15, say) binds less of the platform than the literal PCR 7
 /// seal, so the ladder takes that instead, and the upgrade check does not
-/// count it. `seal_with_pcrlock` still seals under any provisioned policy.
+/// count it.
 pub fn pcrlock_for_sealing() -> Option<u32> {
-    let binding = read_pcrlock_json().ok()?.binding()?;
-    (binding.rank > 0).then_some(binding.nv_index)
+    read_pcrlock_for_sealing().map(|(nv_index, _)| nv_index)
 }
 
 /// Whether [`seal`] takes the pcrlock rung on this boot, checked without
@@ -3630,10 +3949,10 @@ pub fn pcrlock_for_sealing() -> Option<u32> {
 ///
 /// `false` is where the seal falls back to the literal PCR policy: no such
 /// policy, a prediction no policy session can replay (a PCR no selection
-/// carries, such as 17 to 22, or more branches than one PolicyOR takes), no
-/// index, or a replay the TPM refuses as a mismatch (a stale index, PCRs no
-/// branch predicts, an owner authorization the empty one does not satisfy).
-/// Nothing is loaded, sealed or unsealed.
+/// carries, such as 17 to 22, or more branches than the nested PolicyOR depth
+/// supports), no index, or a replay the TPM refuses as a mismatch (a stale
+/// index, PCRs no branch predicts, an owner authorization the empty one does
+/// not satisfy). Nothing is loaded, sealed or unsealed.
 ///
 /// # Errors
 ///
@@ -3642,13 +3961,13 @@ pub fn pcrlock_for_sealing() -> Option<u32> {
 /// mismatch: a transport error, or a PCR that changed during the replay (a
 /// race the seal itself retries). The check then says nothing either way.
 pub fn pcrlock_seals_here() -> Result<bool> {
-    let Some(nv_index) = pcrlock_for_sealing() else {
+    let Some((nv_index, plock)) = read_pcrlock_for_sealing() else {
         return Ok(false);
     };
-    // The seal reads the prediction and builds the same selections; one it
-    // cannot build fails there too, and the seal falls back.
+    // Build selections and PolicyOR trees from the same read before opening
+    // the TPM; a prediction that cannot be built falls back there too.
     let replayable = (|| -> Result<_> {
-        let super_pcr = build_super_pcr(&read_pcrlock_json()?)?;
+        let super_pcr = build_super_pcr(&plock)?;
         let singles = if super_pcr.singles.is_empty() {
             None
         } else {
@@ -3656,8 +3975,8 @@ pub fn pcrlock_seals_here() -> Result<bool> {
         };
         let multis = super_pcr
             .multis
-            .iter()
-            .map(|(pcr, branches)| Ok((pcr_selection(&[*pcr])?, digest_list(branches)?)))
+            .into_iter()
+            .map(|(pcr, tree)| Ok((pcr_selection(&[pcr])?, tree)))
             .collect::<Result<Vec<_>>>()?;
         Ok((singles, multis))
     })();
@@ -3665,29 +3984,31 @@ pub fn pcrlock_seals_here() -> Result<bool> {
         return Ok(false);
     };
     let mut ctx = open_context()?;
-    let wanted = TpmHandle::NvIndex(NvIndexTpmHandle::new(nv_index).map_err(tpm_err)?);
-    if !tpm_handle_exists(&mut ctx, TPM2_HR_NV_INDEX, wanted)? {
+    let Some(nv) = try_nv_index_handle(&mut ctx, nv_index)? else {
         return Ok(false);
-    }
-    let nv = nv_index_handle(&mut ctx, nv_index)?;
+    };
     with_session(&mut ctx, None, SessionType::Policy, |ctx, session| {
         let policy = PolicySession::try_from(session).map_err(tpm_err)?;
-        let replayed = (|| -> std::result::Result<(), tss_esapi::Error> {
+        let replayed = (|| -> std::result::Result<(), ReplayOrError> {
             if let Some(singles) = singles {
-                ctx.policy_pcr(policy, Digest::default(), singles)?;
+                ctx.policy_pcr(policy, Digest::default(), singles)
+                    .map_err(ReplayOrError::Tpm)?;
             }
-            for (selection, branches) in multis {
-                ctx.policy_pcr(policy, Digest::default(), selection)?;
-                ctx.policy_or(policy, branches)?;
+            for (selection, tree) in multis {
+                ctx.policy_pcr(policy, Digest::default(), selection)
+                    .map_err(ReplayOrError::Tpm)?;
+                replay_policy_or(ctx, policy, &tree)?;
             }
             ctx.execute_with_session(Some(AuthSession::Password), |ctx| {
                 ctx.policy_authorize_nv(policy, NvAuth::Owner, nv)
             })
+            .map_err(ReplayOrError::Tpm)
         })();
         match replayed {
             Ok(()) => Ok(true),
-            Err(e) if policy_refused(&e) => Ok(false),
-            Err(e) => Err(retryable_tpm_err(e)),
+            Err(ReplayOrError::NoBranchMatch) => Ok(false),
+            Err(ReplayOrError::Tpm(e)) if policy_refused(&e) => Ok(false),
+            Err(ReplayOrError::Tpm(e)) => Err(retryable_tpm_err(e)),
         }
     })
 }
@@ -3734,9 +4055,31 @@ pub fn unsupported_policy_pcrs() -> Vec<u32> {
 /// [`is_pcr_mismatch`] keys on it, so the two stay in sync here.
 const PCR_MISMATCH_MARKER: &str = "PCR mismatch";
 
+/// Whether `e` is a TPM policy-mismatch response (`TPM_RC_POLICY_FAIL` or
+/// `TPM_RC_VALUE`), the only failures that warrant diagnosing PCR drift.
+/// Lockout, bad authorization, NV-locked, and transport errors must never be
+/// relabelled as PCR drift.
+fn is_policy_mismatch_rc(e: &tss_esapi::Error) -> bool {
+    use tss_esapi::constants::response_code::Tss2ResponseCodeKind as Kind;
+    matches!(
+        e,
+        tss_esapi::Error::Tss2Error(rc) if matches!(rc.kind(), Some(Kind::PolicyFail | Kind::Value))
+    )
+}
+
+fn policy_mismatch_err(ctx: &mut Context, base: String, env: &SealedEnvelope) -> Error {
+    match diagnose_pcrs_on(ctx, env) {
+        Ok(changed) if !changed.is_empty() => Error::Policy(format!(
+            "{base}: {PCR_MISMATCH_MARKER}: {changed:?} changed since seal"
+        )),
+        _ => Error::Tpm(base),
+    }
+}
+
 /// Turn a failed policy or unseal command into an [`Error`]: the PCR-counter
-/// race stays retryable, and any other failure names the PCRs that changed
-/// since seal time, if any.
+/// race stays retryable, policy-mismatch codes (`PolicyFail`, `Value`) name
+/// the PCRs that drifted from the envelope's active policy, and all other
+/// failures (lockout, bad auth, NV locked, transport) stay plain TPM errors.
 ///
 /// The PCRs are read on `ctx`, the conversation whose command failed. A
 /// second conversation opened beside it would meet EBUSY on the raw device,
@@ -3744,9 +4087,6 @@ const PCR_MISMATCH_MARKER: &str = "PCR mismatch";
 /// read is valid: `PCR_Read` takes no handle and no authorization,
 /// `execute_with_session` has put the earlier session slots (none) back
 /// before `map_err` runs, and ESYS takes the next command on the context.
-/// After a failure that is not a TPM response (transport, response check)
-/// ESYS refuses further commands on the context: the read fails and the
-/// failure stays a plain TPM error.
 fn policy_aware_err(ctx: &mut Context, e: tss_esapi::Error, env: &SealedEnvelope) -> Error {
     // The counter race first, and it must not be diagnosed as drift: it is not
     // a statement about any PCR's VALUE, so the diagnosis would find nothing
@@ -3757,12 +4097,10 @@ fn policy_aware_err(ctx: &mut Context, e: tss_esapi::Error, env: &SealedEnvelope
         return retryable;
     }
     let base = e.to_string();
-    match diagnose_pcrs_on(ctx, env) {
-        Ok(changed) if !changed.is_empty() => Error::Policy(format!(
-            "{base}: {PCR_MISMATCH_MARKER}: {changed:?} changed since seal"
-        )),
-        _ => Error::Tpm(base),
+    if !is_policy_mismatch_rc(&e) {
+        return Error::Tpm(base);
     }
+    policy_mismatch_err(ctx, base, env)
 }
 
 /// True when `e` is the PCR-drift unseal failure `policy_aware_err` tags
@@ -3772,38 +4110,166 @@ pub fn is_pcr_mismatch(e: &Error) -> bool {
     matches!(e, Error::Policy(m) if m.contains(PCR_MISMATCH_MARKER))
 }
 
-/// Compare current PCR values against those stored in the envelope. Returns the
-/// PCRs whose SHA-256 differs (empty ⇒ no drift, or no values captured at seal).
-/// With values captured at seal it opens a TPM conversation of its own, so
-/// call it only while this thread holds none (on the raw device a second open
-/// meets EBUSY); a refused unseal reads them on its own conversation instead
-/// (#1320).
+/// Compare current PCR values against what `env.policy` accepts:
+/// - `PcrLiteral`: compares against the seal-time `env.pcr_values` snapshot.
+/// - `PcrlockNv`: verifies live PCRs against `pcrlock.json` predictions for
+///   that NV index (not stale seal-time `env.pcr_values`).
+/// - `Authorized`: verifies a `pcrsig` entry for `env.pcrs` matches the live
+///   `PolicyPCR` digest and cryptographically verifies against the envelope's
+///   signing key and `policy_ref`.
+///
+/// Returns the PCRs that drifted (empty means healthy). Opens its own TPM
+/// conversation only after validating policy files, so call it while this
+/// thread holds no TPM context; a refused unseal calls `diagnose_pcrs_on`
+/// on its existing context (#1320).
 #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
 pub fn diagnose_pcrs(env: &SealedEnvelope) -> Result<Vec<u32>> {
     env.validate_version()?;
-    if env.pcr_values.is_empty() {
-        return Ok(Vec::new());
+    match &env.policy {
+        PolicyKind::PcrLiteral => {
+            if env.pcr_values.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut ctx = open_context()?;
+            let current = read_pcr_values(&mut ctx, &env.pcrs)?;
+            Ok(diagnose_literal_pcrs(&env.pcr_values, &current))
+        }
+        PolicyKind::PcrlockNv { nv_index } => {
+            let plock = read_pcrlock_for_index(*nv_index)?;
+            let mut ctx = open_context()?;
+            diagnose_pcrlock_on(&mut ctx, &plock)
+        }
+        PolicyKind::Authorized {
+            pubkey_pem,
+            policy_ref,
+        } => {
+            if env.pcrs.is_empty() {
+                return Ok(Vec::new());
+            }
+            let key = authorized_rsa_key(pubkey_pem)?;
+            let sigs = crate::pcrsig::load_signatures(crate::pcrsig::DEFAULT_BANK)?;
+            let mut ctx = open_context()?;
+            diagnose_authorized_on(&mut ctx, &env.pcrs, &key, policy_ref, &sigs)
+        }
     }
-    let mut ctx = open_context()?;
-    diagnose_pcrs_on(&mut ctx, env)
 }
 
 /// [`diagnose_pcrs`] on `ctx`, a conversation already open. Every caller has
 /// checked the envelope's version: `diagnose_pcrs` first, and the unseals of
-/// `unseal_with_mode` before they open a conversation. With no values
-/// captured at seal it sends no command.
+/// `unseal_with_mode` before they open a conversation.
 fn diagnose_pcrs_on(ctx: &mut Context, env: &SealedEnvelope) -> Result<Vec<u32>> {
-    if env.pcr_values.is_empty() {
-        return Ok(Vec::new());
+    match &env.policy {
+        PolicyKind::PcrLiteral => {
+            if env.pcr_values.is_empty() {
+                return Ok(Vec::new());
+            }
+            let current = read_pcr_values(ctx, &env.pcrs)?;
+            Ok(diagnose_literal_pcrs(&env.pcr_values, &current))
+        }
+        PolicyKind::PcrlockNv { nv_index } => {
+            let plock = read_pcrlock_for_index(*nv_index)?;
+            diagnose_pcrlock_on(ctx, &plock)
+        }
+        PolicyKind::Authorized {
+            pubkey_pem,
+            policy_ref,
+        } => {
+            if env.pcrs.is_empty() {
+                return Ok(Vec::new());
+            }
+            let key = authorized_rsa_key(pubkey_pem)?;
+            let sigs = crate::pcrsig::load_signatures(crate::pcrsig::DEFAULT_BANK)?;
+            diagnose_authorized_on(ctx, &env.pcrs, &key, policy_ref, &sigs)
+        }
     }
-    let current = read_pcr_values(ctx, &env.pcrs)?;
-    Ok(env
+}
+
+fn read_pcrlock_for_index(nv_index: u32) -> Result<PcrlockJson> {
+    let plock = read_pcrlock_json()?;
+    if plock.nv_index != Some(u64::from(nv_index)) {
+        return Err(Error::Policy(format!(
+            "pcrlock.json NV index {:?} does not match envelope NV index {nv_index:#x}",
+            plock.nv_index
+        )));
+    }
+    Ok(plock)
+}
+
+fn diagnose_literal_pcrs(expected: &[PcrValue], current: &[PcrValue]) -> Vec<u32> {
+    expected
+        .iter()
+        .filter(|exp| {
+            current
+                .iter()
+                .find(|now| now.pcr == exp.pcr)
+                .is_some_and(|now| now.value != exp.value)
+        })
+        .map(|exp| exp.pcr)
+        .collect()
+}
+
+fn diagnose_pcrlock_on(ctx: &mut Context, plock: &PcrlockJson) -> Result<Vec<u32>> {
+    let mut pcrs: Vec<u32> = plock.pcr_values.iter().map(|e| e.pcr).collect();
+    pcrs.sort_unstable();
+    pcrs.dedup();
+    let current = read_pcr_values(ctx, &pcrs)?;
+    diagnose_pcrlock_pcrs(plock, &current)
+}
+
+fn diagnose_pcrlock_pcrs(plock: &PcrlockJson, current: &[PcrValue]) -> Result<Vec<u32>> {
+    let mut entries: Vec<(u32, Vec<[u8; 32]>)> = plock
         .pcr_values
         .iter()
-        .zip(current.iter())
-        .filter(|(expected, now)| expected.pcr == now.pcr && expected.value != now.value)
-        .map(|(expected, _)| expected.pcr)
-        .collect())
+        .map(|e| {
+            let vals = e
+                .values
+                .iter()
+                .map(|s| hex32(s))
+                .collect::<Result<Vec<_>>>()?;
+            Ok((e.pcr, vals))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    entries.sort_by_key(|(pcr, _)| *pcr);
+    let mut drifted = Vec::new();
+    for (pcr, allowed) in entries {
+        let matched = current
+            .iter()
+            .find(|now| now.pcr == pcr)
+            .is_some_and(|now| allowed.iter().any(|v| v.as_slice() == now.value.as_slice()));
+        if !matched && !drifted.contains(&pcr) {
+            drifted.push(pcr);
+        }
+    }
+    Ok(drifted)
+}
+
+fn diagnose_authorized_on(
+    ctx: &mut Context,
+    pcrs: &[u32],
+    key: &rsa::PublicKey,
+    policy_ref: &[u8],
+    sigs: &[crate::pcrsig::PcrSignature],
+) -> Result<Vec<u32>> {
+    let current = read_pcr_values(ctx, pcrs)?;
+    diagnose_authorized_pcrs(pcrs, &current, key, policy_ref, sigs)
+}
+
+fn diagnose_authorized_pcrs(
+    pcrs: &[u32],
+    current: &[PcrValue],
+    key: &rsa::PublicKey,
+    policy_ref: &[u8],
+    sigs: &[crate::pcrsig::PcrSignature],
+) -> Result<Vec<u32>> {
+    let approved = literal_auth_policy(current)?;
+    let digest = a_hash(approved.value(), policy_ref)?;
+    let verified = crate::pcrsig::all_for_policy(sigs, pcrs, approved.value())
+        .any(|sig| verify_authorized_signature(key, &digest, &sig.sig));
+    if verified {
+        Ok(Vec::new())
+    } else {
+        Ok(pcrs.to_vec())
+    }
 }
 
 #[cfg(test)]

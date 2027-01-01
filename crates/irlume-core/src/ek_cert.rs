@@ -430,12 +430,14 @@ impl Anchors {
     }
 
     /// How many roots there are.
+    #[cfg(test)]
     #[must_use]
     pub fn root_count(&self) -> usize {
         self.roots.len()
     }
 
     /// How many intermediates there are.
+    #[cfg(test)]
     #[must_use]
     pub fn intermediate_count(&self) -> usize {
         self.intermediates.len()
@@ -589,6 +591,7 @@ pub struct TpmIdentity {
 impl TpmIdentity {
     /// The version as a `TPM_PT_FIRMWARE_VERSION_1` value, when the
     /// certificate states it in the profile's `id:XXXXXXXX` form.
+    #[cfg(test)]
     #[must_use]
     pub fn firmware_version_1(&self) -> Option<u32> {
         tcg_id(&self.version)

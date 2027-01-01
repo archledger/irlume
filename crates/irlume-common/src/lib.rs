@@ -2342,6 +2342,33 @@ pub enum ModelCacheStatus {
     Unknown,
 }
 
+/// Decode an ASCII hexadecimal string of even length into raw bytes.
+///
+/// Returns `None` on odd length, non-ASCII text, or any non-hex character
+/// (including a leading `+` that `u8::from_str_radix` alone would accept).
+#[must_use]
+pub fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for pair in s.as_bytes().chunks_exact(2) {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// `text` as one bounded line, safe for the journal, a terminal and a
 /// support report: every control character (C0, DEL, C1) and the Unicode
 /// line and paragraph separators become spaces, runs of whitespace collapse,
@@ -2374,6 +2401,23 @@ pub struct FaceRetryBudget {
     pub unsuccessful_requests: Option<u32>,
     pub limit: u32,
     pub reset_required: bool,
+}
+
+#[cfg(test)]
+mod decode_hex_tests {
+    use super::decode_hex;
+
+    #[test]
+    fn decode_hex_accepts_valid_and_rejects_signs_odd_and_non_ascii() {
+        assert_eq!(decode_hex(""), Some(Vec::new()));
+        assert_eq!(
+            decode_hex("000bdeadBEEF"),
+            Some(vec![0x00, 0x0b, 0xde, 0xad, 0xbe, 0xef])
+        );
+        for bad in ["+1", "+a", "+0", "-1", " 1", "abc", "zz", "aé", "0x01"] {
+            assert_eq!(decode_hex(bad), None, "{bad:?}");
+        }
+    }
 }
 
 #[cfg(test)]

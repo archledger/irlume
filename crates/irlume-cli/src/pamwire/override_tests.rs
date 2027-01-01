@@ -4640,3 +4640,80 @@ fn non_utf8_and_symlink_pre_existing_backups_are_refused_and_never_deleted() {
         .is_symlink());
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "precious\n");
 }
+
+/// A vendor PAM file reached through a symlink (such as a store link or
+/// alternatives target) must support override creation, digest tracking,
+/// maintenance refresh after vendor updates, and clean removal on disable.
+/// A dangling symlink vendor must fail closed (`vendor_digest_now` -> `None`).
+#[test]
+fn symlinked_vendor_pam_file_supports_override_write_refresh_and_removal() {
+    let dir = TestDir::new("ovr-symlinked-vendor");
+    let store = dir.0.join("vendor-store");
+    let usr_pam = dir.0.join("usr/lib/pam.d");
+    let etc_pam = dir.0.join("etc/pam.d");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::create_dir_all(&usr_pam).unwrap();
+    std::fs::create_dir_all(&etc_pam).unwrap();
+    ship_fedora_stacks(&usr_pam);
+
+    let real_vendor = store.join("plasmalogin");
+    std::fs::write(&real_vendor, UPSTREAM_FEDORA).unwrap();
+    let vendor_link = usr_pam.join("plasmalogin");
+    std::os::unix::fs::symlink(&real_vendor, &vendor_link).unwrap();
+
+    let svc = under_root(&dir.0, greeter("/etc/pam.d/plasmalogin"));
+    assert_eq!(
+        vendor_digest_now(svc.vendor.unwrap()).as_deref(),
+        Some(crate::logintx::sha256_hex(UPSTREAM_FEDORA.as_bytes()).as_str())
+    );
+
+    // Enable materializes the override and records the vendor target's digest.
+    let created = wire_service(&svc, true, true, &face_and_keyring).unwrap();
+    assert_eq!(change_id(&created), "materialize-override", "{created}");
+    let after_enable = read_file(svc.etc);
+    let expected_sha = crate::logintx::sha256_hex(UPSTREAM_FEDORA.as_bytes());
+    assert!(
+        track_line(&after_enable).starts_with(&format!(
+            "# irlume: override v1 vendor-sha256={expected_sha} "
+        )),
+        "tracking line must record the symlink target's digest: {after_enable}"
+    );
+    assert!(!refresh_due_for(&svc, overrides::Recipe::Greeter));
+
+    // Updating the real vendor file behind the symlink triggers maintenance refresh.
+    let updated = fedora_with_oo7();
+    std::fs::write(&real_vendor, &updated).unwrap();
+    assert!(refresh_due_for(&svc, overrides::Recipe::Greeter));
+    let logged = maintain(&svc, overrides::Recipe::Greeter);
+    assert!(
+        logged.is_some_and(|line| line.contains("rebuilt from")),
+        "maintenance must refresh override from symlinked vendor"
+    );
+    let after_refresh = read_file(svc.etc);
+    assert_eq!(
+        after_refresh.matches("pam_oo7.so").count(),
+        2,
+        "{after_refresh}"
+    );
+    let updated_sha = crate::logintx::sha256_hex(updated.as_bytes());
+    assert!(
+        track_line(&after_refresh).starts_with(&format!(
+            "# irlume: override v1 vendor-sha256={updated_sha} "
+        )),
+        "{after_refresh}"
+    );
+    assert!(maintain(&svc, overrides::Recipe::Greeter).is_none());
+
+    // Disable cleanly removes the unedited override and preserves the vendor symlink.
+    let removed = wire_service(&svc, false, true, &face_and_keyring).unwrap();
+    assert_eq!(change_id(&removed), "remove-override", "{removed}");
+    assert!(!exists(svc.etc));
+    assert!(std::fs::symlink_metadata(&vendor_link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    // A dangling vendor symlink yields no digest and does not panic.
+    std::fs::remove_file(&real_vendor).unwrap();
+    assert_eq!(vendor_digest_now(svc.vendor.unwrap()), None);
+}

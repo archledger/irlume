@@ -90,8 +90,15 @@
                       greetd = { }; # text-mode login
                       ly = { }; # text-mode login
                       kde = { }; # lock screen
+                      kscreensaver = { }; # lock screen
+                      xscreensaver = { }; # lock screen
+                      "gnome-screensaver" = { }; # lock screen
                       swaylock = { }; # lock screen
+                      i3lock = { }; # lock screen
                       hyprlock = { }; # lock screen
+                      gtklock = { }; # lock screen
+                      waylock = { }; # lock screen
+                      "cinnamon-screensaver" = { }; # lock screen
                     };
                   };
                 }
@@ -171,6 +178,106 @@
             loginText = sysSddm.config.security.pam.services.login.text;
             policyThenLoginText = sysSddm.config.security.pam.services.irlume-policy-then-login.text;
             kdeText = sys.config.security.pam.services.kde.text;
+            # Real nixpkgs greetd/ly delegate to `login` with
+            # `useDefaultRules = false`. When `login.kwallet.enable = true`,
+            # the module must propagate `kwallet.forceRun = true` onto `login`
+            # so `force_run` appears in the rendered `login` PAM text.
+            sysGreetdKwallet = nixpkgs.lib.nixosSystem {
+              inherit system;
+              modules = [
+                ./nix/module.nix
+                {
+                  boot.loader.grub.enable = false;
+                  fileSystems."/" = {
+                    device = "/dev/sda1";
+                    fsType = "ext4";
+                  };
+                  system.stateVersion = "25.11";
+                  services.greetd = {
+                    enable = true;
+                    settings.default_session.command = "agreety";
+                  };
+                  security.pam.services.login.kwallet.enable = true;
+                  services.irlume = {
+                    enable = true;
+                    pam.services.greetd = { };
+                  };
+                }
+              ];
+            };
+            sysLyKwallet = nixpkgs.lib.nixosSystem {
+              inherit system;
+              modules = [
+                ./nix/module.nix
+                {
+                  boot.loader.grub.enable = false;
+                  fileSystems."/" = {
+                    device = "/dev/sda1";
+                    fsType = "ext4";
+                  };
+                  system.stateVersion = "25.11";
+                  services.displayManager.ly.enable = true;
+                  security.pam.services.login.kwallet.enable = true;
+                  services.irlume = {
+                    enable = true;
+                    pam.services.ly = { };
+                  };
+                }
+              ];
+            };
+            # Real rendered PAM stacks for:
+            # 1. `fprintAuth` + `oo7` inside `substack login` (SDDM),
+            # 2. a lock screen with a rule occupying order 11000 (`pam_ussh`),
+            # 3. a `useDefaultRules = false` lock screen delegating
+            #    `substack login` at order 10100.
+            sysLockAndModules = nixpkgs.lib.nixosSystem {
+              inherit system;
+              modules = [
+                ./nix/module.nix
+                {
+                  boot.loader.grub.enable = false;
+                  fileSystems."/" = {
+                    device = "/dev/sda1";
+                    fsType = "ext4";
+                  };
+                  system.stateVersion = "25.11";
+                  services.displayManager.sddm.enable = true;
+                  security.pam.services.login.fprintAuth = true;
+                  security.pam.services.login.oo7.enable = true;
+                  security.pam.services.kde = {
+                    fprintAuth = true;
+                    rules.auth.ussh-slot = {
+                      control = "sufficient";
+                      modulePath = "/lib/security/pam_ussh.so";
+                      order = 11000;
+                    };
+                  };
+                  security.pam.services.swaylock = {
+                    useDefaultRules = false;
+                    rules.auth.login = {
+                      control = "substack";
+                      modulePath = "login";
+                      order = 10100;
+                    };
+                  };
+                  services.irlume = {
+                    enable = true;
+                    pam.services = {
+                      sddm = { };
+                      kde = { };
+                      swaylock = { };
+                    };
+                  };
+                }
+              ];
+            };
+            greetdLoginText = sysGreetdKwallet.config.security.pam.services.login.text;
+            greetdText = sysGreetdKwallet.config.security.pam.services.greetd.text;
+            lyLoginText = sysLyKwallet.config.security.pam.services.login.text;
+            lyText = sysLyKwallet.config.security.pam.services.ly.text;
+            sddmFprintOo7Text = sysLockAndModules.config.security.pam.services.sddm.text;
+            kdeUsshText = sysLockAndModules.config.security.pam.services.kde.text;
+            swaylockSubText = sysLockAndModules.config.security.pam.services.swaylock.text;
             # Pure placement unit tests: every rejection returns ok = false
             # instead of throwing, so no tryEval is needed.
             placement = import ./nix/lib.nix { inherit lib; };
@@ -471,6 +578,54 @@
               (plain "unix" "required" "/lib/security/pam_unix.so" 11700)
               (plain "deny" "required" "/lib/security/pam_deny.so" 12500)
             ];
+            fprintdInner = sn: [
+              (plain "fprintd" "sufficient" "/lib/security/pam_fprintd.so" 11400)
+              (plain "unix" "sufficient" "/lib/security/pam_unix.so" 12900)
+              (plain "deny" "required" "/lib/security/pam_deny.so" 13700)
+            ];
+            oo7Inner = sn: [
+              (plain "unix-early" "optional" "/lib/security/pam_unix.so" 11700)
+              (plain "oo7" "optional" "/lib/security/pam_oo7.so" 12300)
+              (plain "unix" "sufficient" "/lib/security/pam_unix.so" 12900)
+              (plain "deny" "required" "/lib/security/pam_deny.so" 13700)
+            ];
+            requiredFprintdInner = sn: [
+              (plain "fprintd" "required" "/lib/security/pam_fprintd.so" 11400)
+              (plain "unix" "sufficient" "/lib/security/pam_unix.so" 12900)
+              (plain "deny" "required" "/lib/security/pam_deny.so" 13700)
+            ];
+            requiredOo7Inner = sn: [
+              (plain "oo7" "required" "/lib/security/pam_oo7.so" 12300)
+              (plain "unix" "sufficient" "/lib/security/pam_unix.so" 12900)
+              (plain "deny" "required" "/lib/security/pam_deny.so" 13700)
+            ];
+            lockWithUssh = [
+              (plain "ussh" "sufficient" "/lib/security/pam_ussh.so" 11000)
+            ] ++ flatShape;
+            lockWithFprint = [
+              (plain "fprintd" "sufficient" "/lib/security/pam_fprintd.so" 11400)
+            ] ++ flatShape;
+            lockWithUsshAndFprint = [
+              (plain "ussh" "sufficient" "/lib/security/pam_ussh.so" 11000)
+              (plain "fprintd" "sufficient" "/lib/security/pam_fprintd.so" 11400)
+            ] ++ flatShape;
+            lockWithRequiredFprint = [
+              (plain "fprintd" "required" "/lib/security/pam_fprintd.so" 11400)
+            ] ++ flatShape;
+            lockDelegatedBeforeUnix = [
+              (sub "lock-auth" 12000)
+              (plain "unix" "sufficient" "/lib/security/pam_unix.so" 12900)
+            ];
+            lockFatalInner = sn:
+              if sn == "lock-auth" then
+                [ (plain "unix" "required" "/lib/security/pam_unix.so" 11000) ]
+              else
+                defaultInner sn;
+            lockSafeInner = sn:
+              if sn == "lock-auth" then
+                [ (plain "policy-env" "optional" "/lib/security/pam_env.so" 10000) ]
+              else
+                defaultInner sn;
             genText = ''
               # Authentication management.
               auth optional /lib/security/pam_env.so # policy-env (order 10100)
@@ -494,12 +649,56 @@
           assert sysSddm.config.security.pam.services.login.rules.auth.irlume.control == "sufficient";
           assert pam.greetd.kwallet.forceRun;
           assert pam.ly.kwallet.forceRun;
-          assert authCtl "kde" == "sufficient" && !(lib.elem "kr" (authArgs "kde"));
-          assert authCtl "swaylock" == "sufficient" && !(lib.elem "kr" (authArgs "swaylock"));
-          assert authCtl "hyprlock" == "sufficient" && !(lib.elem "kr" (authArgs "hyprlock"));
-          # Lock screens never get an enabled landing rule; the sufficient
-          # grant needs no jump.
-          assert !pam.kde.rules.auth.irlume-landing.enable;
+          assert !sysSddm.config.security.pam.services.login.kwallet.forceRun;
+          assert !(lib.strings.hasInfix "force_run" loginText);
+          # Delegating TUI greeters (`greetd`, `ly`) with `login.kwallet.enable`
+          # propagate `kwallet.forceRun = true` onto `login` and render
+          # `force_run` in `security.pam.services.login.text`.
+          assert sysGreetdKwallet.config.security.pam.services.login.kwallet.forceRun;
+          assert lib.strings.hasInfix "force_run" greetdLoginText;
+          assert (lineIndexOf greetdText "pam_irlume.so unseal") + 1 == (lineIndexOf greetdText "substack login");
+          assert (lineIndexOf greetdText "substack login") + 1 == (lineIndexOf greetdText "pam_permit.so");
+          assert sysLyKwallet.config.security.pam.services.login.kwallet.forceRun;
+          assert lib.strings.hasInfix "force_run" lyLoginText;
+          assert (lineIndexOf lyText "pam_irlume.so unseal") + 1 == (lineIndexOf lyText "substack login");
+          assert (lineIndexOf lyText "substack login") + 1 == (lineIndexOf lyText "pam_permit.so");
+          # All known lock screens default to `"lock"` (`sufficient`, no `kr`,
+          # no permit landing).
+          assert lib.all (
+            svc:
+            sys.config.services.irlume.pam.services.${svc}.profile == "lock"
+            && authCtl svc == "sufficient"
+            && !(lib.elem "kr" (authArgs svc))
+            && !pam.${svc}.rules.auth.irlume-landing.enable
+          ) [
+            "kde"
+            "kscreensaver"
+            "xscreensaver"
+            "gnome-screensaver"
+            "swaylock"
+            "i3lock"
+            "hyprlock"
+            "gtklock"
+            "waylock"
+            "cinnamon-screensaver"
+          ];
+          # Real rendered PAM checks: `fprintAuth` + `oo7` inside `substack login`,
+          # lock screen avoiding order-11000 collision (`pam_ussh`), and
+          # `useDefaultRules = false` lock screen placing `pam_irlume.so` before
+          # `substack login` at order 10100.
+          assert (lineIndexOf sddmFprintOo7Text "pam_irlume.so unseal") + 1 == (lineIndexOf sddmFprintOo7Text "substack login");
+          assert (lineIndexOf sddmFprintOo7Text "substack login") + 1 == (lineIndexOf sddmFprintOo7Text "pam_permit.so");
+          assert (lineIndexOf kdeUsshText "pam_ussh.so") != -1;
+          assert (lineIndexOf kdeUsshText "pam_irlume.so unseal") != -1;
+          assert (lineIndexOf kdeUsshText "pam_fprintd.so") != -1;
+          assert (lineIndexOf kdeUsshText "pam_unix.so likeauth") != -1;
+          assert (lineIndexOf kdeUsshText "pam_ussh.so") < (lineIndexOf kdeUsshText "pam_irlume.so unseal");
+          assert (lineIndexOf kdeUsshText "pam_irlume.so unseal") + 1 == (lineIndexOf kdeUsshText "pam_fprintd.so");
+          assert (lineIndexOf kdeUsshText "pam_fprintd.so") < (lineIndexOf kdeUsshText "pam_unix.so likeauth");
+          assert sysLockAndModules.config.security.pam.services.kde.rules.auth.irlume.order != 11000;
+          assert (lineIndexOf swaylockSubText "pam_irlume.so unseal") != -1;
+          assert (lineIndexOf swaylockSubText "pam_irlume.so unseal") + 1 == (lineIndexOf swaylockSubText "substack login");
+          assert !(lib.strings.hasInfix "pam_permit.so" swaylockSubText);
           # SDDM: the unseal line is immediately before the login substack
           # and the pam_permit landing immediately after it, so a face
           # success jumps over exactly that substack (whose pam_unix would
@@ -539,7 +738,25 @@
           assert (placement.computePlacement { profile = "login"; others = policyFirst; innerOf = policyEnvInner; }).ok
             && (placement.computePlacement { profile = "login"; others = policyFirst; innerOf = policyEnvInner; }).unsealOrder == 10099;
           assert (r "login" flatShape).ok && (r "login" flatShape).unsealOrder == 11650 && !(r "login" flatShape).landingEnable;
-          assert (r "lock" flatShape).ok && (r "lock" flatShape).unsealOrder == 11000 && !(r "lock" flatShape).landingEnable;
+          assert (r "lock" flatShape).ok && (r "lock" flatShape).unsealOrder == 11650 && !(r "lock" flatShape).landingEnable;
+          # Lock-screen placement avoids colliding with order 11000 (`pam_ussh`
+          # or `lockSubStack`), precedes non-required `pam_fprintd.so` (11400)
+          # while staying after `required` `pam_fprintd.so`, and precedes
+          # `substack login` at order 10100.
+          assert (r "lock" lockWithUssh).ok && (r "lock" lockWithUssh).unsealOrder == 11699 && !(r "lock" lockWithUssh).landingEnable;
+          assert (r "lock" lockWithFprint).ok && (r "lock" lockWithFprint).unsealOrder == 11350 && !(r "lock" lockWithFprint).landingEnable;
+          assert (r "lock" lockWithUsshAndFprint).ok && (r "lock" lockWithUsshAndFprint).unsealOrder == 11399 && !(r "lock" lockWithUsshAndFprint).landingEnable;
+          assert (r "lock" lockWithRequiredFprint).ok && (r "lock" lockWithRequiredFprint).unsealOrder == 11699 && !(r "lock" lockWithRequiredFprint).landingEnable;
+          assert !(placement.computePlacement { profile = "lock"; others = lockDelegatedBeforeUnix; innerOf = lockFatalInner; }).ok;
+          assert (placement.computePlacement { profile = "lock"; others = lockDelegatedBeforeUnix; innerOf = lockSafeInner; }).ok
+            && (placement.computePlacement { profile = "lock"; others = lockDelegatedBeforeUnix; innerOf = lockSafeInner; }).unsealOrder == 12899;
+          assert (r "lock" sddmShape).ok && (r "lock" sddmShape).unsealOrder == 10050 && !(r "lock" sddmShape).landingEnable;
+          # `pam_fprintd.so` (sufficient) and `pam_oo7.so` (optional) in a
+          # skipped login stack succeed, while `required` still refuses via gate.
+          assert (placement.computePlacement { profile = "login"; others = sddmShape; innerOf = fprintdInner; }).ok;
+          assert (placement.computePlacement { profile = "login"; others = sddmShape; innerOf = oo7Inner; }).ok;
+          assert !(placement.computePlacement { profile = "login"; others = sddmShape; innerOf = requiredFprintdInner; }).ok;
+          assert !(placement.computePlacement { profile = "login"; others = sddmShape; innerOf = requiredOo7Inner; }).ok;
           assert !(r "login" ambiguous).ok;
           assert builtins.isString (r "login" ambiguous).reason;
           assert !(r "login" jumpBreaker).ok;
@@ -589,7 +806,8 @@
           assert !(r "login" flatDenyFirst).ok;
           # A substack is atomic for jump counting: internal jumps neither
           # block a lock screen nor a policy substack above the anchor.
-          assert (placement.computePlacement { profile = "lock"; others = lockSubStack; innerOf = commonAuthJumpInner; }).ok;
+          assert (placement.computePlacement { profile = "lock"; others = lockSubStack; innerOf = commonAuthJumpInner; }).ok
+            && (placement.computePlacement { profile = "lock"; others = lockSubStack; innerOf = commonAuthJumpInner; }).unsealOrder == 10950;
           assert (placement.computePlacement { profile = "login"; others = policyFirst; innerOf = policySubJumpInner; }).ok;
           # A fatal password rule above the anchor makes the face line dead,
           # directly or inside a preceding delegation.

@@ -802,3 +802,66 @@ fn a_service_is_not_wired_while_a_nested_shared_stack_is_missing() {
     assert_eq!(readable.change, PlannedChange::Wire, "{readable}");
     assert!(content_has_module(&std::fs::read_to_string(&etc).unwrap()));
 }
+
+/// A dangling symlink on a `vendor: None` service (such as `ly` or
+/// `cinnamon-screensaver`) must fail closed on both enable and disable
+/// instead of silently reporting `NotInstalled` or `NotWired`.
+#[test]
+fn dangling_symlink_on_vendor_none_service_fails_closed_on_enable_and_disable() {
+    let dir = TestDir::new("dangling-vendor-none");
+    let etc = dir.0.join("ly");
+    let bak = dir.0.join(format!("ly{BACKUP}"));
+    std::os::unix::fs::symlink(dir.0.join("missing-target"), &etc).unwrap();
+    let svc = Svc {
+        etc: leak(&etc),
+        vendor: None,
+    };
+    let wire = |c: &str| wire_greeter_impl(c, true, false, true);
+
+    for apply in [false, true] {
+        let on_err = wire_service(&svc, true, apply, &wire)
+            .err()
+            .expect("dangling symlink must fail closed on enable");
+        assert!(
+            on_err.contains("dangling") || on_err.contains("symlink"),
+            "apply={apply}: {on_err}"
+        );
+        assert!(std::fs::symlink_metadata(&etc)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        let off_err = wire_service(&svc, false, apply, &wire)
+            .err()
+            .expect("dangling symlink must fail closed on disable without backup");
+        assert!(
+            off_err.contains("dangling") || off_err.contains("symlink"),
+            "apply={apply}: {off_err}"
+        );
+        assert!(std::fs::symlink_metadata(&etc)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    // Even when a `.pre-irlume` backup sits beside it, disable still fails closed
+    // and never touches the symlink or the backup.
+    std::fs::write(&bak, "auth include system-login\n").unwrap();
+    for apply in [false, true] {
+        let off_err = wire_service(&svc, false, apply, &wire)
+            .err()
+            .expect("dangling symlink must fail closed on disable with backup");
+        assert!(
+            off_err.contains("dangling") || off_err.contains("symlink"),
+            "apply={apply}: {off_err}"
+        );
+        assert!(std::fs::symlink_metadata(&etc)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&bak).unwrap(),
+            "auth include system-login\n"
+        );
+    }
+}

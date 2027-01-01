@@ -5376,6 +5376,51 @@ fn login_reconcile_keeps_a_login_stack_the_writer_declines() {
     }
 }
 
+/// Upgrading an existing `ly` stack wired under the old `facefirst` profile
+/// (even when `begin`, `reseal`, and `defer_wallet` are already current)
+/// migrates it to `ondemand` during `irlume login reconcile`, and a second
+/// reconcile is a no-op.
+#[test]
+fn login_reconcile_migrates_ly_facefirst_to_ondemand() {
+    let login = LegacyLogin::with_stack(
+        "ly-facefirst-to-ondemand",
+        false,
+        true,
+        "auth optional pam_irlume.so begin reseal service=plasmalogin\nauth required pam_nologin.so\nauth sufficient pam_irlume.so unseal ondemand kr defer_wallet\nauth include system-auth\nauth optional pam_irlume.so reseal\naccount include system-auth\nsession include system-auth\nsession optional pam_irlume.so reseal\n",
+    );
+    let ly_path = login.etc.join("ly");
+    std::fs::write(
+        &ly_path,
+        "#%PAM-1.0\n\
+         auth optional pam_irlume.so begin reseal service=ly\n\
+         auth sufficient pam_irlume.so unseal facefirst kr defer_wallet\n\
+         auth include system-auth\n\
+         auth optional pam_irlume.so reseal\n\
+         account include system-auth\n\
+         session include system-auth\n\
+         session optional pam_irlume.so reseal\n",
+    )
+    .unwrap();
+
+    let (code, out, err) = login.reconcile();
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(err.contains(EARLIER_RECIPE), "{out}\n{err}");
+    let after = std::fs::read_to_string(&ly_path).unwrap();
+    assert!(
+        after.contains("pam_irlume.so unseal ondemand kr defer_wallet")
+            && !after.contains("facefirst"),
+        "reconcile must migrate ly from facefirst to ondemand:\n{after}\n{out}\n{err}"
+    );
+
+    let (code, out, err) = login.reconcile();
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(
+        !err.contains(REAPPLYING),
+        "second reconcile must not rewrite migrated ly:\n{out}\n{err}"
+    );
+    assert_eq!(std::fs::read_to_string(&ly_path).unwrap(), after);
+}
+
 /// `login reconcile` as root keeps irlume's own overrides in step with their
 /// vendor files, and touches nothing else: a file an administrator edited
 /// stays byte for byte, one written by an older release that still matches
@@ -6154,11 +6199,13 @@ impl LightdmBed {
         ] {
             std::fs::write(pam.join(name), content).unwrap();
         }
-        std::os::unix::fs::symlink(
-            "/usr/lib/systemd/system/lightdm.service",
-            units.join("display-manager.service"),
+        std::fs::write(
+            units.join("lightdm.service"),
+            "[Service]\nExecStart=/usr/sbin/lightdm\n",
         )
         .unwrap();
+        std::os::unix::fs::symlink("lightdm.service", units.join("display-manager.service"))
+            .unwrap();
         serve(&sock(&sb), move |req| match req {
             Request::Health => Response::Health {
                 tier: tier.into(),
@@ -6619,11 +6666,12 @@ fn a_token_arm_is_refused_before_sealing_where_gnome_keyring_was_never_initializ
          session optional pam_irlume.so reseal\n",
     )
     .unwrap();
-    std::os::unix::fs::symlink(
-        "/usr/lib/systemd/system/gdm.service",
-        units.join("display-manager.service"),
+    std::fs::write(
+        units.join("gdm.service"),
+        "[Service]\nExecStart=/usr/sbin/gdm\n",
     )
     .unwrap();
+    std::os::unix::fs::symlink("gdm.service", units.join("display-manager.service")).unwrap();
     let arm = |owned: &str| {
         // Non-root user namespace in the host's PID namespace: the session
         // check reads the fake gnome-keyring's pid from its socket and its

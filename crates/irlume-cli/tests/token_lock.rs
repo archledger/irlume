@@ -32,8 +32,13 @@ impl RaceFixture {
         ] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
+        std::fs::write(
+            root.join("units/system/lightdm.service"),
+            "[Service]\nExecStart=/usr/sbin/lightdm\n",
+        )
+        .unwrap();
         std::os::unix::fs::symlink(
-            "/usr/lib/systemd/system/lightdm.service",
+            "lightdm.service",
             root.join("units/system/display-manager.service"),
         )
         .unwrap();
@@ -282,8 +287,13 @@ fn helper_transfers_exclusion_only_after_proving_session_delivery() {
     ] {
         std::fs::create_dir_all(root.join(dir)).unwrap();
     }
+    std::fs::write(
+        root.join("units/system/lightdm.service"),
+        "[Service]\nExecStart=/usr/sbin/lightdm\n",
+    )
+    .unwrap();
     std::os::unix::fs::symlink(
-        "/usr/lib/systemd/system/lightdm.service",
+        "lightdm.service",
         root.join("units/system/display-manager.service"),
     )
     .unwrap();

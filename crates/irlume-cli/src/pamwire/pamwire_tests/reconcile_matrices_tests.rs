@@ -2277,3 +2277,325 @@ fn fp_keyring_wired_resolves_vendor_paths_and_fails_closed_on_unreadable_or_non_
         (fp_etc.clone(), fp_vendor.clone()),
     ]));
 }
+
+#[test]
+fn active_display_manager_handles_nixos_masked_dangling_and_preset_units() {
+    // (a) NixOS display-manager.service -> /nix/store/<hash>-unit-display-manager.service/display-manager.service
+    //     resolves the real DM from ExecStart (direct binary or wrapper script).
+    for (bin, want) in [
+        ("/nix/store/aaa-sddm-0.21/bin/sddm", "sddm"),
+        ("/nix/store/bbb-gdm-49/bin/gdm", "gdm"),
+        ("/nix/store/ccc-lightdm-1.32/sbin/lightdm", "lightdm"),
+        (
+            "/nix/store/ddd-cosmic-greeter-1.0/bin/cosmic-greeter --config /etc/cosmic",
+            "cosmic-greeter",
+        ),
+        ("-/nix/store/eee-plasmalogin/bin/plasmalogin", "plasmalogin"),
+    ] {
+        let dir = TestDir::new(&format!("dm-nixos-{want}"));
+        let store_unit_dir = dir.0.join("nix/store/abc123-unit-display-manager.service");
+        let etc_systemd = dir.0.join("etc/systemd/system");
+        std::fs::create_dir_all(&store_unit_dir).unwrap();
+        std::fs::create_dir_all(&etc_systemd).unwrap();
+        std::fs::write(
+            store_unit_dir.join("display-manager.service"),
+            format!("[Unit]\nDescription=Display Manager\n[Service]\nExecStart={bin}\n"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "/nix/store/abc123-unit-display-manager.service/display-manager.service",
+            etc_systemd.join("display-manager.service"),
+        )
+        .unwrap();
+        assert_eq!(
+            active_display_manager_in(&dir.0).as_deref(),
+            Some(want),
+            "NixOS ExecStart={bin}"
+        );
+    }
+
+    // NixOS wrapper script (`display-manager-start` exec'ing lightdm) and
+    // openSUSE `display-manager-legacy.service` with `ExecStart = ...`.
+    {
+        let dir = TestDir::new("dm-nixos-wrapper");
+        let store_unit_dir = dir.0.join("nix/store/wrap-unit-display-manager.service");
+        let etc_systemd = dir.0.join("etc/systemd/system");
+        std::fs::create_dir_all(&store_unit_dir).unwrap();
+        std::fs::create_dir_all(&etc_systemd).unwrap();
+        std::fs::write(
+            dir.0.join("nix/store/wrap-display-manager-start"),
+            "#!/bin/sh\nexec /nix/store/pkg-lightdm/sbin/lightdm\n",
+        )
+        .unwrap();
+        std::fs::write(
+            store_unit_dir.join("display-manager.service"),
+            "[Service]\nExecStart = /nix/store/wrap-display-manager-start\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "/nix/store/wrap-unit-display-manager.service/display-manager.service",
+            etc_systemd.join("display-manager.service"),
+        )
+        .unwrap();
+        assert_eq!(
+            active_display_manager_in(&dir.0).as_deref(),
+            Some("lightdm")
+        );
+    }
+    {
+        let dir = TestDir::new("dm-opensuse-legacy");
+        let usr_systemd = dir.0.join("usr/lib/systemd/system");
+        let etc_systemd = dir.0.join("etc/systemd/system");
+        std::fs::create_dir_all(&usr_systemd).unwrap();
+        std::fs::create_dir_all(&etc_systemd).unwrap();
+        std::fs::write(
+            usr_systemd.join("display-manager-legacy.service"),
+            "[Service]\nExecStart=/usr/bin/sddm\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "/usr/lib/systemd/system/display-manager-legacy.service",
+            etc_systemd.join("display-manager.service"),
+        )
+        .unwrap();
+        assert_eq!(active_display_manager_in(&dir.0).as_deref(), Some("sddm"));
+    }
+
+    // (b) Masked `/dev/null` in `/etc/systemd/system/display-manager.service`
+    //     blocks lower-priority preset `/usr/lib` and falls back to `.wants`.
+    {
+        let dir = TestDir::new("dm-masked-wants");
+        let etc_systemd = dir.0.join("etc/systemd/system");
+        let wants = etc_systemd.join("multi-user.target.wants");
+        let usr_systemd = dir.0.join("usr/lib/systemd/system");
+        std::fs::create_dir_all(&wants).unwrap();
+        std::fs::create_dir_all(&usr_systemd).unwrap();
+        std::fs::write(
+            usr_systemd.join("gdm.service"),
+            "[Service]\nExecStart=/usr/bin/gdm\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("gdm.service", usr_systemd.join("display-manager.service"))
+            .unwrap();
+        std::os::unix::fs::symlink("/dev/null", etc_systemd.join("display-manager.service"))
+            .unwrap();
+        std::fs::write(
+            usr_systemd.join("ly@.service"),
+            "[Service]\nExecStart=/usr/bin/ly-dm\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "/usr/lib/systemd/system/ly@.service",
+            wants.join("ly@tty2.service"),
+        )
+        .unwrap();
+        assert_eq!(active_display_manager_in(&dir.0).as_deref(), Some("ly"));
+
+        // Masking the template unit skips the `.wants` entry cleanly.
+        std::os::unix::fs::symlink("/dev/null", etc_systemd.join("ly@.service")).unwrap();
+        assert_eq!(active_display_manager_in(&dir.0), None);
+    }
+
+    // (c) Dangling `/etc/systemd/system/display-manager.service` does not block
+    //     `.wants` fallback (or lower-priority valid display-manager.service).
+    {
+        let dir = TestDir::new("dm-dangling-fallback");
+        let etc_systemd = dir.0.join("etc/systemd/system");
+        let wants = etc_systemd.join("multi-user.target.wants");
+        let usr_systemd = dir.0.join("usr/lib/systemd/system");
+        std::fs::create_dir_all(&wants).unwrap();
+        std::fs::create_dir_all(&usr_systemd).unwrap();
+        std::os::unix::fs::symlink(
+            "/usr/lib/systemd/system/removed-dm.service",
+            etc_systemd.join("display-manager.service"),
+        )
+        .unwrap();
+        std::fs::write(
+            usr_systemd.join("ly@.service"),
+            "[Service]\nExecStart=/usr/bin/ly-dm\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "/usr/lib/systemd/system/ly@.service",
+            wants.join("ly@tty2.service"),
+        )
+        .unwrap();
+        assert_eq!(active_display_manager_in(&dir.0).as_deref(), Some("ly"));
+    }
+
+    // (d) Preset-only `/usr/lib/systemd/system/display-manager.service`, and
+    //     `/run` taking priority over `/usr/lib`.
+    {
+        let dir = TestDir::new("dm-preset-priority");
+        let usr_systemd = dir.0.join("usr/lib/systemd/system");
+        let run_systemd = dir.0.join("run/systemd/system");
+        std::fs::create_dir_all(&usr_systemd).unwrap();
+        std::fs::create_dir_all(&run_systemd).unwrap();
+        std::fs::write(
+            usr_systemd.join("sddm.service"),
+            "[Service]\nExecStart=/usr/bin/sddm\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("sddm.service", usr_systemd.join("display-manager.service"))
+            .unwrap();
+        assert_eq!(active_display_manager_in(&dir.0).as_deref(), Some("sddm"));
+
+        std::fs::write(
+            usr_systemd.join("gdm.service"),
+            "[Service]\nExecStart=/usr/bin/gdm\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "/usr/lib/systemd/system/gdm.service",
+            run_systemd.join("display-manager.service"),
+        )
+        .unwrap();
+        assert_eq!(active_display_manager_in(&dir.0).as_deref(), Some("gdm"));
+    }
+
+    // (e) Relative/non-canonical `/dev/null` masks (`../../../dev/null`,
+    //     `/etc/../dev/null`) still mask lower-priority presets, runtime masks
+    //     in `/run/systemd/system/` mask `.wants` entries unless overridden by
+    //     `/etc`, and `<root>/../../...` symlink/wrapper traversals stay
+    //     clamped inside `root`. Also `ExecStart=` before `[Service]` is ignored.
+    {
+        let dir = TestDir::new("dm-relative-mask-and-clamp");
+        let root = dir.0.join("subroot");
+        let etc_systemd = root.join("etc/systemd/system");
+        let run_systemd = root.join("run/systemd/system");
+        let wants = etc_systemd.join("multi-user.target.wants");
+        let usr_systemd = root.join("usr/lib/systemd/system");
+        std::fs::create_dir_all(&wants).unwrap();
+        std::fs::create_dir_all(&run_systemd).unwrap();
+        std::fs::create_dir_all(&usr_systemd).unwrap();
+
+        // Preset in /usr/lib points to gdm.service.
+        std::fs::write(
+            usr_systemd.join("gdm.service"),
+            "[Service]\nExecStart=/usr/bin/gdm\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("gdm.service", usr_systemd.join("display-manager.service"))
+            .unwrap();
+
+        // Relative `../../../dev/null` mask in /etc must block /usr/lib preset
+        // and fall back to `.wants` (ly).
+        std::os::unix::fs::symlink(
+            "../../../dev/null",
+            etc_systemd.join("display-manager.service"),
+        )
+        .unwrap();
+        std::fs::write(
+            usr_systemd.join("ly@.service"),
+            "[Service]\nExecStart=/usr/bin/ly-dm\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "/usr/lib/systemd/system/ly@.service",
+            wants.join("ly@tty2.service"),
+        )
+        .unwrap();
+        assert_eq!(active_display_manager_in(&root).as_deref(), Some("ly"));
+
+        // Non-canonical `/etc/../dev/null` mask behaves identically.
+        std::fs::remove_file(etc_systemd.join("display-manager.service")).unwrap();
+        std::os::unix::fs::symlink(
+            "/etc/../dev/null",
+            etc_systemd.join("display-manager.service"),
+        )
+        .unwrap();
+        assert_eq!(active_display_manager_in(&root).as_deref(), Some("ly"));
+
+        // Runtime mask (`systemctl mask --runtime ly@.service` in `/run`) skips
+        // the `.wants` entry unless `/etc` has a live override file.
+        std::os::unix::fs::symlink("/dev/null", run_systemd.join("ly@.service")).unwrap();
+        assert_eq!(active_display_manager_in(&root), None);
+        std::fs::write(
+            etc_systemd.join("ly@.service"),
+            "[Service]\nExecStart=/usr/bin/ly-dm\n",
+        )
+        .unwrap();
+        assert_eq!(active_display_manager_in(&root).as_deref(), Some("ly"));
+
+        // `<root>/../../...` traversal in a unit symlink or wrapper ExecStart
+        // must stay clamped inside `root` rather than reading sibling files
+        // outside `root`.
+        let outside = dir.0.join("escaped.service");
+        std::fs::write(&outside, "[Service]\nExecStart=/usr/bin/sddm\n").unwrap();
+        let outside_script = dir.0.join("escaped-wrapper");
+        std::fs::write(&outside_script, "#!/bin/sh\nexec /usr/bin/sddm\n").unwrap();
+        std::fs::remove_file(etc_systemd.join("display-manager.service")).unwrap();
+        std::os::unix::fs::symlink(
+            root.join("../escaped.service"),
+            etc_systemd.join("display-manager.service"),
+        )
+        .unwrap();
+        // Traversal clamps to `<root>/escaped.service` (absent), so it falls
+        // through to the valid `/usr/lib` preset (`gdm`), never reading `outside`.
+        assert_eq!(active_display_manager_in(&root).as_deref(), Some("gdm"));
+
+        // Same clamp for wrapper script `ExecStart=`, plus ignore `ExecStart=`
+        // appearing before any `[Service]` header.
+        std::fs::remove_file(etc_systemd.join("display-manager.service")).unwrap();
+        std::fs::write(
+            etc_systemd.join("display-manager.service"),
+            format!(
+                "ExecStart=/usr/bin/sddm\n[Service]\nExecStart={}\n",
+                root.join("../escaped-wrapper").display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            active_display_manager_in(&root).as_deref(),
+            Some("display-manager")
+        );
+    }
+
+    // (f) A live literal instance (`ly@tty2.service` in `/etc` or `/usr/lib`)
+    //     takes precedence over a masked template (`ly@.service -> /dev/null`),
+    //     while a `.wants` link backed only by the masked template is skipped.
+    {
+        let dir = TestDir::new("dm-literal-instance-beats-template-mask");
+        let etc_systemd = dir.0.join("etc/systemd/system");
+        let wants = etc_systemd.join("multi-user.target.wants");
+        let usr_systemd = dir.0.join("usr/lib/systemd/system");
+        std::fs::create_dir_all(&wants).unwrap();
+        std::fs::create_dir_all(&usr_systemd).unwrap();
+
+        // Template is masked in /etc, while /usr/lib ships a literal instance
+        // `ly@tty2.service` that `.wants/ly@tty2.service` links to.
+        std::fs::write(
+            usr_systemd.join("ly@.service"),
+            "[Service]\nExecStart=/usr/bin/ly-dm\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("/dev/null", etc_systemd.join("ly@.service")).unwrap();
+        std::fs::write(
+            usr_systemd.join("ly@tty2.service"),
+            "[Service]\nExecStart=/usr/bin/ly-dm\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "/usr/lib/systemd/system/ly@tty2.service",
+            wants.join("ly@tty2.service"),
+        )
+        .unwrap();
+        assert_eq!(active_display_manager_in(&dir.0).as_deref(), Some("ly"));
+
+        // Masking the literal instance itself in /etc still masks it.
+        std::os::unix::fs::symlink("/dev/null", etc_systemd.join("ly@tty2.service")).unwrap();
+        assert_eq!(active_display_manager_in(&dir.0), None);
+        std::fs::remove_file(etc_systemd.join("ly@tty2.service")).unwrap();
+
+        // Removing the literal instance so `.wants/ly@tty2.service` falls back
+        // to the masked template `ly@.service` skips `ly`.
+        std::fs::remove_file(usr_systemd.join("ly@tty2.service")).unwrap();
+        std::fs::remove_file(wants.join("ly@tty2.service")).unwrap();
+        std::os::unix::fs::symlink(
+            "/usr/lib/systemd/system/ly@.service",
+            wants.join("ly@tty2.service"),
+        )
+        .unwrap();
+        assert_eq!(active_display_manager_in(&dir.0), None);
+    }
+}

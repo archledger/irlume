@@ -130,20 +130,24 @@ let
 
   # Modules that may sit inside a stack the face success skips whole (an
   # include anchor's expansion, or a substack the jump clears): password
-  # verification, the keyring handoff modules, and the denial terminator.
-  # On a cold login whose face match set the login password as PAM_AUTHTOK,
-  # kr makes the face line return IGNORE, so those rules run with it; their
-  # being skipped otherwise is fine. Anything else - an allowlist
+  # verification, non-required fingerprint auth (`pam_fprintd.so`; `gate`
+  # still rejects `required`/`requisite`), the keyring handoff modules
+  # (`pam_kwallet*`, `pam_gnome_keyring`, `pam_oo7`), and the denial
+  # terminator. On a cold login whose face match set the login password as
+  # PAM_AUTHTOK, kr makes the face line return IGNORE, so those rules run with
+  # it; their being skipped otherwise is fine. Anything else - an allowlist
   # (sufficient pam_succeed_if), faillock, nologin, an exec, a permit - is
   # policy or a side effect the face path would silently skip, so the
   # wiring is refused as unproven.
   skippedSafeModules = [
     "pam_unix.so"
     "pam_deny.so"
+    "pam_fprintd.so"
     "pam_kwallet.so"
     "pam_kwallet5.so"
     "pam_kwallet6.so"
     "pam_gnome_keyring.so"
+    "pam_oo7.so"
   ];
   # Keep a trailing empty component: baseNameOf normalizes a final slash
   # and would mistake an unloadable "pam_unix.so/" for the real module.
@@ -549,17 +553,83 @@ in
       rendered = lib.sort (a: b: a.order < b.order) (lib.filter (r: r.enable) others);
       reject = reason: { ok = false; reason = "services.irlume.pam wiring: ${reason}; wire the service manually."; };
 
-      # A lock screen grants outright at a fixed order; only the existing-
-      # jump guard applies to it.
+      # A lock screen grants outright (`sufficient`, no `kr`, no landing).
+      # Compute an unoccupied slot dynamically via `slotBefore` ahead of the
+      # earliest known password delegation, `pam_unix.so`, or non-required
+      # `pam_fprintd.so` (`sufficient`/`optional`, never `required`/`requisite`)
+      # rule, falling back to the first delegation, first enabled rule, or
+      # 11000 on an empty chain. This avoids order collisions with rules at
+      # order 11000 (such as `pam_ussh`), keeps `pam_irlume.so` ahead of
+      # blocking `fprintAuth` (`pam_fprintd.so` at order 11400) and `pam_unix`,
+      # and ensures `useDefaultRules = false` lock stacks delegating
+      # `substack login` at order 10100 run face auth before the substack.
+      lockAnchor =
+        let
+          firstNamed = if named == [ ] then null else lib.head named;
+          firstDeleg = if delegating == [ ] then null else lib.head delegating;
+          firstFprint =
+            let
+              fprintRules = lib.filter (
+                r:
+                moduleName r.modulePath == "pam_fprintd.so"
+                && (
+                  let c = norm r.control;
+                  in c == "sufficient" || c == "optional"
+                )
+              ) rendered;
+            in
+            if fprintRules == [ ] then null else lib.head fprintRules;
+          preferred = lib.filter (r: r != null) [
+            firstNamed
+            firstUnix
+            firstFprint
+          ];
+          earliestPreferred = lib.foldl' (
+            acc: r: if acc == null || r.order < acc.order then r else acc
+          ) null preferred;
+        in
+        if earliestPreferred != null then
+          earliestPreferred
+        else if firstDeleg != null then
+          firstDeleg
+        else if rendered != [ ] then
+          lib.head rendered
+        else
+          null;
+
       lockResult =
-        let j = anyJump { inherit innerOf; seen = [ ]; rules = others; };
+        let
+          j = anyJump { inherit innerOf; seen = [ ]; rules = others; };
+          up =
+            if lockAnchor == null then
+              [ ]
+            else
+              lib.filter (r: r.order < lockAnchor.order) others;
+          fatalResult = fatalAbove { inherit innerOf; seen = [ ]; rules = up; };
+          before =
+            if lockAnchor == null then
+              { slot = 11000; }
+            else
+              slotBefore { rendered = rendered; anchor = lockAnchor; };
         in
         if j ? jump then
           reject "the chain already contains a numeric jump on '${j.jump.name}' (${j.jump.control}) whose destination an insertion could change"
         else if j ? unproven then
           reject "the chain cannot be inspected: ${j.unproven}"
+        else if fatalResult ? fatal then
+          reject "the ${norm fatalResult.fatal.control} rule '${fatalResult.fatal.name}' runs before '${lockAnchor.name}', so a sufficient face grant cannot succeed"
+        else if fatalResult ? unproven then
+          reject "a delegation above '${lockAnchor.name}' cannot be inspected: ${fatalResult.unproven}"
+        else if before ? bad then
+          reject before.bad
         else
-          { ok = true; unsealOrder = 11000; unsealControl = "sufficient"; landingEnable = false; landingOrder = 11000; };
+          {
+            ok = true;
+            unsealOrder = before.slot;
+            unsealControl = "sufficient";
+            landingEnable = false;
+            landingOrder = before.slot;
+          };
 
       # libpam expands include and substack into the auth flow, so both can
       # carry the password chain for anchoring purposes; which control the

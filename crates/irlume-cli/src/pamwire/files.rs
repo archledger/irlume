@@ -15,10 +15,6 @@ use super::stanzas::*;
 use super::{vendor_gone_service, Svc, ALL_LOCK_SURFACES, FP_GREETERS, GREETERS, POLKIT, SUDO};
 use std::path::{Path, PathBuf};
 
-pub(super) fn read(p: &str) -> Result<String, String> {
-    std::fs::read_to_string(p).map_err(|e| format!("read {p}: {e}"))
-}
-
 /// A file's text, or `None` when it does not exist. Any other failure is an
 /// error: a file that cannot be read is not an absent one.
 pub(super) fn read_optional(p: &Path) -> Result<Option<String>, String> {
@@ -57,47 +53,33 @@ pub(super) fn read_pam_bytes_follow_bounded(path: &Path) -> std::io::Result<Opti
     read_pam_bytes_bounded_inner(path, true)
 }
 
-fn read_pam_bytes_bounded_inner(
+/// Pin `path` with `O_PATH | O_CLOEXEC` (following symlinks without opening a
+/// device or waiting on a FIFO), verify it is a regular file of at most
+/// `limit` bytes, reopen `/proc/self/fd/<fd>` with `O_NONBLOCK | O_CLOEXEC`,
+/// verify `(dev, ino)` identity, and read at most `limit` bytes.
+pub(super) fn read_regular_file_bounded(
     path: &Path,
-    dangling_is_absent: bool,
-) -> std::io::Result<Option<Vec<u8>>> {
+    limit: u64,
+) -> std::io::Result<(Vec<u8>, std::fs::Metadata)> {
     use std::io::{Error, ErrorKind, Read};
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-    if !dangling_is_absent {
-        match std::fs::symlink_metadata(path) {
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        }
-    }
-    let pinned = match std::fs::OpenOptions::new()
+    let pinned = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound && dangling_is_absent => return Ok(None),
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            return Err(Error::new(
-                ErrorKind::InvalidData,
-                format!("dangling or vanished PAM stack: {e}"),
-            ));
-        }
-        Err(e) => return Err(e),
-    };
+        .open(path)?;
     let meta = pinned.metadata()?;
     if !meta.is_file() {
         return Err(Error::new(
             ErrorKind::InvalidData,
-            "PAM stack is not a regular file",
+            "file is not a regular file",
         ));
     }
-    if meta.len() > PAM_STACK_MAX_BYTES as u64 {
+    if meta.len() > limit {
         return Err(Error::new(
             ErrorKind::InvalidData,
-            "PAM stack exceeds 64 KiB",
+            format!("file exceeds {limit} bytes"),
         ));
     }
     let file = std::fs::OpenOptions::new()
@@ -106,21 +88,42 @@ fn read_pam_bytes_bounded_inner(
         .open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))?;
     let opened = file.metadata()?;
     if !opened.is_file() || (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "PAM stack identity changed",
-        ));
+        return Err(Error::new(ErrorKind::InvalidData, "file identity changed"));
     }
+    // Metadata is not a read bound: the file can grow or report length zero.
     let mut bytes = Vec::new();
-    file.take(PAM_STACK_MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > PAM_STACK_MAX_BYTES {
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
         return Err(Error::new(
             ErrorKind::InvalidData,
-            "PAM stack exceeds 64 KiB",
+            format!("file exceeds {limit} bytes"),
         ));
     }
-    Ok(Some(bytes))
+    Ok((bytes, opened))
+}
+
+fn read_pam_bytes_bounded_inner(
+    path: &Path,
+    dangling_is_absent: bool,
+) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::{Error, ErrorKind};
+
+    if !dangling_is_absent {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+    match read_regular_file_bounded(path, PAM_STACK_MAX_BYTES as u64) {
+        Ok((bytes, _meta)) => Ok(Some(bytes)),
+        Err(e) if e.kind() == ErrorKind::NotFound && dangling_is_absent => Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("dangling or vanished PAM stack: {e}"),
+        )),
+        Err(e) => Err(e),
+    }
 }
 
 /// Join Linux-PAM backslash line continuations matching upstream
@@ -397,83 +400,70 @@ pub(super) struct RawPamScan {
     pub(super) includes: Vec<PathBuf>,
 }
 
+/// Advance past the next raw PAM field (`[...]` or whitespace-delimited token),
+/// returning `Err(())` for an unclosed bracketed field.
+fn next_raw_field<'a>(rest: &mut &'a [u8]) -> Result<Option<&'a [u8]>, ()> {
+    let s = trim_pam_start(rest);
+    if s.is_empty() {
+        *rest = s;
+        return Ok(None);
+    }
+    if s[0] == b'[' {
+        let close = find_bracket_close(&s[1..]).ok_or(())?;
+        *rest = &s[close + 2..];
+        return Ok(Some(&s[1..close + 1]));
+    }
+    let end = s.iter().position(|&b| is_pam_ws(b)).unwrap_or(s.len());
+    *rest = &s[end..];
+    Ok(Some(&s[..end]))
+}
+
+/// Whether `raw_type` (with any surrounding brackets already removed by
+/// [`next_raw_field`]) is Debian's `@include` directive, matching libpam's
+/// case-insensitive check and optional leading `-` (`@INCLUDE`, `-@include`,
+/// `-@INCLUDE`, `[@include]`, `[-@include]`).
+fn is_raw_at_include(raw_type: &[u8]) -> bool {
+    let kind = raw_type.strip_prefix(b"-").unwrap_or(raw_type);
+    kind.eq_ignore_ascii_case(b"@include")
+}
+
 /// Extract the target path/service from an `@include <target>` or
 /// `<type> include|substack <target>` rule (after continuation joining and
-/// `#` comment stripping). Returns `Err(())` for a syntactically malformed
-/// include directive so fail-closed callers treat the file as unverifiable.
+/// `#` comment stripping). Matches `@include` case-insensitively with an
+/// optional leading `-` and unwraps bracketed `[include]` / `[substack]`
+/// controls, mirroring `grammar.rs`. Returns `Err(())` for a syntactically
+/// malformed include directive so fail-closed callers treat the file as
+/// unverifiable.
 fn extract_pam_include(code: &[u8]) -> Result<Option<PathBuf>, ()> {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt as _;
 
-    let s = trim_pam_start(code);
-    if s.is_empty() {
+    let mut rest = code;
+    let Some(raw_type) = next_raw_field(&mut rest)? else {
         return Ok(None);
-    }
-    if s[0] == b'@' {
-        let Some(rest) = s.strip_prefix(b"@include") else {
-            return Ok(None);
-        };
-        if rest.first().is_none_or(|&b| !is_pam_ws(b)) {
-            return Ok(None);
-        }
-        let target_slice = trim_pam_start(rest);
-        if target_slice.is_empty() {
-            return Err(());
-        }
-        let target = if target_slice[0] == b'[' {
-            let close = find_bracket_close(&target_slice[1..]).ok_or(())?;
-            &target_slice[1..close + 1]
-        } else {
-            let end = target_slice
-                .iter()
-                .position(|&b| is_pam_ws(b))
-                .unwrap_or(target_slice.len());
-            &target_slice[..end]
-        };
+    };
+    if is_raw_at_include(raw_type) {
+        let target = next_raw_field(&mut rest)?.ok_or(())?;
         if target.is_empty() {
             return Err(());
         }
         return Ok(Some(PathBuf::from(OsStr::from_bytes(target))));
     }
-
-    // Field 1: type (e.g. `auth`, `-session`, or bracketed `[auth]`).
-    let after_type = if s[0] == b'[' {
-        let close = find_bracket_close(&s[1..]).ok_or(())?;
-        trim_pam_start(&s[close + 2..])
-    } else {
-        let Some(type_end) = s.iter().position(|&b| is_pam_ws(b)) else {
-            return Ok(None);
-        };
-        trim_pam_start(&s[type_end..])
-    };
-    if after_type.is_empty() || after_type[0] == b'[' {
+    let kind = raw_type.strip_prefix(b"-").unwrap_or(raw_type);
+    if kind.starts_with(b"@") {
         return Ok(None);
     }
 
-    // Field 2: control (`include` or `substack`).
-    let Some(ctrl_end) = after_type.iter().position(|&b| is_pam_ws(b)) else {
+    // Field 2: control (`include` or `substack`, bare or bracketed).
+    let Some(ctrl) = next_raw_field(&mut rest)? else {
         return Ok(None);
     };
-    let ctrl = &after_type[..ctrl_end];
     if !ctrl.eq_ignore_ascii_case(b"include") && !ctrl.eq_ignore_ascii_case(b"substack") {
         return Ok(None);
     }
-    let after_ctrl = trim_pam_start(&after_type[ctrl_end..]);
-    if after_ctrl.is_empty() {
-        return Err(());
-    }
 
     // Field 3: target service name or path.
-    let target = if after_ctrl[0] == b'[' {
-        let close = find_bracket_close(&after_ctrl[1..]).ok_or(())?;
-        &after_ctrl[1..close + 1]
-    } else {
-        let end = after_ctrl
-            .iter()
-            .position(|&b| is_pam_ws(b))
-            .unwrap_or(after_ctrl.len());
-        &after_ctrl[..end]
-    };
+    let target = next_raw_field(&mut rest)?.ok_or(())?;
     if target.is_empty() {
         return Err(());
     }
@@ -501,18 +491,14 @@ pub(super) fn scan_pam_bytes(bytes: &[u8], is_pam_conf: bool) -> RawPamScan {
             None => trimmed,
         };
         let rule_slice = if is_pam_conf {
-            let s = trim_pam_start(code);
-            if s.starts_with(b"@include") {
-                s
-            } else if s.first() == Some(&b'[') {
-                match find_bracket_close(&s[1..]) {
-                    Some(close) => trim_pam_start(&s[close + 2..]),
-                    None => continue,
-                }
-            } else {
-                match s.iter().position(|&b| is_pam_ws(b)) {
-                    Some(svc_end) => trim_pam_start(&s[svc_end..]),
-                    None => continue,
+            let mut probe = code;
+            match next_raw_field(&mut probe) {
+                Ok(Some(first)) if is_raw_at_include(first) => code,
+                Ok(Some(_)) => trim_pam_start(probe),
+                Ok(None) => continue,
+                Err(()) => {
+                    malformed_include = true;
+                    continue;
                 }
             }
         } else {

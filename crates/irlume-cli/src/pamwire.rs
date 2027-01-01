@@ -2230,45 +2230,61 @@ fn polkit_stanza_stale(etc: &Path) -> bool {
     })
 }
 
-/// A pre-deferral or pre-attempt-reset login must be refreshed even when its
-/// vendor files did not change. Reuse the normal writer's gate/jump checks rather
-/// than appending arguments to a possibly administrator-edited PAM rule.
+/// Whether one login service carries a pre-deferral, pre-attempt-reset, or
+/// pre-`ondemand` `ly` (`facefirst`) recipe that reconcile must refresh even
+/// when its vendor files did not change. Reuse the normal writer's gate/jump
+/// checks rather than editing a possibly administrator-customized PAM rule.
 /// The answer comes from the file alone, as [`polkit_stanza_stale`]'s does: a
 /// stack the writer declines to change stays stale, and each reconcile run
 /// examines it again and says so.
-fn login_recipe_stale() -> bool {
-    GREETERS.iter().chain(FP_GREETERS.iter()).any(|svc| {
-        let Some(path) = service_present(svc) else {
+fn login_service_recipe_stale(svc: &Svc) -> bool {
+    let Some(path) = service_present(svc) else {
+        return false;
+    };
+    let Ok(content) = token::read_stack_file(&path) else {
+        return false;
+    };
+    let service = service_name(svc.etc);
+    let old_face = content.lines().filter_map(irlume_rule).any(|rule| {
+        if rule.phase != "auth" || !rule.args.contains(&"unseal") {
             return false;
-        };
-        let Ok(content) = token::read_stack_file(&path) else {
-            return false;
-        };
-        let old_face = content.lines().filter_map(irlume_rule).any(|rule| {
-            rule.phase == "auth"
-                && rule.args.contains(&"unseal")
-                && !rule.args.contains(&"defer_wallet")
-                && rule
-                    .args
-                    .iter()
-                    .all(|arg| matches!(*arg, "unseal" | "ondemand" | "facefirst" | "kr"))
+        }
+        let pre_defer = !rule.args.contains(&"defer_wallet")
+            && rule
+                .args
+                .iter()
+                .all(|arg| matches!(*arg, "unseal" | "ondemand" | "facefirst" | "kr"));
+        let old_ly_facefirst = service == "ly"
+            && rule.args.contains(&"facefirst")
+            && !rule.args.contains(&"ondemand")
+            && rule
+                .args
+                .iter()
+                .all(|arg| matches!(*arg, "unseal" | "facefirst" | "kr" | "defer_wallet"));
+        pre_defer || old_ly_facefirst
+    });
+    let has_begin = content
+        .lines()
+        .find(|line| is_auth_directive(line) || is_at_include(line))
+        .and_then(irlume_rule)
+        .is_some_and(|rule| {
+            rule.args.contains(&"begin")
+                && rule.args.contains(&"reseal")
+                && rule.args.contains(&format!("service={service}").as_str())
         });
-        let has_begin = content
-            .lines()
-            .find(|line| is_auth_directive(line) || is_at_include(line))
-            .and_then(irlume_rule)
-            .is_some_and(|rule| {
-                rule.args.contains(&"begin")
-                    && rule.args.contains(&"reseal")
-                    && rule
-                        .args
-                        .contains(&format!("service={}", service_name(svc.etc)).as_str())
-            });
-        (old_face || !has_begin)
-            && with_stack_reader(stack_reader(&path.to_string_lossy()), || {
-                session_reaches_reseal(&content, &grammar::read_stack)
-            })
-    })
+    (old_face || !has_begin)
+        && with_stack_reader(stack_reader(&path.to_string_lossy()), || {
+            session_reaches_reseal(&content, &grammar::read_stack)
+        })
+}
+
+/// Whether any installed login greeter carries an earlier irlume recipe that
+/// `irlume login reconcile` should upgrade.
+fn login_recipe_stale() -> bool {
+    GREETERS
+        .iter()
+        .chain(FP_GREETERS.iter())
+        .any(login_service_recipe_stale)
 }
 
 fn wired_surface_regressed(with_login: bool, with_sudo: bool, with_polkit: bool) -> bool {
@@ -2632,6 +2648,7 @@ pub(crate) fn wired_host_pam_paths_in(root: &Path) -> Vec<PathBuf> {
     for kde_fp in [
         "/etc/pam.d/kde-fingerprint",
         "/usr/lib/pam.d/kde-fingerprint",
+        "/usr/etc/pam.d/kde-fingerprint",
     ] {
         file_queue.push_back((join_abs(kde_fp), false, 0));
     }
@@ -2732,52 +2749,320 @@ fn service_name(etc: &str) -> &str {
 /// on a host that plainly has one.
 const WANTS_ONLY_DMS: &[&str] = &["ly"];
 
-/// The `.wants` directories an enabled display manager can land in.
-const WANTS_DIRS: &[&str] = &[
-    "/etc/systemd/system/multi-user.target.wants",
-    "/etc/systemd/system/graphical.target.wants",
+/// `display-manager.service` unit locations in systemd priority order.
+const DISPLAY_MANAGER_UNITS: &[&str] = &[
+    "etc/systemd/system/display-manager.service",
+    "run/systemd/system/display-manager.service",
+    "usr/lib/systemd/system/display-manager.service",
 ];
 
-/// A display manager enabled without a `display-manager.service` symlink.
-///
-/// Deliberately narrow: it matches only names in [`WANTS_ONLY_DMS`], so this
-/// cannot start reporting arbitrary enabled units as the login manager. Returns
-/// the BASE name (`ly@tty2.service` → `ly`), which is what the PAM service and
-/// the rest of the wiring are keyed on.
-fn display_manager_from_wants() -> Option<String> {
-    for dir in WANTS_DIRS {
-        let Ok(entries) = std::fs::read_dir(dir) else {
+/// The `.wants` directories an enabled display manager can land in, in
+/// systemd priority order.
+const WANTS_DIRS: &[&str] = &[
+    "etc/systemd/system/multi-user.target.wants",
+    "etc/systemd/system/graphical.target.wants",
+    "run/systemd/system/multi-user.target.wants",
+    "run/systemd/system/graphical.target.wants",
+    "usr/lib/systemd/system/multi-user.target.wants",
+    "usr/lib/systemd/system/graphical.target.wants",
+];
+
+/// Result of resolving a systemd unit path under a root directory.
+enum UnitTarget {
+    /// Entry does not exist, is a dangling symlink, or is not a regular file.
+    Absent,
+    /// Unit is explicitly masked (`/dev/null` symlink or zero-byte regular file).
+    Masked,
+    /// Resolved non-empty regular unit file path under the root.
+    File(PathBuf),
+}
+
+/// Normalize `path` under `root`, stripping a leading `root` prefix when
+/// `root != "/"` before collapsing `.` and `..` via [`join_under_root`].
+fn clamp_under_root(root: &Path, path: &Path) -> PathBuf {
+    let under = if root != Path::new("/") {
+        path.strip_prefix(root).unwrap_or(path)
+    } else {
+        path
+    };
+    join_under_root(root, under)
+}
+
+/// Follow up to 16 symlink hops from `path` under `root`, distinguishing
+/// masked units (`/dev/null` or empty files), dangling/absent entries, and
+/// live regular unit files without escaping a test fixture root.
+fn resolve_unit_under_root(root: &Path, path: &Path) -> UnitTarget {
+    let null_dev = root.join("dev/null");
+    let mut cur = clamp_under_root(root, path);
+    for _ in 0..=16 {
+        if cur == null_dev {
+            return UnitTarget::Masked;
+        }
+        let meta = match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => meta,
+            Err(_) => return UnitTarget::Absent,
+        };
+        if meta.file_type().is_symlink() {
+            let Ok(target) = std::fs::read_link(&cur) else {
+                return UnitTarget::Absent;
+            };
+            cur = if target.is_absolute() {
+                clamp_under_root(root, &target)
+            } else {
+                let parent = cur.parent().unwrap_or(root);
+                let rel_parent = parent.strip_prefix(root).unwrap_or(Path::new(""));
+                join_under_root(root, &rel_parent.join(&target))
+            };
+            if cur == null_dev {
+                return UnitTarget::Masked;
+            }
+            continue;
+        }
+        if meta.file_type().is_file() {
+            if meta.len() == 0 {
+                return UnitTarget::Masked;
+            }
+            return UnitTarget::File(cur);
+        }
+        return UnitTarget::Absent;
+    }
+    UnitTarget::Absent
+}
+
+/// Map a display-manager executable basename from `ExecStart=` to its base
+/// display-manager name in [`DM_PAM_SERVICES`].
+fn known_dm_from_binary(binary: &str) -> Option<&'static str> {
+    match binary {
+        "gdm" | "gdm-binary" => Some("gdm"),
+        "gdm3" => Some("gdm3"),
+        "sddm" => Some("sddm"),
+        "plasmalogin" => Some("plasmalogin"),
+        "lightdm" => Some("lightdm"),
+        "cosmic-greeter" => Some("cosmic-greeter"),
+        "greetd" => Some("greetd"),
+        "ly" | "ly-dm" => Some("ly"),
+        _ => None,
+    }
+}
+
+/// Extract the first command token from a systemd `ExecStart=` value,
+/// stripping leading systemd modifiers (`-`, `@`, `+`, `!`, `:`) and quotes.
+fn exec_start_command(value: &str) -> Option<&str> {
+    let rest = value
+        .trim_start()
+        .trim_start_matches(['-', '@', '+', '!', ':'])
+        .trim_start();
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some(quoted) = rest.strip_prefix('"') {
+        quoted.split('"').next().filter(|s| !s.is_empty())
+    } else if let Some(quoted) = rest.strip_prefix('\'') {
+        quoted.split('\'').next().filter(|s| !s.is_empty())
+    } else {
+        rest.split_whitespace().next()
+    }
+}
+
+/// Inspect a NixOS `display-manager-start` wrapper script (bounded regular
+/// text file starting with `#!`) for an `exec <path>` invocation of a known DM.
+fn dm_from_wrapper_script(root: &Path, script_cmd: &str) -> Option<String> {
+    let raw_path = Path::new(script_cmd);
+    if !raw_path.is_absolute() {
+        return None;
+    }
+    let script_path = clamp_under_root(root, raw_path);
+    let UnitTarget::File(resolved) = resolve_unit_under_root(root, &script_path) else {
+        return None;
+    };
+    let (bytes, _) =
+        files::read_regular_file_bounded(&resolved, PAM_STACK_MAX_BYTES as u64).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    if !text.starts_with("#!") {
+        return None;
+    }
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(after_exec) = trimmed.strip_prefix("exec") else {
             continue;
         };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(stem) = name.strip_suffix(".service") else {
-                continue;
-            };
-            // Templated or plain: `ly@tty2` and `ly` both answer `ly`.
-            let base = stem.split('@').next().unwrap_or(stem);
-            if WANTS_ONLY_DMS.contains(&base) {
-                return Some(base.to_string());
-            }
+        if !after_exec.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let Some(cmd) = exec_start_command(after_exec) else {
+            continue;
+        };
+        let basename = cmd.rsplit('/').next().unwrap_or(cmd);
+        if let Some(dm) = known_dm_from_binary(basename) {
+            return Some(dm.to_owned());
         }
     }
     None
 }
 
+/// Identify the real display manager from a generic `display-manager.service`
+/// (NixOS `/nix/store/<hash>-unit-display-manager.service/display-manager.service`)
+/// or openSUSE `display-manager-legacy.service` unit file via `ExecStart=`.
+fn dm_from_unit_file(root: &Path, unit_path: &Path) -> Option<String> {
+    let (bytes, _) =
+        files::read_regular_file_bounded(unit_path, PAM_STACK_MAX_BYTES as u64).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    let mut section: Option<&str> = None;
+    let mut exec_starts: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = Some(trimmed);
+            continue;
+        }
+        if section != Some("[Service]") {
+            continue;
+        }
+        if let Some((key, val)) = trimmed.split_once('=') {
+            if key.trim_end() == "ExecStart" {
+                let val = val.trim();
+                if val.is_empty() {
+                    exec_starts.clear();
+                } else {
+                    exec_starts.push(val);
+                }
+            }
+        }
+    }
+    for val in exec_starts.into_iter().rev() {
+        let Some(cmd) = exec_start_command(val) else {
+            continue;
+        };
+        let basename = cmd.rsplit('/').next().unwrap_or(cmd);
+        if let Some(dm) = known_dm_from_binary(basename) {
+            return Some(dm.to_owned());
+        }
+        if let Some(dm) = dm_from_wrapper_script(root, cmd) {
+            return Some(dm);
+        }
+    }
+    None
+}
+
+/// Whether a unit named in a `.wants` directory is masked in systemd priority
+/// order.
+///
+/// Systemd resolves a literal instance (`ly@tty2.service`) across `/etc`,
+/// `/run`, and `/usr/lib` before falling back to its template (`ly@.service`).
+/// A live literal instance therefore takes precedence over a masked template.
+fn wants_unit_is_masked_in(root: &Path, name: &str, base: &str) -> bool {
+    for dir in [
+        "etc/systemd/system",
+        "run/systemd/system",
+        "usr/lib/systemd/system",
+    ] {
+        match resolve_unit_under_root(root, &root.join(dir).join(name)) {
+            UnitTarget::Absent => continue,
+            UnitTarget::Masked => return true,
+            UnitTarget::File(_) => return false,
+        }
+    }
+    if name.contains('@') {
+        let template = format!("{base}@.service");
+        for dir in ["etc/systemd/system", "run/systemd/system"] {
+            match resolve_unit_under_root(root, &root.join(dir).join(&template)) {
+                UnitTarget::Absent => continue,
+                UnitTarget::Masked => return true,
+                UnitTarget::File(_) => return false,
+            }
+        }
+    }
+    false
+}
+
+/// A display manager enabled without a `display-manager.service` symlink under
+/// `root`.
+///
+/// Deliberately narrow: it matches only names in [`WANTS_ONLY_DMS`], so this
+/// cannot start reporting arbitrary enabled units as the login manager. Returns
+/// the BASE name (`ly@tty2.service` → `ly`), which is what the PAM service and
+/// the rest of the wiring are keyed on.
+fn display_manager_from_wants_in(root: &Path) -> Option<String> {
+    for rel_dir in WANTS_DIRS {
+        let dir = root.join(rel_dir);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut names: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .map(|entry| {
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    entry.path(),
+                )
+            })
+            .collect();
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path) in names {
+            let Some(stem) = name.strip_suffix(".service") else {
+                continue;
+            };
+            // Templated or plain: `ly@tty2` and `ly` both answer `ly`.
+            let base = stem.split('@').next().unwrap_or(stem);
+            if !WANTS_ONLY_DMS.contains(&base) {
+                continue;
+            }
+            if !matches!(resolve_unit_under_root(root, &path), UnitTarget::File(_)) {
+                continue;
+            }
+            if wants_unit_is_masked_in(root, &name, base) {
+                continue;
+            }
+            return Some(base.to_string());
+        }
+    }
+    None
+}
+
+/// Root-parameterized implementation of [`active_display_manager`].
+///
+/// Checks `etc/systemd/system/display-manager.service`,
+/// `run/systemd/system/display-manager.service`, and
+/// `usr/lib/systemd/system/display-manager.service` in systemd priority order.
+/// A highest-priority mask (`/dev/null` or empty file) stops lower-priority
+/// lookup and falls back to `.wants`; a dangling symlink is treated as absent
+/// and continues to lower-priority entries and `.wants`. Generic unit names
+/// (`display-manager` on NixOS, `display-manager-legacy` on openSUSE) inspect
+/// `ExecStart=` via a bounded regular-file read to recover the real DM name.
+fn active_display_manager_in(root: &Path) -> Option<String> {
+    for rel in DISPLAY_MANAGER_UNITS {
+        let candidate = root.join(rel);
+        match resolve_unit_under_root(root, &candidate) {
+            UnitTarget::Absent => continue,
+            UnitTarget::Masked => break,
+            UnitTarget::File(resolved) => {
+                let stem = resolved
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())?;
+                let base = stem.split('@').next().unwrap_or(&stem).to_string();
+                if matches!(base.as_str(), "display-manager" | "display-manager-legacy") {
+                    if let Some(dm) = dm_from_unit_file(root, &resolved) {
+                        return Some(dm);
+                    }
+                }
+                return Some(base);
+            }
+        }
+    }
+    display_manager_from_wants_in(root)
+}
+
 /// The active login manager's base name.
 ///
-/// The `display-manager.service` symlink first, since that is what every DM that
-/// sets one is found by, then the `.wants` fallback for the ones that do not.
-/// A TEMPLATE INSTANCE is reduced to its base name (`ly@tty2` → `ly`): systemd
-/// writes the instance into the unit name, while PAM services and this file's
-/// tables are keyed on the bare name, so leaving the instance attached made a
-/// supported DM read as unknown.
+/// The `display-manager.service` unit first (in systemd priority order across
+/// `/etc`, `/run`, and `/usr/lib`), then the `.wants` fallback for DMs that do
+/// not alias `display-manager.service`. A template instance reduces to its
+/// base name (`ly@tty2` -> `ly`).
 fn active_display_manager() -> Option<String> {
-    let symlinked = std::fs::read_link("/etc/systemd/system/display-manager.service")
-        .ok()
-        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
-        .map(|stem| stem.split('@').next().unwrap_or(&stem).to_string());
-    symlinked.or_else(display_manager_from_wants)
+    active_display_manager_in(Path::new("/"))
 }
 
 /// Minimum GNOME Shell major version that wires GDM with the consent-driven
@@ -2842,11 +3127,12 @@ fn dm_profile(greeter_etc: &str, gnome: Option<u32>) -> DmProfile {
         // success, so `ondemand` gives a clean empty-Enter→face with no spurious
         // "incorrect password" that facefirst caused.
         "lightdm" | "sddm" => DmProfile { ondemand: true },
-        // greetd (agreety / tuigreet / sway sessions): a submit-driven greeter that
-        // reads a password line then hands it to PAM; same on-demand family as
-        // lightdm/sddm. (cosmic-greeter, itself an ondemand greetd greeter, is the
-        // System76 case handled above.)
-        "greetd" => DmProfile { ondemand: true },
+        // greetd (agreety / tuigreet / sway sessions) and ly (TUI display
+        // manager): submit-driven greeters that read a password line then hand
+        // it to PAM; same on-demand family as lightdm/sddm and nix/module.nix.
+        // (cosmic-greeter, itself an ondemand greetd greeter, is the System76
+        // case handled above.)
+        "greetd" | "ly" => DmProfile { ondemand: true },
         // plasmalogin (KDE's Plasma Login Manager, an SDDM fork): submit-driven,
         // answers the empty-field probe like sddm → ondemand. Validated live on
         // Fedora 44 KDE (the [success=1] substack layout).
@@ -2939,6 +3225,43 @@ pub(crate) fn active_dm_face_blocked() -> Option<(String, String)> {
     let dm = active_display_manager()?;
     let (greeter, _) = dm_pam_services(&dm);
     remote_seats::face_blocked(greeter).map(|why| (dm, why))
+}
+
+/// Whether the recognized greeter `service`'s current on-disk PAM stack has no
+/// safe anchor for `irlume login enable` (for example Arch's `/etc/pam.d/ly`
+/// delegating `auth include login`, where `login` begins with `pam_nologin.so`).
+///
+/// Read-only, never writes, and never probes cameras or daemon capabilities.
+pub(crate) fn greeter_has_no_anchor(service: &str) -> bool {
+    greeter_has_no_anchor_in(Path::new("/"), service)
+}
+
+/// Root-parameterized core of [`greeter_has_no_anchor`].
+pub(crate) fn greeter_has_no_anchor_in(root: &Path, service: &str) -> bool {
+    let Some(svc) = GREETERS.iter().find(|s| service_name(s.etc) == service) else {
+        return false;
+    };
+    let etc_buf = join_under_root(root, Path::new(svc.etc));
+    let vendor_buf = svc.vendor.map(|v| join_under_root(root, Path::new(v)));
+    let etc_str = etc_buf.to_string_lossy();
+    let vendor_str = vendor_buf.as_ref().map(|p| p.to_string_lossy());
+    let svc_ref = SvcRef {
+        etc: etc_str.as_ref(),
+        vendor: vendor_str.as_deref(),
+    };
+    let ondemand = dm_profile(svc.etc, None).ondemand;
+    let wire = |content: &str| wire_greeter_impl(content, true, false, ondemand);
+    wire_service_with_ref(
+        svc_ref,
+        true,
+        &WireOpts {
+            apply: false,
+            silent: true,
+            ..WireOpts::default()
+        },
+        &wire,
+    )
+    .is_ok_and(|outcome| outcome.change == PlannedChange::NoAnchor)
 }
 
 /// Whether `service` (for example `"lightdm"`) is currently excluded from face
@@ -5365,15 +5688,14 @@ fn wire_override(
     })
 }
 
-/// The digest of the vendor file at `vendor_path` now, `None` when it is not
-/// a regular file that can be read.
+/// The digest of the vendor file at `vendor_path` now, `None` when it is absent
+/// or not a bounded readable regular file (following symlinks, matching
+/// [`wire_override`] and [`vendor_usable`]).
 fn vendor_digest_now(vendor_path: &str) -> Option<String> {
-    match std::fs::symlink_metadata(vendor_path) {
-        Ok(meta) if meta.file_type().is_file() => std::fs::read(vendor_path)
-            .ok()
-            .map(|b| crate::logintx::sha256_hex(&b)),
-        _ => None,
-    }
+    read_pam_bytes_bounded(Path::new(vendor_path))
+        .ok()
+        .flatten()
+        .map(|bytes| crate::logintx::sha256_hex(&bytes))
 }
 
 /// A failed write. One that would only have added the tracking line to a
@@ -5470,13 +5792,18 @@ fn wire_service_with_ref(
             let vendor_path = resolve_vendor_path(configured_vendor);
             wire_override(s, &vendor_path, true, opts, wire)
         } else {
-            if !etc.exists() {
-                return out(
-                    PlannedChange::NotInstalled,
-                    format!("· {}: not installed (skipped)", s.etc),
-                );
+            match std::fs::symlink_metadata(etc) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return out(
+                        PlannedChange::NotInstalled,
+                        format!("· {}: not installed (skipped)", s.etc),
+                    );
+                }
+                Err(e) => return Err(format!("stat {}: {e}", s.etc).into()),
+                Ok(_) => {}
             }
-            let current = read(s.etc)?;
+            let current = read_optional(etc)?
+                .ok_or_else(|| format!("read {}: dangling or vanished PAM stack", s.etc))?;
             // Rebuild from the CURRENT file with irlume's own lines stripped,
             // not from the backup.
             //
@@ -5620,91 +5947,99 @@ fn wire_service_with_ref(
         if let (true, Some(configured_vendor)) = (use_override, s.vendor) {
             let vendor_path = resolve_vendor_path(configured_vendor);
             wire_override(s, &vendor_path, false, opts, wire)
-        } else if etc.exists() {
-            let bak = PathBuf::from(format!("{}{BACKUP}", s.etc));
-            if let Some(bak_content) = read_checked_backup(&bak)? {
-                // Restore the backup ONLY when it equals the current file minus
-                // our lines, i.e. nothing else changed since we wired. If an
-                // admin (or another package) edited the file after wiring,
-                // restoring the stale snapshot would silently revert their
-                // change (e.g. a faillock line added to sudo): strip in place
-                // instead and keep the backup for inspection.
-                let current = read(s.etc)?;
-                let (stripped, _) = unwire_lines(&current);
-                // `unwire_lines` ends every line in LF. A carriage return is
-                // part of a line to PAM, so with one in the file only the
-                // same bytes count: putting back an LF backup of a file since
-                // saved with CRLF endings would change which lines PAM runs.
-                let same = if current.contains('\r') {
-                    without_irlume_lines(&current) == bak_content
-                } else {
-                    stripped == bak_content
-                };
-                if same {
-                    if apply {
-                        restore_checked_backup(&bak, etc, &current, &bak_content)?;
-                    }
-                    out(
-                        PlannedChange::RestoreBackup,
-                        format!("✓ {}: restored from backup", s.etc),
-                    )
-                } else if continued_with_irlume_lines(&current) {
-                    // Stripping takes out single physical lines, which a line
-                    // that ends in `\` makes unsafe. Restoring the backup above
-                    // puts back the whole file irlume first read, as deleting
-                    // an override nobody edited does.
-                    Ok(kept_continued(s.etc, false))
-                } else if let Some(line) = unreadable_line(&current) {
-                    // Likewise a line PAM reads differently from irlume.
-                    if holds_irlume_line(&current) {
-                        let note = format!(
-                            " (file changed since wiring; backup kept at {}{})",
-                            s.etc, BACKUP
-                        );
-                        disable_unread(s.etc, &current, &line, apply, &note)
+        } else {
+            let etc_present = match std::fs::symlink_metadata(etc) {
+                Ok(_) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => return Err(format!("stat {}: {e}", s.etc).into()),
+            };
+            if etc_present {
+                let current = read_optional(etc)?
+                    .ok_or_else(|| format!("read {}: dangling or vanished PAM stack", s.etc))?;
+                let bak = PathBuf::from(format!("{}{BACKUP}", s.etc));
+                if let Some(bak_content) = read_checked_backup(&bak)? {
+                    // Restore the backup ONLY when it equals the current file minus
+                    // our lines, i.e. nothing else changed since we wired. If an
+                    // admin (or another package) edited the file after wiring,
+                    // restoring the stale snapshot would silently revert their
+                    // change (e.g. a faillock line added to sudo): strip in place
+                    // instead and keep the backup for inspection.
+                    let (stripped, _) = unwire_lines(&current);
+                    // `unwire_lines` ends every line in LF. A carriage return is
+                    // part of a line to PAM, so with one in the file only the
+                    // same bytes count: putting back an LF backup of a file since
+                    // saved with CRLF endings would change which lines PAM runs.
+                    let same = if current.contains('\r') {
+                        without_irlume_lines(&current) == bak_content
                     } else {
-                        out(PlannedChange::NotWired, format!("· {}: not wired", s.etc))
+                        stripped == bak_content
+                    };
+                    if same {
+                        if apply {
+                            restore_checked_backup(&bak, etc, &current, &bak_content)?;
+                        }
+                        out(
+                            PlannedChange::RestoreBackup,
+                            format!("✓ {}: restored from backup", s.etc),
+                        )
+                    } else if continued_with_irlume_lines(&current) {
+                        // Stripping takes out single physical lines, which a line
+                        // that ends in `\` makes unsafe. Restoring the backup above
+                        // puts back the whole file irlume first read, as deleting
+                        // an override nobody edited does.
+                        Ok(kept_continued(s.etc, false))
+                    } else if let Some(line) = unreadable_line(&current) {
+                        // Likewise a line PAM reads differently from irlume.
+                        if holds_irlume_line(&current) {
+                            let note = format!(
+                                " (file changed since wiring; backup kept at {}{})",
+                                s.etc, BACKUP
+                            );
+                            disable_unread(s.etc, &current, &line, apply, &note)
+                        } else {
+                            out(PlannedChange::NotWired, format!("· {}: not wired", s.etc))
+                        }
+                    } else {
+                        let (body, change, message) = with_stack_reader(reader.clone(), || {
+                            strip_in_place(s.etc, &current, false)
+                        });
+                        if let (true, Some(body)) = (apply, &body) {
+                            write_atomic_checked_if(etc, body, Some(&current), &|| Ok(()))?;
+                        }
+                        out(
+                            change,
+                            format!(
+                                "{message} (file changed since wiring; backup kept at {}{})",
+                                s.etc, BACKUP
+                            ),
+                        )
                     }
-                } else {
+                } else if holds_irlume_line(&current) {
+                    // The module, or only inactive lines a disable left holding
+                    // irlume's places: either way there are lines of irlume's to
+                    // take out once no jump counts them, unless a line ends in `\`.
+                    if continued_with_irlume_lines(&current) {
+                        return Ok(kept_continued(s.etc, false));
+                    }
+                    if let Some(line) = unreadable_line(&current) {
+                        return disable_unread(s.etc, &current, &line, apply, "");
+                    }
                     let (body, change, message) = with_stack_reader(reader.clone(), || {
                         strip_in_place(s.etc, &current, false)
                     });
                     if let (true, Some(body)) = (apply, &body) {
                         write_atomic_checked_if(etc, body, Some(&current), &|| Ok(()))?;
                     }
-                    out(
-                        change,
-                        format!(
-                            "{message} (file changed since wiring; backup kept at {}{})",
-                            s.etc, BACKUP
-                        ),
-                    )
+                    out(change, message)
+                } else {
+                    out(PlannedChange::NotWired, format!("· {}: not wired", s.etc))
                 }
-            } else if let Some(current) = read_optional(etc)?.filter(|text| holds_irlume_line(text))
-            {
-                // The module, or only inactive lines a disable left holding
-                // irlume's places: either way there are lines of irlume's to
-                // take out once no jump counts them, unless a line ends in `\`.
-                if continued_with_irlume_lines(&current) {
-                    return Ok(kept_continued(s.etc, false));
-                }
-                if let Some(line) = unreadable_line(&current) {
-                    return disable_unread(s.etc, &current, &line, apply, "");
-                }
-                let (body, change, message) =
-                    with_stack_reader(reader.clone(), || strip_in_place(s.etc, &current, false));
-                if let (true, Some(body)) = (apply, &body) {
-                    write_atomic_checked_if(etc, body, Some(&current), &|| Ok(()))?;
-                }
-                out(change, message)
             } else {
-                out(PlannedChange::NotWired, format!("· {}: not wired", s.etc))
+                out(
+                    PlannedChange::NotInstalled,
+                    format!("· {}: not installed (skipped)", s.etc),
+                )
             }
-        } else {
-            out(
-                PlannedChange::NotInstalled,
-                format!("· {}: not installed (skipped)", s.etc),
-            )
         }
     }
 }

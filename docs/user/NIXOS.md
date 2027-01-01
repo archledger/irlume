@@ -81,7 +81,7 @@ sudo irlume keyring arm
 The module classifies named PAM services automatically:
 
 - **Login greeters (`sddm`, `gdm-password`, `greetd`, `ly`, `login`):** Receive the `kr` keyring-continue argument so cold face login lets `pam_kwallet` or `pam_gnome_keyring` and `pam_unix` run with the unsealed login password when one is armed, and grants outright when none is armed. `substack` greeters (such as current nixpkgs SDDM) use `[success=1 default=ignore]` with a `pam_permit.so` landing; flat chains and `include` stacks use `sufficient` with no landing.
-- **Lock screens (`kde`, `swaylock`, `hyprlock`, `gtklock`, `waylock`):** Receive `sufficient` without `kr`, because the wallet is already open and verify-only unlock stacks grant outright.
+- **Lock screens (`kde`, `kscreensaver`, `xscreensaver`, `gnome-screensaver`, `swaylock`, `i3lock`, `hyprlock`, `gtklock`, `waylock`, `cinnamon-screensaver`):** Receive `sufficient` without `kr`, because the wallet is already open and verify-only unlock stacks grant outright. The rule is placed dynamically right before the earliest password verifier, non-required fingerprint verifier (`pam_fprintd.so`), or delegation rule so it neither collides with modules at order `11000` (such as `pam_ussh`), lands behind blocking `fprintAuth`, nor lands after a `useDefaultRules = false` `substack login` rule.
 
 Unrecognized service names default to `"login"`. Override explicitly when needed:
 
@@ -102,7 +102,7 @@ Evaluation refuses unsafe stacks rather than emitting broken PAM files:
 
 - Ambiguous delegations (must resolve exactly one known password stack) or conflicting order slots.
 - Numeric jumps in the outer chain or inside an `include` expansion (`substack` internal jumps remain safe because substacks are atomic).
-- Required gates (such as `pam_nologin` or `pam_faillock`), non-password/non-keyring/non-deny modules inside the skipped stack, or a `pam_unix`/`pam_deny` above the anchor.
+- Required gates (such as `pam_nologin` or `pam_faillock`), non-password/non-keyring/non-deny modules inside the skipped stack (non-required `pam_fprintd` and `pam_oo7` are allowed; `required`/`requisite` rules still refuse), or a `pam_unix`/`pam_deny` above the anchor.
 - For `include` anchors and flat chains, any bypassed gate, extended control, non-password/keyring/deny module, or unconditional denial after the anchor (which `sufficient` would bypass).
 - Unresolvable, cyclic, or `text`-overridden delegated services, extended controls, or a `substack` anchor with no required rule.
 
@@ -150,7 +150,7 @@ Accounts with neither wallet, both wallets, or an existing login-password arm us
 
 Two NixOS module helpers apply when running `greetd` with a wlroots compositor:
 
-1. **KWallet on text greeters:** `greetd` and `ly` are not flagged as graphical sessions by PAM, so the module sets `kwallet.forceRun = true` automatically when enabled.
+1. **KWallet on text greeters:** `greetd` and `ly` are not flagged as graphical sessions by PAM, so the module sets `kwallet.forceRun = true` automatically on those services, and also propagates `security.pam.services.login.kwallet.forceRun = true` when a delegating `useDefaultRules = false` `greetd`/`ly` stack uses `login` with KWallet enabled.
 2. **GNOME Keyring socket export:** `greetd` does not export `GNOME_KEYRING_CONTROL`, which otherwise causes a second locked keyring to spawn. Wrap your compositor command with `config.services.irlume.keyringSessionWrapper`:
 
 ```nix

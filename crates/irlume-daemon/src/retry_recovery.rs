@@ -256,6 +256,16 @@ static PENDING: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
 struct Slot;
 impl Slot {
     fn acquire() -> Option<Self> {
+        {
+            let mut n = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            if *n < 8 {
+                *n += 1;
+                return Some(Self);
+            }
+        }
+        // All 8 slots are occupied; sweep any exited children queued while the
+        // shared reaper thread failed to start transiently before refusing.
+        irlume_common::process::try_reap_pending();
         let mut n = PENDING.lock().unwrap_or_else(|e| e.into_inner());
         if *n >= 8 {
             return None;

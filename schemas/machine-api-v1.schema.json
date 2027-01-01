@@ -2220,7 +2220,7 @@
           "type": "string",
           "minLength": 4,
           "maxLength": 4,
-          "pattern": "^[!-~]{4}$"
+          "pattern": "^(?:[!-~][ -~]{3}| [!-~][ -~]{2}|  [!-~][ -~]|   [!-~])$"
         },
         "interval": {
           "$ref": "#/$defs/supportExactFraction"

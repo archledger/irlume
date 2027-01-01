@@ -693,6 +693,7 @@ mod tests {
         let intent = CommitIntent {
             format_version: INTENT_FORMAT_VERSION, generation: 2, primary_snapshot_sha256: "0".repeat(64),
             new_secondary_b64: "eyJmb3JtYXRfdmVyc2lvbiI6MSwib3duZXIiOiJhbGljZSIsImdlbmVyYXRpb24iOjIsInByaW1hcnlfc25hcHNob3Rfc2hhMjU2IjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCIsImdyb3VwcyI6W119".into(),
+            authorization_id: None,
         };
         let journal = intent_path_for(&secondary_path);
         let journal_bytes = serde_json::to_vec(&intent).unwrap();
@@ -1252,6 +1253,7 @@ mod tests {
                     generation: 1,
                     primary_snapshot_sha256: irlume_common::sha256_hex(primary_bytes),
                     groups,
+                    last_consumed_authorization_id: None,
                 };
                 std::fs::create_dir_all(self.secondary_path().parent().unwrap()).unwrap();
                 let key = key.map(<[u8]>::to_vec);

@@ -1052,10 +1052,10 @@ fn closed_lid_skips_built_in_primary_and_selects_enrolled_external_secondary() {
 
     for primary in [built_in_ordinary, built_in_split] {
         let account = account(Some(primary.clone()), std::slice::from_ref(&external));
-        for (rgb_fixed, ir_fixed) in [(false, false), (true, false), (false, true)] {
+        for (rgb_fixed, ir_fixed) in [(true, true), (true, false), (false, true)] {
             let connected = [
-                cam("built-in", primary.clone(), true, true),
-                cam("external", external.clone(), rgb_fixed, ir_fixed),
+                cam("built-in", primary.clone(), rgb_fixed, ir_fixed),
+                cam("external", external.clone(), false, false),
             ];
             for connected in permutations(&connected) {
                 let mut asked = Vec::new();
@@ -1080,6 +1080,106 @@ fn closed_lid_skips_built_in_primary_and_selects_enrolled_external_secondary() {
                 assert_eq!(asked, vec![secondary(0)]);
             }
         }
+    }
+}
+
+#[test]
+fn closed_lid_excludes_hybrid_split_and_ordinary_pairs_while_keeping_all_external() {
+    let built_in = ordinary("3277:0059", "3277:0059");
+    let hybrid_split = CompletePairKey::Split(split());
+    let all_external = ordinary("046d:085e:dock", "046d:085e:dock");
+    let allow_all = ExternalCameraPolicy {
+        forbid_external: false,
+        split_built_in_only: false,
+    };
+
+    for (rgb_fixed, ir_fixed) in [(true, false), (false, true)] {
+        // Hybrid split pair alone (or paired with a built-in primary) refuses
+        // with LidClosed and never calls eligibility.
+        let account_hybrid_only =
+            account(Some(built_in.clone()), std::slice::from_ref(&hybrid_split));
+        let connected = [
+            cam("built-in", built_in.clone(), true, true),
+            cam("hybrid-split", hybrid_split.clone(), rgb_fixed, ir_fixed),
+        ];
+        for connected in permutations(&connected) {
+            let mut asked = Vec::new();
+            let outcome = select_bound_for_account_with_lid(
+                &connected,
+                &account_hybrid_only,
+                |scope| {
+                    asked.push(scope);
+                    true
+                },
+                allow_all,
+                LidState::Closed,
+            );
+            assert_eq!(
+                outcome,
+                refused(
+                    RefusalCause::Skipped(SkipReason::LidClosed),
+                    vec![
+                        skip(CandidateScope::Primary, SkipReason::LidClosed),
+                        skip(secondary(0), SkipReason::LidClosed),
+                    ],
+                )
+            );
+            assert!(asked.is_empty());
+        }
+
+        // With an all-external secondary also enrolled, both built-in primary
+        // and hybrid split secondary skip with LidClosed and all-external wins.
+        let account_with_ext = account(
+            Some(built_in.clone()),
+            &[hybrid_split.clone(), all_external.clone()],
+        );
+        let connected_with_ext = [
+            cam("built-in", built_in.clone(), true, true),
+            cam("hybrid-split", hybrid_split.clone(), rgb_fixed, ir_fixed),
+            cam("external", all_external.clone(), false, false),
+        ];
+        let mut asked = Vec::new();
+        let outcome = select_bound_for_account_with_lid(
+            &connected_with_ext,
+            &account_with_ext,
+            |scope| {
+                asked.push(scope);
+                true
+            },
+            allow_all,
+            LidState::Closed,
+        );
+        assert_eq!(
+            outcome,
+            selected(
+                "external",
+                secondary(1),
+                vec![
+                    skip(CandidateScope::Primary, SkipReason::LidClosed),
+                    skip(secondary(0), SkipReason::LidClosed),
+                ],
+            )
+        );
+        assert_eq!(asked, vec![secondary(1)]);
+
+        // With the lid open, the hybrid split pair remains usable.
+        let hybrid_primary_acct = account(Some(hybrid_split.clone()), &[]);
+        let hybrid_connected = [cam(
+            "hybrid-split",
+            hybrid_split.clone(),
+            rgb_fixed,
+            ir_fixed,
+        )];
+        assert_eq!(
+            select_bound_for_account_with_lid(
+                &hybrid_connected,
+                &hybrid_primary_acct,
+                |_| true,
+                allow_all,
+                LidState::OpenOrUnknown,
+            ),
+            selected("hybrid-split", CandidateScope::Primary, vec![])
+        );
     }
 }
 

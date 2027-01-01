@@ -340,6 +340,7 @@ impl Rig {
                     ir_to_rgb_registration: None,
                 })
                 .collect(),
+            last_consumed_authorization_id: None,
         };
         save_secondary(&secondary_store_path(USER), &store).unwrap();
     }

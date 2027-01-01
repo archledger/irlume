@@ -87,14 +87,22 @@ impl StreamContract {
 }
 
 /// Identity of one physical capture stream role (and negotiated contract, when
-/// bound to a V4L2 open) on one node, within this process. Camera identity is
-/// re-pinned by `verify_pinned` at every open; a swapped device on the same
-/// node fails the open before any cache question arises.
+/// bound to a V4L2 open) on one node, within this process. Entries are evicted
+/// when camera inventory retires, changes, invalidates, or re-adds topologies
+/// so a replugged or swapped camera reusing the same node path (or a symlink
+/// targeting it) never inherits stale delivered-rate evidence.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(crate) struct Key {
     node: String,
+    resolved_node: Option<String>,
     role: StreamRole,
     contract: Option<StreamContract>,
+}
+
+fn resolve_node(node: &str) -> Option<String> {
+    std::fs::canonicalize(node)
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned())
 }
 
 impl Key {
@@ -102,6 +110,7 @@ impl Key {
     pub(crate) fn new(node: &str, role: StreamRole) -> Self {
         Self {
             node: node.to_owned(),
+            resolved_node: resolve_node(node),
             role,
             contract: None,
         }
@@ -110,6 +119,7 @@ impl Key {
     pub(crate) fn for_stream(node: &str, role: StreamRole, contract: StreamContract) -> Self {
         Self {
             node: node.to_owned(),
+            resolved_node: resolve_node(node),
             role,
             contract: Some(contract),
         }
@@ -252,6 +262,35 @@ pub(crate) fn invalidate(key: &Key) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(key);
+}
+
+/// Remove every cached completion record whose device node path or
+/// canonicalized target path matches any endpoint in `endpoints`. Called on
+/// camera hotplug, topology retirement, and topology changes so a replugged or
+/// swapped device reusing the same `/dev/videoN` path or a symlink targeting
+/// it never reuses stale delivered-rate evidence.
+pub(crate) fn invalidate_endpoints<S: AsRef<str>>(endpoints: &[S]) {
+    if endpoints.is_empty() {
+        return;
+    }
+    let resolved: Vec<Option<String>> = endpoints
+        .iter()
+        .map(|endpoint| resolve_node(endpoint.as_ref()))
+        .collect();
+    let mut entries = cache().lock().unwrap_or_else(|e| e.into_inner());
+    entries.retain(|key, _| {
+        !endpoints
+            .iter()
+            .zip(resolved.iter())
+            .any(|(endpoint, resolved_ep)| {
+                let ep = endpoint.as_ref();
+                key.node == ep
+                    || key.resolved_node.as_deref() == Some(ep)
+                    || resolved_ep.as_deref().is_some_and(|target| {
+                        key.node == target || key.resolved_node.as_deref() == Some(target)
+                    })
+            })
+    });
 }
 
 /// Remove every cached completion record in this process. Called after a
@@ -671,5 +710,53 @@ mod tests {
 
         invalidate(&ir);
         invalidate(&rgb);
+    }
+
+    #[test]
+    fn invalidate_endpoints_evicts_direct_and_symlink_keys_without_touching_other_nodes() {
+        let _g = env_lock();
+        let _env = EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+
+        let dir =
+            std::env::temp_dir().join(format!("irlume-rate-amort-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("video-target");
+        std::fs::write(&target, b"").unwrap();
+        let symlink = dir.join("by-id-camera");
+        std::os::unix::fs::symlink(&target, &symlink).unwrap();
+
+        let canonical_target = std::fs::canonicalize(&target)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let symlink_str = symlink.to_string_lossy().into_owned();
+        let contract = StreamContract {
+            fourcc: *b"MJPG",
+            width: 640,
+            height: 480,
+            interval: (1, 30),
+        };
+        let direct_key = Key::for_stream(&canonical_target, StreamRole::Rgb, contract);
+        let symlink_key = Key::for_stream(&symlink_str, StreamRole::Ir, contract);
+        let other_key = Key::for_stream("/dev/video-unrelated-keep", StreamRole::Rgb, contract);
+
+        record_completion(direct_key.clone());
+        record_completion(symlink_key.clone());
+        record_completion(other_key.clone());
+        assert_eq!(Reuse::for_key(Some(&direct_key)), Reuse::Recent);
+        assert_eq!(Reuse::for_key(Some(&symlink_key)), Reuse::Recent);
+        assert_eq!(Reuse::for_key(Some(&other_key)), Reuse::Recent);
+
+        // Even if the symlink disappears upon USB unplug before retirement runs,
+        // retiring the canonical endpoint evicts both the direct and symlink keys.
+        std::fs::remove_file(&symlink).unwrap();
+        invalidate_endpoints(&[canonical_target]);
+        assert_eq!(Reuse::for_key(Some(&direct_key)), Reuse::Unrecorded);
+        assert_eq!(Reuse::for_key(Some(&symlink_key)), Reuse::Unrecorded);
+        assert_eq!(Reuse::for_key(Some(&other_key)), Reuse::Recent);
+
+        invalidate(&other_key);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

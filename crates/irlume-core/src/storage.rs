@@ -8746,6 +8746,7 @@ mod tests {
             generation: 1,
             primary_snapshot_sha256: digest.clone(),
             groups: Vec::new(),
+            last_consumed_authorization_id: None,
         };
         let err = crate::multi_camera::commit::prepare_in(HYBRID, &secondary_path, &store, &digest)
             .err()

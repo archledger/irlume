@@ -461,6 +461,7 @@ mod tests {
                 }],
                 ir_to_rgb_registration: None,
             }],
+            last_consumed_authorization_id: None,
         }
     }
 

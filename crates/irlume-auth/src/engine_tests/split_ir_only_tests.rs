@@ -275,6 +275,7 @@ impl Rig {
                     }],
                     ir_to_rgb_registration: None,
                 }],
+                last_consumed_authorization_id: None,
             };
             save_secondary(&secondary_store_path(USER), &store).unwrap();
         }
@@ -423,6 +424,7 @@ fn plant_recoverable_journal() -> (PathBuf, Vec<u8>) {
             "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwIiwiZ3JvdXBzIjpbXX0=",
         )
         .into(),
+        authorization_id: None,
     };
     let journal = intent_path_for(&secondary_store_path(USER));
     std::fs::create_dir_all(journal.parent().unwrap()).unwrap();

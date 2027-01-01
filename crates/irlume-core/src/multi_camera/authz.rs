@@ -260,7 +260,12 @@ impl EnrollmentAuthorization {
         if &self.operation != operation {
             return Err(AuthorizationError::WrongOperation);
         }
-        if now_unix.saturating_sub(self.granted_at_unix) > self.valid_for_secs {
+        let Some(elapsed) = now_unix.checked_sub(self.granted_at_unix) else {
+            return Err(AuthorizationError::Malformed(
+                "authorization granted in the future",
+            ));
+        };
+        if elapsed > self.valid_for_secs {
             return Err(AuthorizationError::Expired);
         }
         Ok(())
@@ -273,16 +278,17 @@ impl EnrollmentAuthorization {
     }
 }
 
-/// One-shot consumption check: whether this authorization id may publish
-/// over a store whose current last-authorization is known. A replayed id
-/// at the same or newer generation refuses (§4.1: a conflicting mutation
-/// never silently overwrites newer state; consumption IS the generation
-/// bump).
+/// Single-slot consumption check: refuses replaying the most recently
+/// published authorization id against a store whose last consumed id is
+/// known (§4.1: a conflicting mutation never silently overwrites newer
+/// state). Callers that need cross-mutation non-replay beyond the latest
+/// published id rely on `irlumed` minting ephemeral per-request
+/// authorizations in memory.
 ///
 /// # Errors
 ///
-/// Returns [`AuthorizationError::Malformed`] when the id was already
-/// consumed.
+/// Returns [`AuthorizationError::Malformed`] when the id matches the
+/// store's last consumed authorization id.
 pub fn ensure_not_consumed(
     authorization: &EnrollmentAuthorization,
     current_generation: u64,
@@ -596,11 +602,29 @@ mod tests {
     #[test]
     fn freshness_is_a_bounded_window() {
         let auth = minted(add_desk());
+        auth.validate_for("alice", &add_desk(), 1_000_000)
+            .expect("exact grant timestamp");
         auth.validate_for("alice", &add_desk(), 1_000_599)
             .expect("inside");
+        auth.validate_for("alice", &add_desk(), 1_000_600)
+            .expect("exact window boundary");
         assert_eq!(
             auth.validate_for("alice", &add_desk(), 1_000_601),
             Err(AuthorizationError::Expired)
+        );
+        // A backward clock jump (now_unix < granted_at_unix) must be rejected
+        // instead of clamping elapsed time to zero.
+        assert_eq!(
+            auth.validate_for("alice", &add_desk(), 999_999),
+            Err(AuthorizationError::Malformed(
+                "authorization granted in the future"
+            ))
+        );
+        assert_eq!(
+            auth.validate_for("alice", &add_desk(), 0),
+            Err(AuthorizationError::Malformed(
+                "authorization granted in the future"
+            ))
         );
         // An over-long window cannot even be minted.
         assert_eq!(

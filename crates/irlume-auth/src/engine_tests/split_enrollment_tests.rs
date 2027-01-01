@@ -361,6 +361,7 @@ fn group_id(pair: &GroupPair) -> String {
         generation: 0,
         primary_snapshot_sha256: String::new(),
         groups: Vec::new(),
+        last_consumed_authorization_id: None,
     };
     irlume_core::multi_camera::derive_group_id(&empty, pair.rgb_identity(), pair.ir_identity())
         .as_str()

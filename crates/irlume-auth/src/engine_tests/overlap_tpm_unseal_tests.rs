@@ -1323,6 +1323,7 @@ fn overlap_post_join_gates_refuse_drift_binding_errors_and_preserve_single_unsea
                 }],
                 ir_to_rgb_registration: None,
             }],
+            last_consumed_authorization_id: None,
         };
         save_secondary_resolved(
             &secondary_store_path(OVERLAP_USER),
@@ -3207,6 +3208,7 @@ fn stream_startup_post_establish_refusal_drops_sessions_with_zero_capture_and_ze
                     }],
                     ir_to_rgb_registration: None,
                 }],
+                last_consumed_authorization_id: None,
             };
             save_secondary_resolved(
                 &secondary_store_path(OVERLAP_USER),
@@ -5136,6 +5138,7 @@ fn single_candidate_eligibility_and_nested_scope_state_restoration_edge_cases() 
                         }],
                         ir_to_rgb_registration: None,
                     }],
+                    last_consumed_authorization_id: None,
                 };
                 save_secondary_resolved(&secondary_path, &secondary_store, |_| {
                     Ok(Some(UnsealedKey::new(key.to_vec())))

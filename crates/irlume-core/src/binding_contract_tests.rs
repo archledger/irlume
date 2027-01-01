@@ -78,6 +78,7 @@ fn secondary(pair: GroupPair, primary: &[u8]) -> SecondaryStore {
             }],
             ir_to_rgb_registration: None,
         }],
+        last_consumed_authorization_id: None,
     }
 }
 

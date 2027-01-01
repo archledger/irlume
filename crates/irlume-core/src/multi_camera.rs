@@ -455,6 +455,15 @@ pub struct SecondaryStore {
     /// authorization was captured against.
     pub primary_snapshot_sha256: String,
     pub groups: Vec<SecondaryGroup>,
+    /// Authorization id consumed by the most recent published mutation
+    /// (ADR-0024 s4: single-slot immediate-replay guard across reloads and
+    /// crashes). Production `irlumed` mints an ephemeral authorization per
+    /// worker request in memory and never reuses ids across IPC requests;
+    /// this persisted slot catches direct replay of the latest consumed
+    /// authorization without retaining an unbounded history. Omitted when
+    /// absent so pre-existing stores deserialize cleanly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_consumed_authorization_id: Option<String>,
 }
 
 /// The activation verdict for a loaded store against the current primary
@@ -483,6 +492,13 @@ impl SecondaryStore {
         }
         if self.owner.is_empty() || self.owner.len() > MAX_ID_BYTES {
             return Err(SecondaryStoreError::Invalid("owner out of bounds".into()));
+        }
+        if let Some(auth_id) = &self.last_consumed_authorization_id {
+            if auth_id.is_empty() || auth_id.len() > MAX_ID_BYTES {
+                return Err(SecondaryStoreError::Invalid(
+                    "last_consumed_authorization_id out of bounds".into(),
+                ));
+            }
         }
         if self.primary_snapshot_sha256.len() != 64
             || !self
@@ -1162,6 +1178,7 @@ mod tests {
                 }],
                 ir_to_rgb_registration: None,
             }],
+            last_consumed_authorization_id: None,
         }
     }
 
@@ -1369,6 +1386,57 @@ mod tests {
             serde_json::to_vec(&original).unwrap()
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_store_without_last_consumed_authorization_id_deserializes_and_validates() {
+        let mut s = store();
+        let bytes = serde_json::to_vec(&s).expect("serialize");
+        let raw = String::from_utf8(bytes.clone()).expect("utf8");
+        assert!(
+            !raw.contains("last_consumed_authorization_id"),
+            "None must be omitted on serialization: {raw}"
+        );
+
+        let path = temp_path("legacy-no-authz-id");
+        std::fs::write(&path, &bytes).expect("write legacy store");
+        let loaded = load_secondary(&path).expect("load").expect("present");
+        assert_eq!(loaded.last_consumed_authorization_id, None);
+        let _ = std::fs::remove_file(&path);
+
+        // Populated authorization id round-trips both plaintext and encrypted.
+        s.last_consumed_authorization_id = Some("auth-42".into());
+        save_secondary_with_key(&path, &s, None).expect("save plaintext");
+        let loaded = load_secondary(&path).expect("load").expect("present");
+        assert_eq!(
+            loaded.last_consumed_authorization_id.as_deref(),
+            Some("auth-42")
+        );
+        save_secondary_with_key(&path, &s, Some(&test_key())).expect("save encrypted");
+        let loaded_enc = load_secondary_with_key(&path, Some(&test_key()))
+            .expect("load encrypted")
+            .expect("present");
+        assert_eq!(
+            loaded_enc.last_consumed_authorization_id.as_deref(),
+            Some("auth-42")
+        );
+        let _ = std::fs::remove_file(&path);
+
+        // Empty or oversized authorization ids are structurally invalid.
+        let mut empty = store();
+        empty.last_consumed_authorization_id = Some(String::new());
+        assert!(matches!(
+            empty.validate(),
+            Err(SecondaryStoreError::Invalid(detail))
+                if detail.contains("last_consumed_authorization_id")
+        ));
+        let mut oversized = store();
+        oversized.last_consumed_authorization_id = Some("x".repeat(MAX_ID_BYTES + 1));
+        assert!(matches!(
+            oversized.validate(),
+            Err(SecondaryStoreError::Invalid(detail))
+                if detail.contains("last_consumed_authorization_id")
+        ));
     }
 
     #[test]

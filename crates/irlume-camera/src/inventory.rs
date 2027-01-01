@@ -379,6 +379,11 @@ impl CameraInventory {
     }
 
     pub(crate) fn mark_unavailable(&mut self, reason: CameraInventoryReason) {
+        let affected_endpoints: Vec<String> = self
+            .active
+            .values()
+            .flat_map(|entry| entry.observation.endpoint_paths.iter().cloned())
+            .collect();
         self.invalidated_instance_ids.extend(
             self.active
                 .values()
@@ -392,6 +397,7 @@ impl CameraInventory {
         self.publication_state = CameraInventoryState::Unavailable;
         self.publication_reason = Some(reason);
         self.prune_roles();
+        crate::rate_amortization::invalidate_endpoints(&affected_endpoints);
     }
 
     pub(crate) fn retire_unavailable(&mut self, reason: CameraInventoryReason) {
@@ -810,10 +816,13 @@ impl CameraInventory {
         let mut next_retired_instance_ids = self.retired_instance_ids.clone();
         let keys: BTreeSet<_> = next_active.keys().chain(incoming.keys()).cloned().collect();
         let mut events = Vec::new();
+        let mut invalidated_endpoints = Vec::new();
 
         for key in keys {
             match (next_active.get(&key).cloned(), incoming.remove(&key)) {
                 (Some(previous), None) => {
+                    invalidated_endpoints
+                        .extend(previous.observation.endpoint_paths.iter().cloned());
                     next_active.remove(&key);
                     next_tombstones.insert(key);
                     next_retired_instance_ids
@@ -821,6 +830,7 @@ impl CameraInventory {
                     events.push(CameraInventoryEvent::Removed(previous.descriptor));
                 }
                 (None, Some(observation)) => {
+                    invalidated_endpoints.extend(observation.endpoint_paths.iter().cloned());
                     next_tombstones.remove(&key);
                     let instance_id =
                         self.mint_unique_instance_id(&next_active, &next_retired_instance_ids)?;
@@ -841,6 +851,9 @@ impl CameraInventory {
                             .invalidated_instance_ids
                             .contains(previous.descriptor.camera_instance_id()) => {}
                 (Some(previous), Some(observation)) => {
+                    invalidated_endpoints
+                        .extend(previous.observation.endpoint_paths.iter().cloned());
+                    invalidated_endpoints.extend(observation.endpoint_paths.iter().cloned());
                     let (instance_id, generation) = match previous.descriptor.generation().next() {
                         Ok(generation) => {
                             (previous.descriptor.camera_instance_id().clone(), generation)
@@ -895,10 +908,16 @@ impl CameraInventory {
         self.publication_reason = None;
         self.observed_at = Some(Instant::now());
         self.prune_roles();
+        crate::rate_amortization::invalidate_endpoints(&invalidated_endpoints);
         Ok((events, true))
     }
 
     pub(crate) fn invalidate_all(&mut self) {
+        let affected_endpoints: Vec<String> = self
+            .active
+            .values()
+            .flat_map(|entry| entry.observation.endpoint_paths.iter().cloned())
+            .collect();
         self.mark_refreshing();
         self.invalidated_instance_ids = self
             .active
@@ -906,9 +925,15 @@ impl CameraInventory {
             .map(|entry| entry.descriptor.camera_instance_id().clone())
             .collect();
         self.prune_roles();
+        crate::rate_amortization::invalidate_endpoints(&affected_endpoints);
     }
 
     pub(crate) fn invalidate_topologies(&mut self, topologies: &BTreeSet<String>) {
+        let affected_endpoints: Vec<String> = topologies
+            .iter()
+            .filter_map(|topology| self.active.get(topology))
+            .flat_map(|entry| entry.observation.endpoint_paths.iter().cloned())
+            .collect();
         // Even an empty affected set may describe a newly added camera.
         self.mark_refreshing();
         self.invalidated_instance_ids.extend(
@@ -918,6 +943,7 @@ impl CameraInventory {
                 .map(|entry| entry.descriptor.camera_instance_id().clone()),
         );
         self.prune_roles();
+        crate::rate_amortization::invalidate_endpoints(&affected_endpoints);
     }
 
     pub(crate) fn retire_topologies(
@@ -931,10 +957,12 @@ impl CameraInventory {
             self.mark_refreshing();
         }
         let mut events = Vec::new();
+        let mut retired_endpoints = Vec::new();
         for topology in topologies {
             let Some(entry) = self.active.remove(topology) else {
                 continue;
             };
+            retired_endpoints.extend(entry.observation.endpoint_paths.iter().cloned());
             self.invalidated_instance_ids
                 .remove(entry.descriptor.camera_instance_id());
             self.retired_instance_ids
@@ -943,6 +971,7 @@ impl CameraInventory {
             events.push(CameraInventoryEvent::Removed(entry.descriptor));
         }
         self.prune_roles();
+        crate::rate_amortization::invalidate_endpoints(&retired_endpoints);
         events
     }
 
@@ -2649,5 +2678,93 @@ mod tests {
         record(&mut inventory, &BRIO_ROLES);
         assert_eq!(inventory.recorded_role_count(), 2);
         assert_lists_nothing(&inventory.connected_pairs());
+    }
+
+    #[test]
+    fn topology_retirement_and_replug_invalidate_rate_amortization_for_same_node() {
+        use crate::rate_amortization::{self, Key, Reuse, StreamContract};
+        use crate::testenv::{env_lock, EnvGuard};
+
+        struct ClearKeys(Vec<Key>);
+        impl Drop for ClearKeys {
+            fn drop(&mut self) {
+                for key in &self.0 {
+                    rate_amortization::invalidate(key);
+                }
+            }
+        }
+
+        let _guard = env_lock();
+        let _amort = EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+
+        let rgb_node = "/dev/video-hotplug-rate-rgb";
+        let ir_node = "/dev/video-hotplug-rate-ir";
+        let other_node = "/dev/video-hotplug-rate-other";
+        let contract = StreamContract {
+            fourcc: *b"MJPG",
+            width: 640,
+            height: 480,
+            interval: (1, 30),
+        };
+        let rgb_key = Key::for_stream(rgb_node, StreamRole::Rgb, contract);
+        let ir_key = Key::for_stream(ir_node, StreamRole::Ir, contract);
+        let other_key = Key::for_stream(other_node, StreamRole::Rgb, contract);
+        let _cleanup = ClearKeys(vec![rgb_key.clone(), ir_key.clone(), other_key.clone()]);
+
+        let topology = "/devices/pci0000:00/usb3/3-4";
+        let obs = || observation_with_endpoints(topology, &[rgb_node, ir_node]);
+        let mut inventory = CameraInventory::new();
+        inventory.reconcile(vec![obs()]).unwrap();
+
+        // Warm completions on the active topology and on an unrelated camera.
+        rate_amortization::record_completion(rgb_key.clone());
+        rate_amortization::record_completion(ir_key.clone());
+        rate_amortization::record_completion(other_key.clone());
+        assert_eq!(Reuse::for_key(Some(&rgb_key)), Reuse::Recent);
+        assert_eq!(Reuse::for_key(Some(&ir_key)), Reuse::Recent);
+        assert_eq!(Reuse::for_key(Some(&other_key)), Reuse::Recent);
+
+        // 1. Retiring the topology on USB unplug and replugging on the exact
+        // same /dev/videoN nodes must not reuse prior delivered-rate evidence.
+        let mut retired = BTreeSet::new();
+        retired.insert(topology.to_owned());
+        inventory.retire_topologies(&retired);
+        assert_eq!(Reuse::for_key(Some(&rgb_key)), Reuse::Unrecorded);
+        assert_eq!(Reuse::for_key(Some(&ir_key)), Reuse::Unrecorded);
+        assert_eq!(
+            Reuse::for_key(Some(&other_key)),
+            Reuse::Recent,
+            "unrelated node keeps its rate evidence"
+        );
+        inventory.reconcile(vec![obs()]).unwrap();
+        assert_eq!(Reuse::for_key(Some(&rgb_key)), Reuse::Unrecorded);
+        assert_eq!(Reuse::for_key(Some(&ir_key)), Reuse::Unrecorded);
+
+        // 2. An uncommitted non-quiet reconcile_guarded leaves cache entries
+        // intact, whereas a committed generation bump (Changed) evicts them.
+        rate_amortization::record_completion(rgb_key.clone());
+        let bumped = CameraObservation::with_lifecycle_evidence_and_endpoints(
+            BackendKind::UvcV4l2,
+            PhysicalCameraId::new(topology, Some("replugged-serial".into())).unwrap(),
+            CameraCapabilities::default(),
+            vec!["evidence:replugged".into()],
+            vec![rgb_node.into(), ir_node.into()],
+        );
+        let (_, committed) = inventory
+            .reconcile_guarded(vec![bumped.clone()], || false)
+            .unwrap();
+        assert!(!committed);
+        assert_eq!(Reuse::for_key(Some(&rgb_key)), Reuse::Recent);
+
+        let (events, committed) = inventory.reconcile_guarded(vec![bumped], || true).unwrap();
+        assert!(committed);
+        assert!(events.iter().any(CameraInventoryEvent::is_changed));
+        assert_eq!(Reuse::for_key(Some(&rgb_key)), Reuse::Unrecorded);
+
+        // 3. A committed removal via reconcile_guarded also evicts the cache.
+        rate_amortization::record_completion(rgb_key.clone());
+        let (_, committed) = inventory.reconcile_guarded(Vec::new(), || true).unwrap();
+        assert!(committed);
+        assert_eq!(Reuse::for_key(Some(&rgb_key)), Reuse::Unrecorded);
     }
 }

@@ -5255,6 +5255,18 @@ mod worker_engine {
                 &AttemptOutcome::Inconclusive(InconclusiveReason::DimScene),
             );
             assert!(dim.contains("dim scene (RGB mean 40)"), "{dim}");
+            let mut dark_ir = healthy_concurrent(6, 6);
+            dark_ir.sequential.rgb_mean = 140.0;
+            dark_ir.sequential.ir_mean = 0.0;
+            let dark_ir_msg = inconclusive_probe_why(
+                &dark_ir,
+                6,
+                &AttemptOutcome::Inconclusive(InconclusiveReason::DimScene),
+            );
+            assert!(
+                dark_ir_msg.contains("dark or occluded IR scene (IR mean 0, RGB mean 140)"),
+                "{dark_ir_msg}"
+            );
             let drift = inconclusive_probe_why(
                 &report,
                 6,
@@ -10169,17 +10181,11 @@ fn run_capture_mode_probe_selected(
             error.to_string()
         }
     };
-    let expected_revision = if policy == ProbeStore::AutomaticIfAbsent {
-        None
+    let saved = if policy == ProbeStore::AutomaticIfAbsent {
+        save_selected_capture_qualification(&store, attempt, None, expected, &control)
     } else {
-        store
-            .load(attempt.context())
-            .map_err(format_qualification_err)?
-            .as_ref()
-            .map(irlume_auth::CaptureQualificationRecord::revision)
+        replace_selected_capture_qualification(&store, attempt, expected, &control)
     };
-    let saved =
-        save_selected_capture_qualification(&store, attempt, expected_revision, expected, &control);
     count_qualification_write(&saved);
     let stored = match saved {
         Ok(record) => record,
@@ -10218,6 +10224,39 @@ fn run_capture_mode_probe_selected(
     ))
 }
 
+fn publish_selected_capture_qualification(
+    path: &std::path::Path,
+    bytes: &[u8],
+    expected: Option<&irlume_auth::lease::OrdinaryLeaseRequest>,
+    control: &irlume_auth::CaptureControl,
+) -> Result<irlume_common::AtomicWrite, irlume_auth::QualificationStoreError> {
+    use irlume_auth::QualificationStoreError;
+    let publish = || {
+        // Cancellation can arrive while waiting for the store or inventory lock.
+        control
+            .check()
+            .map_err(|e| QualificationStoreError::PublicationRefused(tune_error(e)))?;
+        irlume_common::write_atomic_reporting_if(path, bytes, 0o600, || {
+            control.check().map_err(|error| {
+                std::io::Error::new(std::io::ErrorKind::Interrupted, tune_error(error))
+            })
+        })
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                QualificationStoreError::PublicationRefused(e.to_string())
+            } else {
+                QualificationStoreError::Io(format!("publish {}: {e}", path.display()))
+            }
+        })
+    };
+    if let Some(expected) = expected {
+        irlume_auth::with_selected_camera_publication(expected, publish)
+            .map_err(|e| QualificationStoreError::PublicationRefused(e.to_string()))?
+    } else {
+        publish()
+    }
+}
+
 fn save_selected_capture_qualification(
     store: &irlume_auth::QualificationStore,
     attempt: irlume_auth::QualificationAttempt,
@@ -10225,32 +10264,19 @@ fn save_selected_capture_qualification(
     expected: Option<&irlume_auth::lease::OrdinaryLeaseRequest>,
     control: &irlume_auth::CaptureControl,
 ) -> Result<irlume_auth::CaptureQualificationRecord, irlume_auth::QualificationStoreError> {
-    use irlume_auth::QualificationStoreError;
     store.save_attempt_with_publisher(attempt, expected_revision, |path, bytes| {
-        let publish = || {
-            // Cancellation can arrive while waiting for the store or inventory lock.
-            control
-                .check()
-                .map_err(|e| QualificationStoreError::PublicationRefused(tune_error(e)))?;
-            irlume_common::write_atomic_reporting_if(path, bytes, 0o600, || {
-                control.check().map_err(|error| {
-                    std::io::Error::new(std::io::ErrorKind::Interrupted, tune_error(error))
-                })
-            })
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::Interrupted {
-                    QualificationStoreError::PublicationRefused(e.to_string())
-                } else {
-                    QualificationStoreError::Io(format!("publish {}: {e}", path.display()))
-                }
-            })
-        };
-        if let Some(expected) = expected {
-            irlume_auth::with_selected_camera_publication(expected, publish)
-                .map_err(|e| QualificationStoreError::PublicationRefused(e.to_string()))?
-        } else {
-            publish()
-        }
+        publish_selected_capture_qualification(path, bytes, expected, control)
+    })
+}
+
+fn replace_selected_capture_qualification(
+    store: &irlume_auth::QualificationStore,
+    attempt: irlume_auth::QualificationAttempt,
+    expected: Option<&irlume_auth::lease::OrdinaryLeaseRequest>,
+    control: &irlume_auth::CaptureControl,
+) -> Result<irlume_auth::CaptureQualificationRecord, irlume_auth::QualificationStoreError> {
+    store.replace_attempt_with_publisher(attempt, |path, bytes| {
+        publish_selected_capture_qualification(path, bytes, expected, control)
     })
 }
 
@@ -10336,11 +10362,21 @@ fn inconclusive_probe_why(
         AttemptOutcome::Inconclusive(InconclusiveReason::IncompleteRounds) => {
             incomplete_probe_why(report, rounds)
         }
-        AttemptOutcome::Inconclusive(InconclusiveReason::DimScene) => format!(
-            "the probe ran in a dim scene (RGB mean {:.0}), where a clean \
-              concurrent reading proves nothing",
-            report.sequential.rgb_mean
-        ),
+        AttemptOutcome::Inconclusive(InconclusiveReason::DimScene) => {
+            if report.sequential_ir_too_dim() && !report.sequential_rgb_too_dim() {
+                format!(
+                    "the probe ran with a dark or occluded IR scene (IR mean {:.0}, RGB mean {:.0}), \
+                      where a clean concurrent reading proves nothing",
+                    report.sequential.ir_mean, report.sequential.rgb_mean
+                )
+            } else {
+                format!(
+                    "the probe ran in a dim scene (RGB mean {:.0}), where a clean \
+                      concurrent reading proves nothing",
+                    report.sequential.rgb_mean
+                )
+            }
+        }
         AttemptOutcome::ConcurrentQualified | AttemptOutcome::SequentialRequired(_) => {
             if !probe_rounds_complete(report, rounds) {
                 incomplete_probe_why(report, rounds)
@@ -13023,6 +13059,7 @@ fn split_group_authorization(
             generation: 0,
             primary_snapshot_sha256: String::new(),
             groups: Vec::new(),
+            last_consumed_authorization_id: None,
         });
     let group =
         irlume_core::multi_camera::derive_group_id(&store, pair.rgb_identity(), pair.ir_identity())
@@ -15321,6 +15358,7 @@ fn add_camera_group(
             generation: 0,
             primary_snapshot_sha256: String::new(),
             groups: Vec::new(),
+            last_consumed_authorization_id: None,
         }),
         Err(e) => return Response::Error(e.to_string()),
     };
@@ -28212,6 +28250,7 @@ mod tests {
             generation: removed_store.generation,
             primary_snapshot_sha256: removed_store.primary_snapshot_sha256.clone(),
             new_secondary_b64: b64_std(&new_bytes),
+            authorization_id: None,
         };
         std::fs::write(&intent_path, serde_json::to_vec(&intent).unwrap()).unwrap();
 
@@ -40380,6 +40419,7 @@ mod tests {
                 }],
                 ir_to_rgb_registration: None,
             }],
+            last_consumed_authorization_id: None,
         };
         irlume_core::multi_camera::save_secondary(
             &irlume_core::multi_camera::secondary_store_path("carol"),
@@ -40480,6 +40520,7 @@ mod tests {
                 }],
                 ir_to_rgb_registration: None,
             }],
+            last_consumed_authorization_id: None,
         };
         (enr, store)
     }
@@ -41156,6 +41197,7 @@ mod tests {
                 }],
                 ir_to_rgb_registration: None,
             }],
+            last_consumed_authorization_id: None,
         };
         // Plaintext, so neither load below asks for the template key.
         irlume_core::multi_camera::save_secondary_resolved(

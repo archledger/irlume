@@ -862,6 +862,7 @@ fn guarded_split_secondary_real_intent_is_issued_only_after_retained_machine_adm
             generation: 0,
             primary_snapshot_sha256: String::new(),
             groups: vec![],
+            last_consumed_authorization_id: None,
         };
         let group = irlume_core::multi_camera::derive_group_id(
             &empty,
@@ -2476,6 +2477,7 @@ fn automatic_account_primary_is_selected_instead_of_standing_pair_before_open() 
             }],
             ir_to_rgb_registration: None,
         }],
+        last_consumed_authorization_id: None,
     };
     std::fs::create_dir_all(secondary_path.parent().unwrap()).unwrap();
     irlume_core::multi_camera::save_secondary_resolved(&secondary_path, &store, |_| Ok(None))

@@ -21371,11 +21371,14 @@ impl ContentionReport {
     ///
     /// The two arms need different amounts of light. The IR arm brings its own:
     /// the emitter lights the scene, so an IR verdict stands in a pitch-dark
-    /// room. The RGB arm does not, and in the dark BOTH of its readings collapse
-    /// toward the sensor's noise floor, where a ratio between them means nothing
-    /// in either direction. Measured at an RGB mean of 17, retention read 121%,
-    /// 122% and 126% across runs, which is not the camera gaining signal from
-    /// contention; it is arithmetic on noise.
+    /// room provided sequential IR actually cleared
+    /// `capture_qualification::CONCLUSIVE_IR_MEAN` (a dead emitter or closed
+    /// privacy shutter produces near-zero IR frames on both arms, where the
+    /// ratio proves nothing). The RGB arm does not bring light, and in the dark
+    /// BOTH of its readings collapse toward the sensor's noise floor, where a
+    /// ratio between them means nothing in either direction. Measured at an RGB
+    /// mean of 17, retention read 121%, 122% and 126% across runs, which is not
+    /// the camera gaining signal from contention; it is arithmetic on noise.
     pub fn conclusive(&self) -> bool {
         // A concurrent arm that cannot run at all is definitive in any light:
         // the failure is an errored open, not a brightness reading, so the
@@ -21383,10 +21386,22 @@ impl ContentionReport {
         if self.concurrent_impossible() {
             return true;
         }
-        if self.retained_ir() < CONCURRENT_SIGNAL_FLOOR {
+        let means = [
+            self.sequential.rgb_mean,
+            self.sequential.ir_mean,
+            self.concurrent.rgb_mean,
+            self.concurrent.ir_mean,
+        ];
+        if means.iter().any(|m| !m.is_finite() || *m < 0.0) {
+            return false;
+        }
+        if self.sequential.ir_mean >= capture_qualification::CONCLUSIVE_IR_MEAN
+            && self.retained_ir() < CONCURRENT_SIGNAL_FLOOR
+        {
             return true;
         }
         self.sequential.rgb_mean >= CONCLUSIVE_SCENE_BRIGHTNESS
+            && self.sequential.ir_mean >= capture_qualification::CONCLUSIVE_IR_MEAN
     }
 
     /// True when the concurrent arm never completed a round because its
@@ -21419,8 +21434,12 @@ impl ContentionReport {
         if self.concurrent_impossible() {
             return CaptureMode::Sequential;
         }
-        if self.retained_rgb() < CONCURRENT_SIGNAL_FLOOR
-            || self.retained_ir() < CONCURRENT_SIGNAL_FLOOR
+        let r_rgb = self.retained_rgb();
+        let r_ir = self.retained_ir();
+        if !r_rgb.is_finite()
+            || !r_ir.is_finite()
+            || r_rgb < CONCURRENT_SIGNAL_FLOOR
+            || r_ir < CONCURRENT_SIGNAL_FLOOR
         {
             CaptureMode::Sequential
         } else {
@@ -21431,6 +21450,21 @@ impl ContentionReport {
     /// Time the concurrent path saves per capture. Negative if it saves nothing.
     pub fn saved_ms(&self) -> f32 {
         self.sequential.total_ms - self.concurrent.total_ms
+    }
+
+    /// Whether the sequential IR arm fell below
+    /// `capture_qualification::CONCLUSIVE_IR_MEAN` (dark or occluded IR frames).
+    #[must_use]
+    pub fn sequential_ir_too_dim(&self) -> bool {
+        !self.sequential.ir_mean.is_finite()
+            || self.sequential.ir_mean < capture_qualification::CONCLUSIVE_IR_MEAN
+    }
+
+    /// Whether the sequential RGB arm fell below [`CONCLUSIVE_SCENE_BRIGHTNESS`].
+    #[must_use]
+    pub fn sequential_rgb_too_dim(&self) -> bool {
+        !self.sequential.rgb_mean.is_finite()
+            || self.sequential.rgb_mean < CONCLUSIVE_SCENE_BRIGHTNESS
     }
 }
 

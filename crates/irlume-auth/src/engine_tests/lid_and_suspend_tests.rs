@@ -91,6 +91,7 @@ impl Sandbox {
                 }],
                 ir_to_rgb_registration: None,
             }],
+            last_consumed_authorization_id: None,
         };
         save_secondary(&secondary_store_path(user), &store).expect("save secondary");
     }
@@ -364,12 +365,15 @@ fn with_lid_state_restores_prior_state_on_drop_and_panic_unwind() {
 fn standing_nodes_are_built_in_covers_dual_rgb_only_external_and_unknown() {
     assert!(standing_nodes_are_built_in("fixed", Some("fixed")));
     assert!(standing_nodes_are_built_in("fixed", None));
-    assert!(!standing_nodes_are_built_in("fixed", Some("removable")));
-    assert!(!standing_nodes_are_built_in("removable", Some("fixed")));
+    assert!(standing_nodes_are_built_in("fixed", Some("removable")));
+    assert!(standing_nodes_are_built_in("removable", Some("fixed")));
+    assert!(standing_nodes_are_built_in("fixed", Some("unknown")));
+    assert!(standing_nodes_are_built_in("unknown", Some("fixed")));
     assert!(!standing_nodes_are_built_in("removable", Some("removable")));
     assert!(!standing_nodes_are_built_in("removable", None));
     assert!(!standing_nodes_are_built_in("unknown", Some("unknown")));
-    assert!(!standing_nodes_are_built_in("fixed", Some("unknown")));
+    assert!(!standing_nodes_are_built_in("removable", Some("unknown")));
+    assert!(!standing_nodes_are_built_in("unknown", Some("removable")));
     assert!(!standing_nodes_are_built_in("unknown", None));
 }
 

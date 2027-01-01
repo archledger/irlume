@@ -366,9 +366,9 @@ pub enum LidState {
     /// Lid is open, state is unavailable, or host has no laptop lid (desktop).
     #[default]
     OpenOrUnknown,
-    /// Laptop lid is closed: built-in pairs (`rgb_fixed && ir_fixed`) are
-    /// skipped before any camera opens so enrolled external pairs can be
-    /// selected cleanly.
+    /// Laptop lid is closed: pairs with any built-in side
+    /// (`rgb_fixed || ir_fixed`) are skipped before any camera opens so
+    /// enrolled all-external pairs can be selected cleanly.
     Closed,
 }
 
@@ -394,12 +394,12 @@ pub fn select_bound_for_account_with<K: Clone>(
 
 /// [`select_bound_for_account_with`] with laptop lid posture.
 ///
-/// When `lid` is [`LidState::Closed`], built-in candidates
-/// (`rgb_fixed && ir_fixed`) are excluded after the external-camera policy and
+/// When `lid` is [`LidState::Closed`], candidates with any built-in side
+/// (`rgb_fixed || ir_fixed`) are excluded after the external-camera policy and
 /// before connected-twin indistinguishability. An enrolled key carried only by
-/// built-in candidates is reported as [`SkipReason::LidClosed`] and selection
-/// continues to later enrolled external candidates; when none is usable, the
-/// first ranked skip supplies the refusal cause.
+/// candidates with a built-in side is reported as [`SkipReason::LidClosed`] and
+/// selection continues to later enrolled all-external candidates; when none is
+/// usable, the first ranked skip supplies the refusal cause.
 #[must_use]
 pub fn select_bound_for_account_with_lid<K: Clone>(
     connected: &[BoundCandidatePair<K>],
@@ -467,7 +467,7 @@ pub fn select_bound_for_account_with_lid<K: Clone>(
             let usable: Vec<&BoundCandidatePair<K>> = if lid == LidState::Closed {
                 allowed
                     .into_iter()
-                    .filter(|pair| !(pair.rgb_fixed && pair.ir_fixed))
+                    .filter(|pair| !(pair.rgb_fixed || pair.ir_fixed))
                     .collect()
             } else {
                 allowed
@@ -1496,6 +1496,7 @@ mod tests {
             generation: 1,
             primary_snapshot_sha256: "a".repeat(64),
             groups: vec![group("g2", ADDED_B), group("g1", ADDED_A)],
+            last_consumed_authorization_id: None,
         };
         assert_eq!(
             AccountCameras::from_stores(

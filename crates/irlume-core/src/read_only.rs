@@ -421,6 +421,7 @@ mod tests {
                 &std::fs::read(storage::profile_path("u")).unwrap(),
             ),
             groups: Vec::new(),
+            last_consumed_authorization_id: None,
         };
         multi_camera::save_secondary_with_key(&path, &store, Some(&[42; 32])).unwrap();
         std::fs::write(template_key::key_path("u"), b"untouched key envelope").unwrap();
@@ -480,6 +481,7 @@ mod tests {
             generation: 1,
             primary_snapshot_sha256: irlume_common::sha256_hex(&primary_bytes),
             groups: Vec::new(),
+            last_consumed_authorization_id: None,
         };
         multi_camera::save_secondary_with_key(&secondary_path, &store, Some(&[42; 32])).unwrap();
         let secondary_bytes = std::fs::read(&secondary_path).unwrap();

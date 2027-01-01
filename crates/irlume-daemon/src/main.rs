@@ -5509,11 +5509,15 @@ fn note_worker_idle() {
 
 /// Whether a job has been in flight with no progress for longer than `limit`.
 fn worker_wedged(limit: std::time::Duration) -> bool {
+    worker_wedged_at(limit, std::time::Instant::now())
+}
+
+fn worker_wedged_at(limit: std::time::Duration, now: std::time::Instant) -> bool {
     let p = match worker_progress().lock() {
         Ok(p) => p,
         Err(e) => e.into_inner(),
     };
-    p.is_some_and(|since| since.elapsed() > limit)
+    p.is_some_and(|since| now.saturating_duration_since(since) > limit)
 }
 
 /// When startup requalification last made progress, or `None` when it is not
@@ -26992,39 +26996,74 @@ mod tests {
     fn worker_is_wedged_only_when_a_job_stops_reporting_progress() {
         let _clock = worker_clock_lock();
         let short = std::time::Duration::from_millis(40);
+        let wall_short = std::time::Duration::from_millis(10);
 
         // Idle: nothing in flight, so nothing to be wedged about. A bare timer
         // would have to invent an answer here; this one does not.
         note_worker_idle();
         assert!(!worker_wedged(short), "an idle worker is not wedged");
 
-        // A job just picked up is healthy.
+        // A job just picked up is healthy up to the deadline and wedged once
+        // silent past it. Evaluate the boundary at explicit instants so ASan
+        // or CI runner scheduling pauses cannot turn a healthy interval into a
+        // false wedge, while still verifying wall-clock `worker_wedged`.
         note_worker_progress();
-        assert!(!worker_wedged(short));
-
-        // Gone quiet past the deadline: this is the wedge.
-        std::thread::sleep(std::time::Duration::from_millis(70));
+        let first_stamp = worker_progress()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .expect("progress recorded");
+        assert!(!worker_wedged_at(short, first_stamp));
+        assert!(!worker_wedged_at(short, first_stamp + short));
         assert!(
-            worker_wedged(short),
+            worker_wedged_at(
+                short,
+                first_stamp + short + std::time::Duration::from_nanos(1),
+            ),
             "no progress for longer than the limit"
         );
 
-        // A long job that keeps reporting stays healthy, which is what stops an
-        // enrolment capturing ten scans from being killed as a hang.
+        // Gone quiet past the wall-clock deadline: oversleeping only extends
+        // the silence, so this assertion is immune to scheduler pauses.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(
+            worker_wedged(wall_short),
+            "no progress for longer than the wall-clock limit"
+        );
+
+        // A long job that keeps reporting stays healthy even after total work
+        // duration exceeds `short`, which is what stops an enrolment capturing
+        // ten scans from being killed as a hang.
+        let mut previous = first_stamp;
         for _ in 0..4 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
             note_worker_progress();
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            let current = worker_progress()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .expect("progress recorded");
             assert!(
-                !worker_wedged(short),
+                current > previous,
+                "each progress report must advance the stored timestamp"
+            );
+            assert!(
+                !worker_wedged_at(short, current + std::time::Duration::from_millis(20)),
                 "progress between captures is healthy"
             );
+            previous = current;
         }
+        assert!(
+            previous.saturating_duration_since(first_stamp) > short,
+            "repeated progress reports spanned longer than the single-step limit"
+        );
 
         // Finishing returns it to idle rather than leaving the last timestamp to
         // age into a false wedge.
         note_worker_idle();
-        std::thread::sleep(std::time::Duration::from_millis(70));
-        assert!(!worker_wedged(short), "idle after a job is still healthy");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(
+            !worker_wedged(wall_short),
+            "idle after a job is still healthy"
+        );
     }
 
     /// Startup requalification can hold the camera lease, for its stored

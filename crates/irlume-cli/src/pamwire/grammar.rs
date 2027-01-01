@@ -983,13 +983,19 @@ pub(crate) fn auth_stack_target(line: &str) -> Option<&str> {
 /// Read as libpam reads the line: the type and control case-insensitively,
 /// a leading `-` and brackets taken off, and the stack's name as the whole
 /// third field. A Debian `@include` counts when the file it names starts
-/// with `common-auth` or `login`, so a site's own copy of the password
-/// stack (`@include common-auth-local`) takes this layout too: the face line
-/// above it, and irlume's keyring and `reseal` lines below it, never above
-/// the password step.
+/// with `common-auth`, or starts with `login` and (when a [`STACK_READER`] is
+/// active) its expanded `auth` stack is readable, non-empty, and carries no
+/// mandatory `pam_nologin.so` gate that `sufficient pam_irlume.so` above it
+/// would bypass.
 pub(super) fn is_include_auth_layout(line: &str) -> bool {
     if let Some(file) = at_include_target(line) {
-        return file.starts_with("common-auth") || file.starts_with("login");
+        if file.starts_with("common-auth") {
+            return true;
+        }
+        if file.starts_with("login") {
+            return at_include_login_allowed(file);
+        }
+        return false;
     }
     typed_head(line, "auth")
         .filter(|h| h.control.eq_ignore_ascii_case("include"))
@@ -1000,6 +1006,125 @@ pub(super) fn is_include_auth_layout(line: &str) -> bool {
                 "system-login" | "system-local-login" | "system-auth" | "common-auth"
             )
         })
+}
+
+/// Whether an `@include login*` stack may serve as an inline-auth anchor.
+///
+/// When a [`STACK_READER`] is active (every real wiring and planning path),
+/// walk `file`'s auth graph across `@include`, `auth include`, and
+/// `auth substack` (bounded by [`INCLUDE_DEPTH`], cycle detection, and
+/// read/line budgets) and refuse if any reachable stack cannot be read
+/// cleanly, has malformed/rejected auth syntax, contains zero real `auth`
+/// rules, or carries any `pam_nologin.so` rule that can fail, jump-gate, or
+/// reset the stack. Without a stack reader (pure single-line unit predicates),
+/// keep matching by name, matching [`has_failing_auth_line`].
+fn at_include_login_allowed(file: &str) -> bool {
+    let reader = STACK_READER.with(|r| r.borrow().clone());
+    let Some(read) = reader else {
+        return true;
+    };
+
+    struct Walk<'a> {
+        read: &'a StackReader,
+        active: Vec<String>,
+        reads_left: usize,
+        lines_left: usize,
+        saw_auth_rule: bool,
+    }
+
+    impl Walk<'_> {
+        fn inspect(&mut self, name: &str, depth: usize) -> bool {
+            if depth > INCLUDE_DEPTH
+                || self.active.iter().any(|open| open == name)
+                || self.reads_left == 0
+            {
+                return false;
+            }
+            self.reads_left -= 1;
+            let Some(text) = (self.read)(name) else {
+                return false;
+            };
+            if text.len() > SESSION_STACK_MAX_BYTES
+                || has_line_continuation(&text)
+                || unreadable_line(&text).is_some()
+            {
+                return false;
+            }
+            self.active.push(name.to_owned());
+            let mut ok = true;
+            for line in text.lines() {
+                if self.lines_left == 0 {
+                    ok = false;
+                    break;
+                }
+                self.lines_left -= 1;
+                if is_at_include(line) {
+                    let Some(target) = at_include_target(line) else {
+                        ok = false;
+                        break;
+                    };
+                    if !self.inspect(target, depth + 1) {
+                        ok = false;
+                        break;
+                    }
+                    continue;
+                }
+                let Some(h) = typed_head(line, "auth") else {
+                    continue;
+                };
+                if h.control.is_empty() {
+                    ok = false;
+                    break;
+                }
+                if names_stack(&h) {
+                    let Some(target) = third_field(&h) else {
+                        ok = false;
+                        break;
+                    };
+                    if !self.inspect(target, depth + 1) {
+                        ok = false;
+                        break;
+                    }
+                    continue;
+                }
+                if third_field(&h).is_none() || control_is_rejected(h.control) {
+                    ok = false;
+                    break;
+                }
+                self.saw_auth_rule = true;
+                if directive_has_auth_module(line, "pam_nologin.so") && auth_rule_can_gate_stack(&h)
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            self.active.pop();
+            ok
+        }
+    }
+
+    let mut walk = Walk {
+        read: &read,
+        active: Vec::new(),
+        reads_left: 64,
+        lines_left: 4096,
+        saw_auth_rule: false,
+    };
+    walk.inspect(file, 1) && walk.saw_auth_rule
+}
+
+/// Whether an `auth` directive's control can fail, jump-gate, or reset the
+/// stack (`bad`, `die`, numeric jump, `reset`, or an unparseable control).
+/// `optional` and `sufficient` rules only carry `ok`/`done`/`ignore`.
+fn auth_rule_can_gate_stack(h: &Head<'_>) -> bool {
+    control_actions(h.control).is_none_or(|table| {
+        table.iter().any(|action| {
+            matches!(
+                action,
+                Action::Bad | Action::Die | Action::Jump(_) | Action::Reset
+            )
+        })
+    })
 }
 
 /// `<kind>` is `auth`/`session`; matches the shared password stack that the
@@ -1624,4 +1749,161 @@ pub(crate) fn auth_module(line: &str) -> Option<&str> {
 /// `pam_fprintd.so` and `pam_fprintd.so.disabled` does not).
 pub(crate) fn directive_has_auth_module(line: &str, module: &str) -> bool {
     auth_module(line).is_some_and(|path| module_file_name(path) == module)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pamwire::transform::{wire_greeter_impl, wire_lock, wire_verify_service};
+    use std::collections::HashMap;
+
+    fn stacks(entries: &[(&str, &str)]) -> StackReader {
+        let map: HashMap<String, String> = entries
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        std::rc::Rc::new(move |name: &str| map.get(name).cloned())
+    }
+
+    #[test]
+    fn debian_at_include_login_refuses_when_mandatory_pam_nologin_is_inside() {
+        let greetd = "#%PAM-1.0\n\
+                      @include login\n\
+                      -auth optional pam_gnome_keyring.so\n\
+                      -session optional pam_gnome_keyring.so auto_start\n";
+        let common_auth = "auth [success=1 default=ignore] pam_unix.so nullok\n\
+                           auth requisite pam_deny.so\n\
+                           auth required pam_permit.so\n";
+
+        // Debian /etc/pam.d/login ships `auth requisite pam_nologin.so` before
+        // `@include common-auth`: placing `sufficient pam_irlume.so` above
+        // `@include login` would bypass /etc/nologin on face unlock. Include
+        // jump-gated and reset-gated nologin forms too.
+        for nologin_block in [
+            "auth requisite pam_nologin.so",
+            "auth required pam_nologin.so",
+            "auth [success=ok default=die] pam_nologin.so",
+            "auth [success=1 default=ignore] pam_nologin.so\nauth requisite pam_deny.so",
+            "auth [default=reset success=ok] pam_nologin.so",
+        ] {
+            let login = format!(
+                "auth optional pam_faildelay.so delay=3000000\n\
+                 {nologin_block}\n\
+                 @include common-auth\n"
+            );
+            let reader = stacks(&[("login", &login), ("common-auth", common_auth)]);
+            with_stack_reader(reader, || {
+                assert!(
+                    !is_include_auth_layout("@include login"),
+                    "must refuse @include login with {nologin_block}"
+                );
+                let (wired, changed) = wire_greeter_impl(greetd, true, true, true);
+                assert!(
+                    !changed,
+                    "must not wire greetd over {nologin_block}: {wired}"
+                );
+                assert_eq!(wired, greetd);
+                assert!(
+                    !wire_lock(greetd).1,
+                    "must not wire lock over {nologin_block}"
+                );
+                assert!(
+                    !wire_verify_service("@include login\n").1,
+                    "must not wire verify over {nologin_block}"
+                );
+            });
+        }
+
+        // Nested `@include`, `auth include`, and `auth substack` inside `login`
+        // carrying `pam_nologin.so` are all refused.
+        for delegation in [
+            "@include login-gates\n@include common-auth\n",
+            "auth include login-gates\n@include common-auth\n",
+            "auth substack login-gates\n@include common-auth\n",
+        ] {
+            let nested_reader = stacks(&[
+                ("login", delegation),
+                ("login-gates", "auth requisite pam_nologin.so\n"),
+                ("common-auth", common_auth),
+            ]);
+            with_stack_reader(nested_reader, || {
+                assert!(!is_include_auth_layout("@include login"), "{delegation}");
+                assert!(
+                    !wire_greeter_impl(greetd, true, true, true).1,
+                    "{delegation}"
+                );
+            });
+        }
+
+        // `auth substack` edge cases: missing target, cycle, empty substack
+        // with no real auth rules, and a `login` stack with zero auth rules
+        // must all fail closed.
+        for (label, entries) in [
+            (
+                "substack missing target",
+                vec![("login", "auth substack missing\n")],
+            ),
+            (
+                "substack cycle",
+                vec![
+                    ("login", "auth substack loop-a\n"),
+                    ("loop-a", "auth substack login\n"),
+                ],
+            ),
+            (
+                "substack empty target",
+                vec![
+                    ("login", "auth substack empty-sub\n"),
+                    ("empty-sub", "# comment only\nsession optional pam_env.so\n"),
+                ],
+            ),
+            (
+                "login with zero auth rules",
+                vec![("login", "# no auth rules\naccount required pam_unix.so\n")],
+            ),
+            (
+                "auth include with empty target",
+                vec![
+                    ("login", "auth include empty-inc\n"),
+                    ("empty-inc", "session required pam_unix.so\n"),
+                ],
+            ),
+        ] {
+            let reader = stacks(&entries);
+            with_stack_reader(reader, || {
+                assert!(!is_include_auth_layout("@include login"), "{label}");
+                assert!(!wire_greeter_impl(greetd, true, true, true).1, "{label}");
+            });
+        }
+
+        // Clean `auth include` and `auth substack` inside `login` without
+        // mandatory `pam_nologin.so` still wire cleanly.
+        for delegation in [
+            "auth include common-auth\n",
+            "auth substack common-auth\n",
+            "auth optional pam_faildelay.so delay=3000000\n@include common-auth\n",
+            "@include common-auth\naccount required pam_nologin.so\n",
+            "auth optional pam_nologin.so\n@include common-auth\n",
+            "auth sufficient pam_nologin.so\n@include common-auth\n",
+        ] {
+            let reader = stacks(&[("login", delegation), ("common-auth", common_auth)]);
+            with_stack_reader(reader, || {
+                assert!(is_include_auth_layout("@include login"), "{delegation}");
+                assert!(
+                    is_include_auth_layout("@include common-auth"),
+                    "{delegation}"
+                );
+                let (wired, changed) = wire_greeter_impl(greetd, true, true, true);
+                assert!(changed, "nologin-free login stack must wire: {delegation}");
+                assert!(wired.contains("pam_irlume.so unseal ondemand"), "{wired}");
+            });
+        }
+
+        // Missing `login` stack with an active reader fails closed.
+        let missing = stacks(&[("common-auth", common_auth)]);
+        with_stack_reader(missing, || {
+            assert!(!is_include_auth_layout("@include login"));
+            assert!(is_include_auth_layout("@include common-auth"));
+        });
+    }
 }

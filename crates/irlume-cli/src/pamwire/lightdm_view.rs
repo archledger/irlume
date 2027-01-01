@@ -242,6 +242,22 @@ fn service_name(name: &str) -> bool {
     crate::backend_systemd::loaded_services::pam_service_name(name)
 }
 
+fn is_valid_lightdm_executable(executable: &str) -> bool {
+    if matches!(executable, "/usr/bin/lightdm" | "/usr/sbin/lightdm") {
+        return true;
+    }
+    let Some(rest) = executable.strip_prefix("/nix/store/") else {
+        return false;
+    };
+    let Some(entry) = rest
+        .strip_suffix("/bin/lightdm")
+        .or_else(|| rest.strip_suffix("/sbin/lightdm"))
+    else {
+        return false;
+    };
+    !entry.is_empty() && entry != "." && entry != ".." && !entry.contains('/')
+}
+
 /// ExecStart's typed D-Bus value avoids parsing systemctl's human escaping.
 fn prospective(unit: &str) -> Result<Policy, String> {
     // Nix's module asserts the exact generic.execCmd it supplies, since the
@@ -294,11 +310,7 @@ fn prospective(unit: &str) -> Result<Policy, String> {
         .filter(|a| a.len() == 10)
         .ok_or("invalid LightDM command")?;
     let executable = row[0].as_str().ok_or("invalid LightDM executable")?;
-    let valid_executable = matches!(executable, "/usr/bin/lightdm" | "/usr/sbin/lightdm")
-        || (executable.starts_with("/nix/store/")
-            && executable.ends_with("/bin/lightdm")
-            && !executable.contains("/../"));
-    if !valid_executable {
+    if !is_valid_lightdm_executable(executable) {
         return Err("unsupported LightDM executable; cannot prove its configuration".into());
     }
     let argv: Vec<&str> = row[1]
@@ -495,8 +507,9 @@ fn parse_configuration(text: &str) -> Result<Policy, String> {
 }
 
 struct Graph {
-    etc_pam: PathBuf,
-    vendor_pam: PathBuf,
+    /// PAM directories in priority order: `/etc/pam.d`, `/usr/lib/pam.d`,
+    /// `/usr/etc/pam.d`.
+    dirs: Vec<PathBuf>,
     trusted_uid: u32,
     text: BTreeMap<String, String>,
     source: BTreeMap<PathBuf, String>,
@@ -505,10 +518,12 @@ struct Graph {
 }
 
 impl Graph {
-    fn new(etc_pam: &Path, vendor_pam: &Path, trusted_uid: u32) -> Self {
+    fn new(etc_pam: &Path, vendor_pams: &[&Path], trusted_uid: u32) -> Self {
+        let mut dirs = Vec::with_capacity(1 + vendor_pams.len());
+        dirs.push(etc_pam.to_path_buf());
+        dirs.extend(vendor_pams.iter().map(|dir| (*dir).to_path_buf()));
         Self {
-            etc_pam: etc_pam.to_path_buf(),
-            vendor_pam: vendor_pam.to_path_buf(),
+            dirs,
             trusted_uid,
             text: BTreeMap::new(),
             source: BTreeMap::new(),
@@ -530,16 +545,15 @@ impl Graph {
         if self.text.len() + self.active.len() >= MAX_FILES || self.active.len() >= 32 {
             return Err("PAM include graph exceeds limit".into());
         }
-        let machine = self.etc_pam.join(name);
-        let (path, text) = match read_regular_as(&machine, self.trusted_uid)? {
-            Some(text) => (machine, text),
-            None => {
-                let vendor = self.vendor_pam.join(name);
-                let text = read_regular_as(&vendor, self.trusted_uid)?
-                    .ok_or_else(|| format!("missing PAM service {name}"))?;
-                (vendor, text)
+        let mut found = None;
+        for dir in &self.dirs {
+            let candidate = dir.join(name);
+            if let Some(text) = read_regular_as(&candidate, self.trusted_uid)? {
+                found = Some((candidate, text));
+                break;
             }
-        };
+        }
+        let (path, text) = found.ok_or_else(|| format!("missing PAM service {name}"))?;
         if has_line_continuation(&text) || unreadable_line(&text).is_some() {
             return Err(format!("unsupported PAM grammar in {name}"));
         }
@@ -561,10 +575,18 @@ impl Graph {
             if read_regular_as(path, self.trusted_uid)?.as_ref() != Some(text) {
                 return Err("PAM source changed during preparation".into());
             }
-            if path.starts_with(&self.vendor_pam)
-                && fs::symlink_metadata(self.etc_pam.join(path.file_name().unwrap())).is_ok()
-            {
-                return Err("PAM precedence changed during preparation".into());
+            let Some(file_name) = path.file_name() else {
+                continue;
+            };
+            for higher in &self.dirs {
+                if path.parent() == Some(higher.as_path()) {
+                    break;
+                }
+                match fs::symlink_metadata(higher.join(file_name)) {
+                    Ok(_) => return Err("PAM precedence changed during preparation".into()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("verify PAM precedence: {e}")),
+                }
             }
         }
         Ok(())
@@ -683,11 +705,90 @@ fn replace_with_mirror_symlink(destination: &Path, target: &Path) -> Result<(), 
     Ok(())
 }
 
+/// Atomically promote a live host-mirror symlink at `destination` (pointing to
+/// `expected_target`) to a private regular root file holding `text`, without
+/// ever unlinking `destination` beforehand.
+fn promote_mirror_symlink(
+    destination: &Path,
+    expected_target: &Path,
+    text: &str,
+    label: Option<&[u8]>,
+    uid: u32,
+    gid: u32,
+) -> Result<(), String> {
+    use std::io::Write as _;
+    let tmp = files::scratch_path(destination, "new");
+    let mut ours: Option<(u64, u64)> = None;
+    let result = (|| -> Result<(), String> {
+        let mut file = files::create_scratch_mode(&tmp, 0o600)?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("stat {}: {e}", tmp.display()))?;
+        ours = Some((meta.dev(), meta.ino()));
+        file.write_all(text.as_bytes())
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        std::os::unix::fs::fchown(&file, Some(uid), Some(gid))
+            .map_err(|e| format!("chown {}: {e}", tmp.display()))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
+        if let Some(label) = label {
+            // SAFETY: `file` is live, the xattr name is NUL-terminated, and
+            // `label` has the exact length passed. Set before publication.
+            if unsafe {
+                libc::fsetxattr(
+                    file.as_raw_fd(),
+                    c"security.selinux".as_ptr(),
+                    label.as_ptr().cast(),
+                    label.len(),
+                    0,
+                )
+            } != 0
+            {
+                return Err(format!(
+                    "preserve PAM SELinux label: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        file.sync_all()
+            .map_err(|e| format!("fsync {}: {e}", tmp.display()))?;
+        drop(file);
+        if fs::read_link(destination).ok().as_deref() != Some(expected_target) {
+            return Err("unexpected entry in LightDM PAM view".into());
+        }
+        match files::renameat2_exchange(&tmp, destination) {
+            Ok(()) => {
+                if fs::read_link(&tmp).ok().as_deref() != Some(expected_target) {
+                    let _ = files::renameat2_exchange(&tmp, destination);
+                    return Err("unexpected entry in LightDM PAM view".into());
+                }
+                fs::remove_file(&tmp).map_err(|e| format!("rm {}: {e}", tmp.display()))?;
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) => {
+                if fs::read_link(destination).ok().as_deref() != Some(expected_target) {
+                    return Err("unexpected entry in LightDM PAM view".into());
+                }
+                fs::rename(&tmp, destination)
+                    .map_err(|e| format!("rename into {}: {e}", destination.display()))?;
+            }
+            Err(e) => return Err(format!("rename into {}: {e}", destination.display())),
+        }
+        files::fsync_dir(destination.parent().unwrap_or_else(|| Path::new(".")))
+    })();
+    if result.is_err() {
+        let still_ours = fs::symlink_metadata(&tmp).is_ok_and(|m| Some((m.dev(), m.ino())) == ours);
+        if still_ours {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+    result
+}
+
 fn publish(policy: &Policy, previous: Option<&Policy>, allow_retire: bool) -> Result<(), String> {
     publish_in(
         Path::new(VIEW),
         Path::new("/etc/pam.d"),
-        Path::new("/usr/lib/pam.d"),
+        &[Path::new("/usr/lib/pam.d"), Path::new("/usr/etc/pam.d")],
         policy,
         previous,
         allow_retire,
@@ -704,7 +805,7 @@ fn publish(policy: &Policy, previous: Option<&Policy>, allow_retire: bool) -> Re
 fn publish_in(
     view: &Path,
     etc_pam: &Path,
-    vendor_pam: &Path,
+    vendor_pams: &[&Path],
     policy: &Policy,
     previous: Option<&Policy>,
     allow_retire: bool,
@@ -728,7 +829,7 @@ fn publish_in(
         );
     }
     directory_as(view, trusted_uid)?;
-    let mut graph = Graph::new(etc_pam, vendor_pam, trusted_uid);
+    let mut graph = Graph::new(etc_pam, vendor_pams, trusted_uid);
     for name in &policy.services {
         graph.load(name)?;
     }
@@ -838,36 +939,49 @@ fn publish_in(
         );
         let destination = view.join(name);
         // When a newly selected LightDM PAM service was previously mirrored as
-        // an ordinary host symlink, remove ONLY that exact mirror symlink
-        // before writing the new managed root file. Any unexpected symlink is
-        // left for `write_as` to refuse.
-        if fs::read_link(&destination)
-            .is_ok_and(|existing| existing == Path::new(SOURCE).join(name))
-        {
-            fs::remove_file(&destination).map_err(|e| e.to_string())?;
+        // an ordinary host symlink, atomically replace ONLY that exact mirror
+        // symlink with a staged sibling file so the name is never absent from
+        // the view. Any unexpected symlink is left for `write_as` to refuse.
+        let expected_mirror = Path::new(SOURCE).join(name);
+        if fs::read_link(&destination).ok().as_deref() == Some(expected_mirror.as_path()) {
+            promote_mirror_symlink(
+                &destination,
+                &expected_mirror,
+                &root,
+                label.as_deref(),
+                trusted_uid,
+                trusted_gid,
+            )?;
+        } else {
+            write_as(
+                &destination,
+                &root,
+                label.as_deref(),
+                trusted_uid,
+                trusted_gid,
+            )?;
         }
-        write_as(
-            &destination,
-            &root,
-            label.as_deref(),
-            trusted_uid,
-            trusted_gid,
-        )?;
     }
     Ok(())
 }
 
+fn find_session_module_in(root: &Path, dirs: &[&str]) -> Option<PathBuf> {
+    dirs.iter()
+        .map(|dir| root.join(dir).join("pam_irlume_view.so"))
+        .find(|path| path.is_file())
+}
+
 fn retain_session_module(requested: Option<&str>) -> Result<String, String> {
     const MAX_MODULE: u64 = 16 * 1024 * 1024;
-    let standard = [
-        "/usr/lib64/security/pam_irlume_view.so",
-        "/usr/lib/security/pam_irlume_view.so",
-        "/usr/lib/x86_64-linux-gnu/security/pam_irlume_view.so",
-        "/lib/x86_64-linux-gnu/security/pam_irlume_view.so",
-    ];
-    let path = requested
-        .or_else(|| standard.into_iter().find(|p| Path::new(p).is_file()))
-        .ok_or("the matching pam_irlume_view.so session module is not installed")?;
+    let discovered;
+    let path = match requested {
+        Some(path) => path,
+        None => {
+            discovered = find_session_module_in(Path::new("/"), super::arch_pam_security_dirs())
+                .ok_or("the matching pam_irlume_view.so session module is not installed")?;
+            discovered.to_str().ok_or("invalid session module path")?
+        }
+    };
     if !path.starts_with('/')
         || path.bytes().any(|b| b.is_ascii_whitespace())
         || !path.ends_with("/pam_irlume_view.so")
@@ -930,9 +1044,9 @@ const SOURCE_LINK_DIR: &str = "/run/irlume-lightdm-source/etc";
 /// in the view (a generation copy, or another root file), a view symlink
 /// exactly to `/run/irlume-lightdm-source/etc/<same name>` (the host's
 /// `/etc/pam.d/<name>`, or, when that file is not there, the host's
-/// `/usr/lib/pam.d/<name>` libpam opens next), or, for a name not in the
-/// view, the host's `/usr/lib/pam.d/<name>`. Every file is read through
-/// `read`, which
+/// `/usr/lib/pam.d/<name>` and then `/usr/etc/pam.d/<name>`), or, for a name
+/// not in the view, the host's `/usr/lib/pam.d/<name>` and then
+/// `/usr/etc/pam.d/<name>`. Every file is read through `read`, which
 /// production makes `trusted_open`. The retained session module must be
 /// the policy's, lie directly in `/run/irlume-lightdm`, be named for the
 /// SHA-256 of its bytes, and hold the bytes of the packaged module at
@@ -1097,13 +1211,17 @@ const MAX_DEPTH: usize = 32;
 
 /// Where [`ViewWalk::resolve`] finds a stack.
 enum Found {
-    /// This file.
+    /// A regular file inside the view itself.
     File(PathBuf),
-    /// A view symlink exactly to the host's own service: the host's
-    /// `/etc/pam.d` file, or, when that is not there, the vendor file
-    /// libpam opens next (linux-pam `_pam_open_config_file`, 1.5.2 through
-    /// 1.7.x: `/etc/pam.d`, then `/usr/lib/pam.d`, on any failure to open).
-    Mirror { host: PathBuf, vendor: PathBuf },
+    /// Host lookup in libpam precedence order: optional `/etc/pam.d` (for a
+    /// mirror symlink), then `/usr/lib/pam.d`, then openSUSE hermetic
+    /// `/usr/etc/pam.d`. When every candidate is `NotFound`, the primary
+    /// `vendor` absence is reported.
+    Search {
+        host: Option<PathBuf>,
+        vendor: PathBuf,
+        hermetic_vendor: PathBuf,
+    },
 }
 
 impl ViewWalk<'_> {
@@ -1161,14 +1279,41 @@ impl ViewWalk<'_> {
                     let nested = self.text(&path)?;
                     (path, nested)
                 }
-                Found::Mirror { host, vendor } => match self.text(&host) {
-                    Ok(nested) => (host, nested),
-                    Err((_, error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                        let nested = self.text(&vendor)?;
-                        (vendor, nested)
+                Found::Search {
+                    host,
+                    vendor,
+                    hermetic_vendor,
+                } => {
+                    let mut found = None;
+                    if let Some(host) = host {
+                        match self.text(&host) {
+                            Ok(nested) => found = Some((host, nested)),
+                            Err((_, error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(error) => return Err(error),
+                        }
                     }
-                    Err(error) => return Err(error),
-                },
+                    if let Some(pair) = found {
+                        pair
+                    } else {
+                        match self.text(&vendor) {
+                            Ok(nested) => (vendor, nested),
+                            Err(vendor_err)
+                                if vendor_err.1.kind() == std::io::ErrorKind::NotFound =>
+                            {
+                                match self.text(&hermetic_vendor) {
+                                    Ok(nested) => (hermetic_vendor, nested),
+                                    Err((_, error))
+                                        if error.kind() == std::io::ErrorKind::NotFound =>
+                                    {
+                                        return Err(vendor_err);
+                                    }
+                                    Err(error) => return Err(error),
+                                }
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
             };
             self.active.push(name.to_owned());
             let height = 1 + self.follow(&path, &nested)?;
@@ -1196,10 +1341,11 @@ impl ViewWalk<'_> {
     ///
     /// LightDM's unit binds the view over `/etc/pam.d` and the host's
     /// `/etc/pam.d` at `/run/irlume-lightdm-source/etc`; it leaves
-    /// `/usr/lib/pam.d` the host's (`50-irlume-pam.conf`). A mirror whose
-    /// host file is gone (its service moved to the vendor directory since
-    /// the view was published) therefore leads libpam to the host's vendor
-    /// file, and only that exact mirror is read so ([`Found::Mirror`]).
+    /// `/usr/lib/pam.d` and `/usr/etc/pam.d` the host's (`50-irlume-pam.conf`).
+    /// A mirror whose host file is gone (its service moved to a vendor
+    /// directory since the view was published) therefore leads libpam to the
+    /// host's vendor file in `/usr/lib/pam.d` or `/usr/etc/pam.d`, and only
+    /// that exact mirror is read so ([`Found::Search`]).
     fn resolve(&self, name: &str) -> Result<Found, (PathBuf, std::io::Error)> {
         let entry = self.view.join(name);
         match fs::symlink_metadata(&entry) {
@@ -1214,15 +1360,18 @@ impl ViewWalk<'_> {
                         ),
                     ));
                 }
-                Ok(Found::Mirror {
-                    host: self.root.join("etc/pam.d").join(name),
+                Ok(Found::Search {
+                    host: Some(self.root.join("etc/pam.d").join(name)),
                     vendor: self.root.join("usr/lib/pam.d").join(name),
+                    hermetic_vendor: self.root.join("usr/etc/pam.d").join(name),
                 })
             }
             Ok(_) => Ok(Found::File(entry)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Ok(Found::File(self.root.join("usr/lib/pam.d").join(name)))
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Found::Search {
+                host: None,
+                vendor: self.root.join("usr/lib/pam.d").join(name),
+                hermetic_vendor: self.root.join("usr/etc/pam.d").join(name),
+            }),
             Err(error) => Err((entry, error)),
         }
     }
@@ -1368,7 +1517,7 @@ mod tests {
         publish_in(
             &view,
             &etc_pam,
-            &vendor_pam,
+            &[vendor_pam.as_path()],
             &first,
             None,
             false,
@@ -1412,7 +1561,7 @@ mod tests {
         let live_err = publish_in(
             &view,
             &etc_pam,
-            &vendor_pam,
+            &[vendor_pam.as_path()],
             &second,
             Some(&first),
             false,
@@ -1450,7 +1599,7 @@ mod tests {
         publish_in(
             &view,
             &etc_pam,
-            &vendor_pam,
+            &[vendor_pam.as_path()],
             &second,
             Some(&first),
             true,
@@ -1493,7 +1642,7 @@ mod tests {
         let err = publish_in(
             &view,
             &etc_pam,
-            &vendor_pam,
+            &[vendor_pam.as_path()],
             &second,
             Some(&second),
             false,
@@ -1518,7 +1667,7 @@ mod tests {
             publish_in(
                 &view,
                 &etc_pam,
-                &vendor_pam,
+                &[vendor_pam.as_path()],
                 &third,
                 Some(&second),
                 true,
@@ -1581,5 +1730,273 @@ mod tests {
         assert_eq!(calls, 1);
         assert!(!next.blocked);
         assert!(allow_retire);
+    }
+
+    #[test]
+    fn valid_lightdm_executables_accept_nix_sbin_and_reject_traversal() {
+        for accepted in [
+            "/usr/bin/lightdm",
+            "/usr/sbin/lightdm",
+            "/nix/store/0123456789abcdef-lightdm-1.32.0/bin/lightdm",
+            "/nix/store/0123456789abcdef-lightdm-1.32.0/sbin/lightdm",
+        ] {
+            assert!(is_valid_lightdm_executable(accepted), "{accepted}");
+        }
+        for rejected in [
+            "/usr/local/sbin/lightdm",
+            "/tmp/lightdm",
+            "/nix/store/bin/lightdm",
+            "/nix/store/sbin/lightdm",
+            "/nix/store//bin/lightdm",
+            "/nix/store/../bin/lightdm",
+            "/nix/store/a/b/sbin/lightdm",
+            "/nix/store/abc/../tmp/sbin/lightdm",
+            "/nix/store/abc/libexec/lightdm",
+        ] {
+            assert!(!is_valid_lightdm_executable(rejected), "{rejected}");
+        }
+    }
+
+    #[test]
+    fn session_module_discovery_supports_native_and_multiarch_security_dirs() {
+        let (root, _guard) = crate::testenv::scratch("lightdm-session-multiarch");
+        assert_eq!(
+            find_session_module_in(&root, super::super::arch_pam_security_dirs()),
+            None
+        );
+
+        // ARM64 Debian/Ubuntu layout resolves without any x86_64 path present.
+        let arm64_dirs = [
+            "usr/lib/aarch64-linux-gnu/security",
+            "lib/aarch64-linux-gnu/security",
+            "usr/lib64/security",
+            "usr/lib/security",
+        ];
+        let arm64_mod = root.join("usr/lib/aarch64-linux-gnu/security/pam_irlume_view.so");
+        fs::create_dir_all(arm64_mod.parent().unwrap()).unwrap();
+        fs::write(&arm64_mod, b"arm64 module").unwrap();
+        assert_eq!(
+            find_session_module_in(&root, &arm64_dirs),
+            Some(arm64_mod.clone())
+        );
+
+        // Native architecture directory list finds the first matching directory.
+        let native_dir = super::super::arch_pam_security_dirs()[0];
+        let native_mod = root.join(native_dir).join("pam_irlume_view.so");
+        fs::create_dir_all(native_mod.parent().unwrap()).unwrap();
+        fs::write(&native_mod, b"native module").unwrap();
+        assert_eq!(
+            find_session_module_in(&root, super::super::arch_pam_security_dirs()),
+            Some(native_mod)
+        );
+    }
+
+    #[test]
+    fn hermetic_usr_etc_pam_vendor_stacks_publish_and_walk_in_priority_order() {
+        let (root, _guard) = crate::testenv::scratch("lightdm-usr-etc");
+        let view = root.join("view");
+        let etc_pam = root.join("etc/pam.d");
+        let usr_lib_pam = root.join("usr/lib/pam.d");
+        let usr_etc_pam = root.join("usr/etc/pam.d");
+        for dir in [&etc_pam, &usr_lib_pam, &usr_etc_pam] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        // SAFETY: geteuid/getegid have no preconditions.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+
+        let write_0644 = |path: PathBuf, body: &[u8]| {
+            fs::write(&path, body).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        };
+        // Vendor-only stack living solely in openSUSE hermetic `/usr/etc/pam.d`.
+        write_0644(
+            usr_etc_pam.join("lightdm"),
+            b"auth sufficient pam_fprintd.so\nauth include common-auth\n",
+        );
+        write_0644(
+            usr_etc_pam.join("common-auth"),
+            b"auth required pam_unix.so\n",
+        );
+        let pol = policy("lightdm.service", &["lightdm"], true);
+        publish_in(
+            &view,
+            &etc_pam,
+            &[usr_lib_pam.as_path(), usr_etc_pam.as_path()],
+            &pol,
+            None,
+            false,
+            false,
+            uid,
+            gid,
+        )
+        .expect("hermetic /usr/etc/pam.d vendor stack must publish");
+        let published_root = fs::read_to_string(view.join("lightdm")).unwrap();
+        assert!(
+            !published_root.contains("pam_fprintd.so"),
+            "blocked view strips biometric rules from /usr/etc/pam.d: {published_root}"
+        );
+
+        // Precedence: `/usr/lib/pam.d` outranks `/usr/etc/pam.d`, and
+        // `Graph::verify()` detects when a higher-priority file appears.
+        let mut graph = Graph::new(
+            &etc_pam,
+            &[usr_lib_pam.as_path(), usr_etc_pam.as_path()],
+            uid,
+        );
+        graph.load("lightdm").unwrap();
+        assert_eq!(graph.paths["lightdm"], usr_etc_pam.join("lightdm"));
+        assert_eq!(graph.paths["common-auth"], usr_etc_pam.join("common-auth"));
+        write_0644(
+            usr_lib_pam.join("common-auth"),
+            b"auth required pam_unix.so\n",
+        );
+        assert!(
+            graph.verify().is_err(),
+            "appearance of /usr/lib/pam.d/<name> must trip precedence verification"
+        );
+
+        // `host_view_walk` resolves `/usr/etc/pam.d` both when absent from the
+        // view and when a mirror symlink's `/etc/pam.d` target is gone.
+        let walk_root = root.join("walk-root");
+        let run = walk_root.join(RUN.trim_start_matches('/'));
+        let walk_view = run.join("pam.d");
+        fs::create_dir_all(&walk_view).unwrap();
+        fs::create_dir_all(walk_root.join("usr/etc/pam.d")).unwrap();
+        fs::create_dir_all(walk_root.join("usr/lib/security")).unwrap();
+
+        let module_bytes = b"\x7fELF test view module";
+        let hash = crate::logintx::sha256_hex(module_bytes);
+        let retained_rel = format!("{RUN}/session-{hash}.so");
+        write_0644(
+            walk_root.join(retained_rel.trim_start_matches('/')),
+            module_bytes,
+        );
+        write_0644(walk_root.join(MODULE.trim_start_matches('/')), module_bytes);
+        let walk_pol = Policy {
+            version: 1,
+            blocked: false,
+            services: BTreeSet::from(["lightdm".to_owned()]),
+            permit: "pam_permit.so".into(),
+            unit: "lightdm.service".into(),
+            session_module: retained_rel.clone(),
+        };
+        write_0644(
+            run.join("policy.json"),
+            serde_json::to_string(&walk_pol).unwrap().as_bytes(),
+        );
+        write_0644(
+            walk_view.join("lightdm"),
+            format!(
+                "session [success=ignore default=die] {retained_rel}\n\
+                 auth include common-auth\n\
+                 auth include mirrored-auth\n"
+            )
+            .as_bytes(),
+        );
+        // `common-auth` is absent from view -> resolves from `/usr/etc/pam.d`.
+        write_0644(
+            walk_root.join("usr/etc/pam.d/common-auth"),
+            b"auth required pam_unix.so\n",
+        );
+        // `mirrored-auth` is a mirror symlink whose `/etc/pam.d` and
+        // `/usr/lib/pam.d` targets are absent -> falls through to `/usr/etc/pam.d`.
+        std::os::unix::fs::symlink(
+            Path::new(SOURCE_LINK_DIR).join("mirrored-auth"),
+            walk_view.join("mirrored-auth"),
+        )
+        .unwrap();
+        write_0644(
+            walk_root.join("usr/etc/pam.d/mirrored-auth"),
+            b"auth required pam_unix.so\n",
+        );
+
+        let opened = std::cell::RefCell::new(Vec::new());
+        let read = |path: &Path| {
+            opened.borrow_mut().push(path.to_owned());
+            fs::read(path)
+        };
+        let shipped = Shipped::md5_of(module_bytes);
+        let record = |_: &Path| -> io::Result<Option<Shipped>> { Ok(Some(shipped)) };
+        let covered = host_view_walk(&walk_root, &read, &record, Path::new(MODULE))
+            .expect("host_view_walk must resolve /usr/etc/pam.d stacks");
+        assert!(covered.services.contains("lightdm"));
+        let opened = opened.into_inner();
+        assert!(opened.contains(&walk_root.join("usr/etc/pam.d/common-auth")));
+        assert!(opened.contains(&walk_root.join("usr/etc/pam.d/mirrored-auth")));
+    }
+
+    #[test]
+    fn promoting_a_mirror_symlink_replaces_atomically_and_preserves_on_stage_failure() {
+        let (root, _guard) = crate::testenv::scratch("lightdm-atomic-promote");
+        let view = root.join("view");
+        fs::create_dir_all(&view).unwrap();
+        // SAFETY: geteuid/getegid have no preconditions.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+
+        let destination = view.join("custom-login");
+        let expected_target = Path::new(SOURCE).join("custom-login");
+        std::os::unix::fs::symlink(&expected_target, &destination).unwrap();
+
+        // Wrong expected target refuses without touching the live symlink or leaving scratch files.
+        let wrong = promote_mirror_symlink(
+            &destination,
+            Path::new("/run/irlume-lightdm-source/etc/other"),
+            "session [success=ignore default=die] /run/irlume-lightdm/session.so\n",
+            None,
+            uid,
+            gid,
+        );
+        assert!(wrong.is_err());
+        assert_eq!(fs::read_link(&destination).unwrap(), expected_target);
+
+        // Staging failure (invalid SELinux xattr on unprivileged tmpfs/ext4)
+        // must fail BEFORE touching `destination`, leaving the live mirror
+        // symlink intact with no leftover scratch files.
+        if uid != 0 {
+            let stage_fail = promote_mirror_symlink(
+                &destination,
+                &expected_target,
+                "session [success=ignore default=die] /run/irlume-lightdm/session.so\n",
+                Some(b"unconfined_u:object_r:etc_t:s0\0"),
+                uid,
+                gid,
+            );
+            assert!(stage_fail.is_err());
+            assert_eq!(
+                fs::read_link(&destination).unwrap(),
+                expected_target,
+                "failed staging must leave live mirror symlink untouched"
+            );
+        }
+
+        // Successful promotion atomically swaps in the 0o600 regular root file
+        // with no leftover scratch entries.
+        let body = "session [success=ignore default=die] /run/irlume-lightdm/session.so\nauth required pam_unix.so\n";
+        promote_mirror_symlink(&destination, &expected_target, body, None, uid, gid)
+            .expect("atomic mirror promotion");
+        let meta = fs::symlink_metadata(&destination).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.mode() & 0o7777, 0o600);
+        assert_eq!(fs::read_to_string(&destination).unwrap(), body);
+        let entries: Vec<_> = fs::read_dir(&view)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("custom-login")]);
+
+        // Filesystems lacking RENAME_EXCHANGE (EINVAL) still atomically
+        // promote via plain rename without unlinking the destination first.
+        let fallback_dest = view.join("custom-login-fallback");
+        let fallback_target = Path::new(SOURCE).join("custom-login-fallback");
+        std::os::unix::fs::symlink(&fallback_target, &fallback_dest).unwrap();
+        files::arm(&files::NO_RENAME_FLAGS, &fallback_dest);
+        let fallback_res =
+            promote_mirror_symlink(&fallback_dest, &fallback_target, body, None, uid, gid);
+        files::disarm(&files::NO_RENAME_FLAGS, &fallback_dest);
+        fallback_res.expect("rename fallback promotion");
+        let fallback_meta = fs::symlink_metadata(&fallback_dest).unwrap();
+        assert!(fallback_meta.file_type().is_file());
+        assert_eq!(fallback_meta.mode() & 0o7777, 0o600);
+        assert_eq!(fs::read_to_string(&fallback_dest).unwrap(), body);
     }
 }

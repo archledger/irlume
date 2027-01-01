@@ -792,6 +792,31 @@ pub(crate) fn active_surface_trigger_lines(decision: &ActiveSurfaceDecision) -> 
     lines
 }
 
+/// Human-readable status label for one row of `irlume login status`.
+fn status_label(fact: &SurfaceFact) -> &'static str {
+    match fact.read_state {
+        SurfaceReadState::Unreadable => "⚠ unreadable (cannot verify wiring)",
+        SurfaceReadState::NonUtf8 => match (fact.wired, fact.mode) {
+            (true, Some("on-demand")) => "⚠ wired (non-UTF-8; face on-demand)",
+            (true, Some("face-first")) => "⚠ wired (non-UTF-8; face-first)",
+            (true, _) => "⚠ wired (non-UTF-8)",
+            (false, _) => "⚠ unreadable (non-UTF-8; cannot verify cleanly)",
+        },
+        SurfaceReadState::Readable => match (fact.role, fact.mode) {
+            (ROLE_SUDO, Some(_)) => "● wired (sudo)",
+            (ROLE_SUDO, None) => "○ not wired (sudo)",
+            (ROLE_POLKIT, Some(_)) => "● wired (polkit app prompts)",
+            (ROLE_POLKIT, None) => "○ not wired (polkit app prompts)",
+            (_, None) => "○ not wired",
+            (_, Some("on-demand")) => "● wired (face on-demand)",
+            (_, Some("face-first")) => "● wired (face-first)",
+            (_, Some("verify")) => "● wired (face verify)",
+            (_, Some("keyring")) => "● wired (keyring-only; no face rule)",
+            (_, Some(_)) => "● wired",
+        },
+    }
+}
+
 pub(super) fn status() -> ExitCode {
     println!("[login] wiring status (face auth in PAM):");
     let manager = login_manager_fact();
@@ -809,33 +834,15 @@ pub(super) fn status() -> ExitCode {
         if !f.present {
             continue;
         }
-        let label = match f.read_state {
-            SurfaceReadState::Unreadable => "⚠ unreadable (cannot verify wiring)",
-            SurfaceReadState::NonUtf8 => match (f.wired, f.mode) {
-                (true, Some("on-demand")) => {
-                    ondemand_hints.insert(ondemand_hint(f.path));
-                    "⚠ wired (non-UTF-8; face on-demand)"
-                }
-                (true, Some("face-first")) => "⚠ wired (non-UTF-8; face-first)",
-                (true, _) => "⚠ wired (non-UTF-8)",
-                (false, _) => "⚠ unreadable (non-UTF-8; cannot verify cleanly)",
-            },
-            SurfaceReadState::Readable => match (f.role, f.mode) {
-                (ROLE_SUDO, Some(_)) => "● wired (sudo)",
-                (ROLE_SUDO, None) => "○ not wired (sudo)",
-                (ROLE_POLKIT, Some(_)) => "● wired (polkit app prompts)",
-                (ROLE_POLKIT, None) => "○ not wired (polkit app prompts)",
-                (_, None) => "○ not wired",
-                (_, Some("on-demand")) => {
-                    ondemand_hints.insert(ondemand_hint(f.path));
-                    "● wired (face on-demand)"
-                }
-                (_, Some("face-first")) => "● wired (face-first)",
-                // keyring-only line
-                (_, Some(_)) => "● wired (keyring-only; no face rule)",
-            },
-        };
-        println!("  {:<34} {}", f.path, label);
+        if matches!(
+            (f.read_state, f.wired, f.mode),
+            (SurfaceReadState::Readable, _, Some("on-demand"))
+                | (SurfaceReadState::NonUtf8, true, Some("on-demand"))
+        ) && !matches!(f.role, ROLE_SUDO | ROLE_POLKIT)
+        {
+            ondemand_hints.insert(ondemand_hint(f.path));
+        }
+        println!("  {:<34} {}", f.path, status_label(f));
     }
     for hint in ondemand_hints {
         println!("  on-demand: {hint}");
@@ -1819,5 +1826,94 @@ mod tests {
         // 8. NixOS suppresses apply_permitted even on unwired recognized DM.
         let dec_nix = active_surface_decision(true, &m_sddm, &[], None, false, false);
         assert!(!dec_nix.apply_permitted);
+    }
+
+    #[test]
+    fn status_label_distinguishes_omarchy_verify_from_keyring_only() {
+        let mk = |etc: &'static str,
+                  role: &'static str,
+                  read_state: SurfaceReadState,
+                  wired: bool,
+                  mode: Option<&'static str>| SurfaceFact {
+            id: service_name(etc),
+            role,
+            path: etc,
+            present: true,
+            readable: read_state == SurfaceReadState::Readable,
+            read_state,
+            wired,
+            mode,
+        };
+        let omarchy_lock = mk(
+            "/etc/pam.d/omarchy-lock-password",
+            ROLE_LOCK,
+            SurfaceReadState::Readable,
+            true,
+            Some("verify"),
+        );
+        assert_eq!(status_label(&omarchy_lock), "● wired (face verify)");
+
+        let gdm_fp = mk(
+            "/etc/pam.d/gdm-fingerprint",
+            ROLE_LOGIN_FP,
+            SurfaceReadState::Readable,
+            true,
+            Some("keyring"),
+        );
+        assert_eq!(
+            status_label(&gdm_fp),
+            "● wired (keyring-only; no face rule)"
+        );
+
+        assert_eq!(
+            status_label(&mk(
+                "/etc/pam.d/kde",
+                ROLE_LOCK,
+                SurfaceReadState::Readable,
+                true,
+                Some("on-demand"),
+            )),
+            "● wired (face on-demand)"
+        );
+        assert_eq!(
+            status_label(&mk(
+                "/etc/pam.d/gdm-password",
+                ROLE_LOGIN,
+                SurfaceReadState::Readable,
+                true,
+                Some("face-first"),
+            )),
+            "● wired (face-first)"
+        );
+        assert_eq!(
+            status_label(&mk(
+                "/etc/pam.d/sudo",
+                ROLE_SUDO,
+                SurfaceReadState::Readable,
+                true,
+                Some("verify"),
+            )),
+            "● wired (sudo)"
+        );
+        assert_eq!(
+            status_label(&mk(
+                "/etc/pam.d/polkit-1",
+                ROLE_POLKIT,
+                SurfaceReadState::Readable,
+                true,
+                Some("verify"),
+            )),
+            "● wired (polkit app prompts)"
+        );
+        assert_eq!(
+            status_label(&mk(
+                "/etc/pam.d/sddm",
+                ROLE_LOGIN,
+                SurfaceReadState::Unreadable,
+                false,
+                None,
+            )),
+            "⚠ unreadable (cannot verify wiring)"
+        );
     }
 }

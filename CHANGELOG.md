@@ -168,6 +168,14 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden greeter PAM inspection, LightDM view/mirror handling, autologin
+  detection, and user docs: harden LightDM executable validation and atomic
+  mirror-symlink promotion with inode-verified cleanup, expand `@include`,
+  `auth include`, and `auth substack` graphs in `at_include_login_allowed` to
+  refuse gating `pam_nologin.so` rules, tighten autologin and remote-seat
+  managed-start parsing, fix `pamwire` report accuracy, and document
+  `omarchy-lock-password` and `hyprlock`/`swaylock` empty-input caveats.
+
 - Harden runtime greeter and lock-screen authentication paths: check calling
   process logind session locality for `ServiceKind::ScreenUnlock` in
   `pam_irlume::is_remote_session` so logind-remote graphical sessions cannot be

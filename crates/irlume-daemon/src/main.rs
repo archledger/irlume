@@ -10162,12 +10162,19 @@ fn run_capture_mode_probe_selected(
                 .into(),
         );
     }
+    let format_qualification_err = |error: irlume_auth::QualificationStoreError| {
+        if emit_record_path.is_some() {
+            format!("measurement evidence published; capture qualification: {error}")
+        } else {
+            error.to_string()
+        }
+    };
     let expected_revision = if policy == ProbeStore::AutomaticIfAbsent {
         None
     } else {
         store
             .load(attempt.context())
-            .map_err(|error| error.to_string())?
+            .map_err(format_qualification_err)?
             .as_ref()
             .map(irlume_auth::CaptureQualificationRecord::revision)
     };
@@ -10185,12 +10192,7 @@ fn run_capture_mode_probe_selected(
                     .into(),
             );
         }
-        Err(error) if emit_record_path.is_some() => {
-            return Err(format!(
-                "measurement evidence published; capture qualification: {error}"
-            ));
-        }
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(format_qualification_err(error)),
     };
 
     if !conclusive {
@@ -41749,6 +41751,10 @@ mod tests {
     #[test]
     fn startup_qualification_check_dispatches_via_arbiter_uses_current_pair_and_respects_lid() {
         use std::sync::{Arc, Mutex};
+
+        // Hold the shared worker-clock guard while exercising background lookup
+        // paths so parallel watchdog tests see consistent global timestamps.
+        let _clock = worker_clock_lock();
 
         // 1. Shutdown during the settle window cancels cleanly without lookup.
         let closing = Arc::new(arbiter::Arbiter::<&'static str>::new());

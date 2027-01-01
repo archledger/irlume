@@ -36,19 +36,35 @@ pub(crate) enum CoprRepoConfig {
     Both,
 }
 
+/// Action for `irlume uninstall` on a layered `rpm-ostree` host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OstreeUninstallPlan {
+    /// Run `rpm-ostree uninstall <packages...>` against the active target
+    /// deployment (the pending deployment when staged, otherwise booted).
+    Uninstall(Vec<String>),
+    /// A pending deployment already removed all requested `irlume*` packages;
+    /// invoking `rpm-ostree uninstall` again would fail with "is not currently
+    /// requested", so only a reboot is needed to complete removal.
+    AlreadyStaged,
+    /// Status could not determine exact requested names; fall back to
+    /// `rpm-ostree uninstall irlume`.
+    Fallback,
+}
+
 /// Parsed summary of `rpm-ostree status --json` (with optional `bootc status --json`
 /// fallback for pure `bootc` container hosts).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct OstreeStatus {
     /// Active layered `irlume*` packages on the booted deployment (all
-    /// `requested-local-packages` entries plus active `requested-packages`
-    /// entries). Used for install-origin classification.
+    /// `requested-local-packages` and `requested-local-fileoverride-packages`
+    /// entries plus active `requested-packages` entries). Used for
+    /// install-origin classification.
     pub layered_irlume_packages: Vec<String>,
-    /// All requested `irlume*` packages across booted and pending deployments
-    /// (`requested-packages` + `requested-local-packages`, including inactive
-    /// or pending-only requests) so `rpm-ostree uninstall` removes every
-    /// layered request cleanly.
-    pub uninstall_irlume_packages: Vec<String>,
+    /// Requested `irlume*` packages on the deployment `rpm-ostree uninstall`
+    /// operates on (pending deployment when staged, otherwise booted).
+    /// `Some(empty)` when a pending deployment already removed all `irlume*`
+    /// requests; `None` when not populated (e.g. `bootc`-only fallback).
+    pub target_uninstall_packages: Option<Vec<String>>,
     /// Container image reference of the booted deployment, when booted from an OCI image.
     pub container_image: Option<String>,
     /// Whether a pending/staged deployment adds, removes, or updates layered
@@ -75,7 +91,8 @@ impl OstreeStatus {
     }
 
     /// Return the local RPM NEVRA entry when base `irlume` was layered via
-    /// `requested-local-packages` (e.g. `"irlume-0.22.0-1.fc44.x86_64"`).
+    /// `requested-local-packages` or `requested-local-fileoverride-packages`
+    /// (e.g. `"irlume-0.22.0-1.fc44.x86_64"`).
     pub(crate) fn layered_local_base_irlume(&self) -> Option<&str> {
         self.layered_irlume_packages
             .iter()
@@ -83,15 +100,21 @@ impl OstreeStatus {
             .map(String::as_str)
     }
 
-    /// All requested `irlume*` packages to remove with `rpm-ostree uninstall`
-    /// (union of booted and pending deployment requests, falling back to
-    /// `layered_irlume_packages` when `uninstall_irlume_packages` was not
-    /// populated separately).
-    pub(crate) fn packages_for_uninstall(&self) -> &[String] {
-        if self.uninstall_irlume_packages.is_empty() {
-            &self.layered_irlume_packages
-        } else {
-            &self.uninstall_irlume_packages
+    /// Plan `rpm-ostree uninstall` against the target deployment (pending when
+    /// staged, otherwise booted), distinguishing an already-staged full removal
+    /// from an unknown fallback so uninstall never passes obsolete booted
+    /// NEVRAs or aborts with "is not currently requested".
+    pub(crate) fn uninstall_plan(&self) -> OstreeUninstallPlan {
+        match self.target_uninstall_packages.as_deref() {
+            Some(pkgs) if !pkgs.is_empty() => OstreeUninstallPlan::Uninstall(pkgs.to_vec()),
+            Some(_) if self.staged_deployment_present => OstreeUninstallPlan::AlreadyStaged,
+            Some(_) | None => {
+                if self.layered_irlume_packages.is_empty() {
+                    OstreeUninstallPlan::Fallback
+                } else {
+                    OstreeUninstallPlan::Uninstall(self.layered_irlume_packages.clone())
+                }
+            }
         }
     }
 }
@@ -186,12 +209,23 @@ fn requested_pkg_matches_active(requested: &str, active_packages: &[&str]) -> bo
         .any(|&pkg| pkg == requested || pkg == base_name)
 }
 
-/// All requested `irlume*` entries from `requested-packages` and
-/// `requested-local-packages` on a deployment (including inactive requests),
-/// used for complete `rpm-ostree uninstall` cleanup.
+/// Local RPM request arrays in `rpm-ostree status --json` (both regular
+/// `rpm-ostree install ./foo.rpm` and `--force-replacefiles` local installs).
+const OSTREE_LOCAL_REQUEST_KEYS: [&str; 2] = [
+    "requested-local-packages",
+    "requested-local-fileoverride-packages",
+];
+
+/// All requested `irlume*` entries from `requested-packages`,
+/// `requested-local-packages`, and `requested-local-fileoverride-packages` on
+/// a deployment (including inactive requests), used for `rpm-ostree uninstall`
+/// and pending-change comparison.
 fn deployment_requested_irlume(obj: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
     let mut out = Vec::new();
-    for key in ["requested-packages", "requested-local-packages"] {
+    for key in ["requested-packages"]
+        .into_iter()
+        .chain(OSTREE_LOCAL_REQUEST_KEYS)
+    {
         for pkg in json_string_array(obj, key) {
             if is_safe_irlume_pkg_token(pkg) && !out.iter().any(|existing| existing == pkg) {
                 out.push(pkg.to_owned());
@@ -202,8 +236,9 @@ fn deployment_requested_irlume(obj: &serde_json::Map<String, serde_json::Value>)
 }
 
 /// Active layered `irlume*` packages on a deployment for origin classification:
-/// - `requested-local-packages` entries are always treated as active because
-///   `rpm-ostree` leaves `"packages": []` on local-RPM layered deployments.
+/// - `requested-local-packages` and `requested-local-fileoverride-packages`
+///   entries are always treated as active because `rpm-ostree` leaves
+///   `"packages": []` on local-RPM layered deployments.
 /// - `requested-packages` entries are filtered against `"packages"` when
 ///   `"packages"` is explicitly present as an array, so an inactive request
 ///   whose package is already baked into a `bootc` base image does not
@@ -234,9 +269,11 @@ fn deployment_active_layered_irlume(
             out.push(pkg.to_owned());
         }
     }
-    for pkg in json_string_array(obj, "requested-local-packages") {
-        if is_safe_irlume_pkg_token(pkg) && !out.iter().any(|existing| existing == pkg) {
-            out.push(pkg.to_owned());
+    for key in OSTREE_LOCAL_REQUEST_KEYS {
+        for pkg in json_string_array(obj, key) {
+            if is_safe_irlume_pkg_token(pkg) && !out.iter().any(|existing| existing == pkg) {
+                out.push(pkg.to_owned());
+            }
         }
     }
     out
@@ -314,17 +351,14 @@ pub(crate) fn parse_rpm_ostree_status_json(json: &str) -> Result<OstreeStatus, S
     };
 
     let layered_irlume_packages = deployment_active_layered_irlume(booted);
-    let mut uninstall_irlume_packages = deployment_requested_irlume(booted);
-    if let Some(pending_obj) = pending {
-        for pkg in deployment_requested_irlume(pending_obj) {
-            if !uninstall_irlume_packages
-                .iter()
-                .any(|existing| existing == &pkg)
-            {
-                uninstall_irlume_packages.push(pkg);
-            }
-        }
-    }
+    // Chained `rpm-ostree uninstall` operations target the pending deployment
+    // when one is staged, otherwise the booted deployment. Never union booted
+    // and pending requests, or obsolete booted NEVRAs / already-removed
+    // subpackages abort `rpm-ostree uninstall` with "is not currently requested".
+    let target_uninstall_packages = Some(match pending {
+        Some(pending_obj) => deployment_requested_irlume(pending_obj),
+        None => deployment_requested_irlume(booted),
+    });
     let container_image = deployment_container_image(booted).map(str::to_owned);
     let staged_deployment_present = pending.is_some();
 
@@ -361,7 +395,7 @@ pub(crate) fn parse_rpm_ostree_status_json(json: &str) -> Result<OstreeStatus, S
 
     Ok(OstreeStatus {
         layered_irlume_packages,
-        uninstall_irlume_packages,
+        target_uninstall_packages,
         container_image,
         pending_reboot_for_irlume,
         pending_base_image_update,
@@ -1085,7 +1119,7 @@ fn fallback_ostree_status_from_bootc(
     }
     Ok(OstreeStatus {
         layered_irlume_packages: Vec::new(),
-        uninstall_irlume_packages: Vec::new(),
+        target_uninstall_packages: None,
         container_image: bootc.booted_image,
         pending_reboot_for_irlume: false,
         pending_base_image_update: bootc.staged_present,
@@ -1808,11 +1842,12 @@ enabled=1
     }
 
     #[test]
-    fn parse_rpm_ostree_distinguishes_inactive_requests_local_rpms_and_pending_uninstall_union() {
+    fn parse_rpm_ostree_distinguishes_inactive_requests_local_fileoverride_and_pending_uninstall_target(
+    ) {
         // 1. Inactive `requested-packages: ["irlume"]` with `"packages": []`
         // (e.g. a bootc base image where irlume is already baked in) does NOT
         // mark base irlume as actively layered, while retaining `"irlume"` in
-        // `uninstall_irlume_packages`.
+        // `target_uninstall_packages`.
         let inactive_bootc = r#"{
             "deployments": [
                 {
@@ -1830,8 +1865,8 @@ enabled=1
         assert!(parsed.layered_irlume_packages.is_empty());
         assert!(!parsed.has_layered_base_irlume());
         assert_eq!(
-            parsed.uninstall_irlume_packages,
-            vec!["irlume".to_owned(), "irlume.x86_64".to_owned()]
+            parsed.uninstall_plan(),
+            OstreeUninstallPlan::Uninstall(vec!["irlume".to_owned(), "irlume.x86_64".to_owned()])
         );
 
         // 2. Active arch-qualified request (`requested-packages: ["irlume.x86_64"]`)
@@ -1880,9 +1915,50 @@ enabled=1
             Some("irlume-0.22.0-1.fc44.x86_64")
         );
 
-        // 4. Pending-only subpackage (`irlume-kcm` staged in pending deployment)
-        // is included in `packages_for_uninstall()` while `layered_irlume_packages`
-        // reflects the booted deployment accurately.
+        // 3b. `rpm-ostree install --force-replacefiles ./irlume.rpm` records
+        // packages in `requested-local-fileoverride-packages` with `"packages": []`:
+        // MUST be active for origin classification, uninstall, and pending detection.
+        let fileoverride_local = r#"{
+            "deployments": [
+                {
+                    "booted": false,
+                    "staged": true,
+                    "checksum": "new_fo",
+                    "requested-packages": [],
+                    "requested-local-packages": [],
+                    "requested-local-fileoverride-packages": ["irlume-0.22.1-1.fc44.x86_64"],
+                    "packages": []
+                },
+                {
+                    "booted": true,
+                    "staged": false,
+                    "checksum": "old_fo",
+                    "requested-packages": [],
+                    "requested-local-packages": [],
+                    "requested-local-fileoverride-packages": ["irlume-0.22.0-1.fc44.x86_64"],
+                    "packages": []
+                }
+            ]
+        }"#;
+        let parsed = parse_rpm_ostree_status_json(fileoverride_local).unwrap();
+        assert_eq!(
+            parsed.layered_irlume_packages,
+            vec!["irlume-0.22.0-1.fc44.x86_64".to_owned()]
+        );
+        assert!(parsed.has_layered_base_irlume());
+        assert_eq!(
+            parsed.layered_local_base_irlume(),
+            Some("irlume-0.22.0-1.fc44.x86_64")
+        );
+        assert!(parsed.pending_reboot_for_irlume);
+        assert_eq!(
+            parsed.uninstall_plan(),
+            OstreeUninstallPlan::Uninstall(vec!["irlume-0.22.1-1.fc44.x86_64".to_owned()]),
+            "pending deployment NEVRA alone must be passed to rpm-ostree uninstall"
+        );
+
+        // 4a. Pending-only subpackage addition (`irlume-kcm` staged in pending)
+        // targets pending requests while booted origin reflects booted deployment.
         let pending_kcm = r#"{
             "deployments": [
                 {
@@ -1906,9 +1982,91 @@ enabled=1
         assert!(parsed.has_layered_base_irlume());
         assert!(parsed.pending_reboot_for_irlume);
         assert_eq!(
-            parsed.packages_for_uninstall(),
-            &["irlume".to_owned(), "irlume-kcm".to_owned()]
+            parsed.uninstall_plan(),
+            OstreeUninstallPlan::Uninstall(vec!["irlume".to_owned(), "irlume-kcm".to_owned()])
         );
+
+        // 4b. Staged local-RPM upgrade: pending NEVRA replaces booted NEVRA;
+        // booted NEVRA MUST NOT be included in uninstall requests.
+        let staged_local_upgrade = r#"{
+            "deployments": [
+                {
+                    "booted": false,
+                    "staged": true,
+                    "checksum": "up2",
+                    "requested-local-packages": ["irlume-0.22.1-1.fc44.x86_64"],
+                    "packages": []
+                },
+                {
+                    "booted": true,
+                    "staged": false,
+                    "checksum": "up1",
+                    "requested-local-packages": ["irlume-0.22.0-1.fc44.x86_64"],
+                    "packages": []
+                }
+            ]
+        }"#;
+        let parsed = parse_rpm_ostree_status_json(staged_local_upgrade).unwrap();
+        assert_eq!(
+            parsed.layered_irlume_packages,
+            vec!["irlume-0.22.0-1.fc44.x86_64".to_owned()]
+        );
+        assert_eq!(
+            parsed.uninstall_plan(),
+            OstreeUninstallPlan::Uninstall(vec!["irlume-0.22.1-1.fc44.x86_64".to_owned()])
+        );
+
+        // 4c. Staged subpackage removal (`irlume-kcm` in booted only, removed
+        // in pending): only pending `"irlume"` is targeted.
+        let staged_subpkg_remove = r#"{
+            "deployments": [
+                {
+                    "booted": false,
+                    "staged": true,
+                    "checksum": "rm_sub2",
+                    "requested-packages": ["irlume"],
+                    "packages": ["irlume"]
+                },
+                {
+                    "booted": true,
+                    "staged": false,
+                    "checksum": "rm_sub1",
+                    "requested-packages": ["irlume", "irlume-kcm"],
+                    "packages": ["irlume", "irlume-kcm"]
+                }
+            ]
+        }"#;
+        let parsed = parse_rpm_ostree_status_json(staged_subpkg_remove).unwrap();
+        assert_eq!(
+            parsed.uninstall_plan(),
+            OstreeUninstallPlan::Uninstall(vec!["irlume".to_owned()])
+        );
+
+        // 4d. Already-staged full irlume removal in pending deployment: MUST
+        // resolve to `AlreadyStaged` rather than passing booted `"irlume"`.
+        let staged_full_remove = r#"{
+            "deployments": [
+                {
+                    "booted": false,
+                    "staged": true,
+                    "checksum": "rm_all2",
+                    "requested-packages": [],
+                    "requested-local-packages": [],
+                    "packages": []
+                },
+                {
+                    "booted": true,
+                    "staged": false,
+                    "checksum": "rm_all1",
+                    "requested-packages": ["irlume"],
+                    "packages": ["irlume"]
+                }
+            ]
+        }"#;
+        let parsed = parse_rpm_ostree_status_json(staged_full_remove).unwrap();
+        assert!(parsed.has_layered_base_irlume());
+        assert!(parsed.pending_reboot_for_irlume);
+        assert_eq!(parsed.uninstall_plan(), OstreeUninstallPlan::AlreadyStaged);
     }
 
     #[test]

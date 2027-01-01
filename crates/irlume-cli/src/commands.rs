@@ -133,8 +133,9 @@ pub fn update(args: &[String]) -> ExitCode {
             InstallOrigin::TransactionalRpm => {
                 println!("  updates come via transactional-update: sudo transactional-update pkg up irlume (then reboot)")
             }
-            InstallOrigin::SystemdSysext(_) => {
-                println!("  replace the extension image in /var/lib/extensions/ and run: sudo systemd-sysext refresh")
+            InstallOrigin::SystemdSysext(path) => {
+                let ext_dir = sysext_parent_dir(path);
+                println!("  replace the extension image in {ext_dir} and run: sudo systemd-sysext refresh")
             }
             InstallOrigin::NixOs => {
                 println!("  updates come from your NixOS flake: nix flake update && sudo nixos-rebuild switch (docs/user/NIXOS.md)")
@@ -272,6 +273,14 @@ pub fn update(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn sysext_parent_dir(path: &str) -> &'static str {
+    if path.starts_with("/run/extensions/") {
+        "/run/extensions/"
+    } else {
+        "/var/lib/extensions/"
+    }
+}
+
 /// Pure, unit-testable `irlume update --check` guidance lines for immutable
 /// and image-based install origins.
 fn update_check_guidance(origin: &InstallOrigin) -> Vec<String> {
@@ -307,8 +316,9 @@ fn update_check_guidance(origin: &InstallOrigin) -> Vec<String> {
             "  (reboot afterward to activate the new snapshot)".into(),
         ],
         InstallOrigin::SystemdSysext(path) => {
+            let ext_dir = sysext_parent_dir(path);
             let mut lines = vec![
-                "  systemd-sysext install: replace the extension image in /var/lib/extensions/ and run:".into(),
+                format!("  systemd-sysext install: replace the extension image in {ext_dir} and run:"),
                 "    sudo systemd-sysext refresh && sudo systemctl restart irlumed".into(),
             ];
             if !path.is_empty() {
@@ -8172,10 +8182,48 @@ irlume:
         let tu_lines = update_check_guidance(&InstallOrigin::TransactionalRpm).join("\n");
         assert!(tu_lines.contains("sudo transactional-update pkg up irlume"));
         let sysext_lines = update_check_guidance(&InstallOrigin::SystemdSysext(
-            "/run/extensions/irlume".into(),
+            "/run/extensions/irlume.raw".into(),
         ))
         .join("\n");
         assert!(sysext_lines.contains("sudo systemd-sysext refresh"));
+        assert!(sysext_lines.contains("/run/extensions/"));
+        let persistent_sysext_lines = update_check_guidance(&InstallOrigin::SystemdSysext(
+            "/var/lib/extensions/irlume.raw".into(),
+        ))
+        .join("\n");
+        assert!(persistent_sysext_lines.contains("/var/lib/extensions/"));
+
+        // 8b. `requested-local-fileoverride-packages` classifies as OstreeLocalRpm.
+        let fileoverride_status = crate::immutable::parse_rpm_ostree_status_json(
+            r#"{
+                "deployments": [
+                    {
+                        "booted": true,
+                        "staged": false,
+                        "checksum": "fo1",
+                        "requested-packages": [],
+                        "requested-local-packages": [],
+                        "requested-local-fileoverride-packages": ["irlume-0.22.0-1.fc44.x86_64"],
+                        "packages": []
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let origin = detect_install_origin_for(
+            DistroFamily::Fedora,
+            Some(ImmutableKind::Ostree),
+            rpm_installed,
+            no_dnf,
+            || Ok(fileoverride_status),
+            || Some(CoprRepoConfig::Stable),
+            || None,
+        )
+        .unwrap();
+        assert_eq!(
+            origin,
+            InstallOrigin::OstreeLocalRpm("irlume-0.22.0-1.fc44.x86_64".into())
+        );
         let nix_lines = update_check_guidance(&InstallOrigin::NixOs).join("\n");
         assert!(nix_lines.contains("nixos-rebuild switch"));
 

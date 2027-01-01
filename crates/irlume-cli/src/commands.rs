@@ -3781,6 +3781,16 @@ pub fn biopolicy(sub: Option<&str>, _args: &[String]) -> ExitCode {
     }
 }
 
+struct ResealHooks<'a> {
+    seal_kind: &'a mut dyn FnMut(&str) -> Result<crate::nixos::SealKind, String>,
+    request_fields: &'a mut dyn FnMut(
+        crate::nixos::SealKind,
+        &str,
+    ) -> std::io::Result<crate::nixos::SealFields>,
+    prompt: &'a mut dyn FnMut() -> Option<zeroize::Zeroizing<String>>,
+    print_storage_note: &'a mut dyn FnMut(&str),
+}
+
 /// `irlume reseal`: safely re-bind the TPM-sealed login password to the CURRENT
 /// PCR state (after a firmware / Secure Boot / kernel update that moved PCR 7).
 /// This is the manual, verified path: you re-enter your login password, so a
@@ -3793,38 +3803,66 @@ pub fn reseal(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
     let user = user_arg(args);
+    let mut stdout = std::io::stdout();
+    let mut stderr = std::io::stderr();
+    let mut seal_kind = crate::nixos::seal_kind;
+    let mut request_fields = |seal: crate::nixos::SealKind, u: &str| seal.request_fields(u);
+    let mut prompt = prompt_login_password;
+    let mut print_storage_note = crate::print_seal_storage_note;
+    let mut hooks = ResealHooks {
+        seal_kind: &mut seal_kind,
+        request_fields: &mut request_fields,
+        prompt: &mut prompt,
+        print_storage_note: &mut print_storage_note,
+    };
+    reseal_with(&user, daemon_request, &mut hooks, &mut stdout, &mut stderr)
+}
+
+fn reseal_with(
+    user: &str,
+    mut send: impl FnMut(&Request) -> Result<Response, String>,
+    hooks: &mut ResealHooks<'_>,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> ExitCode {
     // Only meaningful if already armed (we never auto-arm from here).
-    match daemon_request(&Request::HasSealedPassword { user: user.clone() }) {
+    match send(&Request::HasSealedPassword {
+        user: user.to_string(),
+    }) {
         Ok(Response::HasPassword(false)) => {
-            eprintln!("[reseal] '{user}' has no sealed secret; nothing to re-bind. Run `irlume keyring arm` to set one up.");
+            let _ = writeln!(
+                err,
+                "[reseal] '{user}' has no sealed secret; nothing to re-bind. Run `irlume keyring arm` to set one up."
+            );
             return ExitCode::from(2);
         }
         Ok(Response::HasPassword(true)) => {}
         _ => {
-            eprintln!("[reseal] daemon unreachable");
+            let _ = writeln!(err, "[reseal] daemon unreachable");
             return ExitCode::FAILURE;
         }
     }
     // On NixOS the token early return below would promise a session line the
     // module does not write, so the NixOS decision comes first.
-    let seal = match crate::nixos::seal_kind(&user) {
+    let seal = match (hooks.seal_kind)(user) {
         Ok(seal) => seal,
         Err(refusal) => {
-            eprintln!("[reseal] {refusal}");
+            let _ = writeln!(err, "[reseal] {refusal}");
             return ExitCode::FAILURE;
         }
     };
     // What is armed, which this command re-binds as it is.
     // Query cheap KeyringMetadata first (envelope-only, no TPM probe), falling
     // back to legacy KeyringInfo only on exact legacy unknown-request replies.
-    // Any transport/daemon failure or unreadable envelope from KeyringMetadata
-    // aborts before prompting or sealing so a transient error or unknown
-    // envelope can never fall back to `kind: None` and mint a stranded GNOME
-    // keyring token over a working seal.
-    let (armed_reply, from_metadata) = crate::keyring_metadata_with(&user, daemon_request);
+    // Any transport/daemon failure or unidentified armed envelope (whether from
+    // KeyringMetadata or fallback KeyringInfo) aborts before prompting or
+    // sealing so an older daemon or unreadable envelope can never fall back to
+    // `kind: None`, overwrite a GNOME keyring token, or mint a stranded token.
+    let (armed_reply, _from_metadata) = crate::keyring_metadata_with(user, &mut send);
     let armed = match armed_reply {
         Ok(Response::KeyringInfo { armed: false, .. }) => {
-            eprintln!(
+            let _ = writeln!(
+                err,
                 "[reseal] '{user}' has no sealed secret; nothing to re-bind. Run `irlume keyring arm` to set one up."
             );
             return ExitCode::from(2);
@@ -3833,27 +3871,35 @@ pub fn reseal(args: &[String]) -> ExitCode {
             armed: true,
             kind: None,
             ..
-        }) if from_metadata => {
-            eprintln!(
-                "[reseal] refusing: '{user}' has a sealed secret irlumed cannot read, and it may \
-                 hold the only copy of a GNOME keyring token, so irlume does not reseal over it. \
-                 Nothing was sealed. Keep {} as it is: if a newer irlume wrote it, that version \
-                 can still read it.",
-                irlume_core::keyring::envelope_path(&user).display()
+        }) => {
+            let _ = writeln!(
+                err,
+                "[reseal] refusing: '{user}' has a sealed secret irlumed cannot read or identify, \
+                 and it may hold the only copy of a GNOME keyring token, so irlume does not reseal \
+                 over it. Nothing was sealed. Keep {} as it is: update irlumed (an older one does \
+                 not report the kind), or if a newer irlume wrote it, that version can still read it.",
+                irlume_core::keyring::envelope_path(user).display()
             );
             return ExitCode::FAILURE;
         }
-        Ok(Response::KeyringInfo { kind, .. }) => kind,
+        Ok(Response::KeyringInfo {
+            armed: true,
+            kind: Some(kind),
+            ..
+        }) => kind,
         Ok(Response::Error(e)) => {
-            eprintln!("[reseal] failed to inspect armed secret: {e}");
+            let _ = writeln!(err, "[reseal] failed to inspect armed secret: {e}");
             return ExitCode::FAILURE;
         }
         Ok(other) => {
-            eprintln!("[reseal] failed to inspect armed secret: unexpected response: {other:?}");
+            let _ = writeln!(
+                err,
+                "[reseal] failed to inspect armed secret: unexpected response: {other:?}"
+            );
             return ExitCode::FAILURE;
         }
         Err(e) => {
-            eprintln!("[reseal] failed to inspect armed secret: {e}");
+            let _ = writeln!(err, "[reseal] failed to inspect armed secret: {e}");
             return ExitCode::FAILURE;
         }
     };
@@ -3861,18 +3907,19 @@ pub fn reseal(args: &[String]) -> ExitCode {
     // it from its password wrap on the next typed-password login. Re-arming it
     // here would mint a NEW token and hand it back for a keyring re-key this
     // command does not perform, stranding the keyring on the old one.
-    if armed == Some(irlume_common::KeyringSecretKind::GnomeKeyringToken) {
-        println!(
+    if armed == irlume_common::KeyringSecretKind::GnomeKeyringToken {
+        let _ = writeln!(
+            out,
             "[reseal] '{user}' is armed with a GNOME keyring token; it re-binds itself on \
              your next password login. GNOME token disarm is currently unavailable, so \
              `irlume keyring forget` cannot remove it; keep its envelope."
         );
         return ExitCode::SUCCESS;
     }
-    let (kind, mut wallet_salt) = match seal.request_fields(&user) {
+    let (kind, mut wallet_salt) = match (hooks.request_fields)(seal, user) {
         Ok(fields) => fields,
         Err(e) => {
-            eprintln!("[reseal] failed: {e}");
+            let _ = writeln!(err, "[reseal] failed: {e}");
             return ExitCode::FAILURE;
         }
     };
@@ -3882,39 +3929,31 @@ pub fn reseal(args: &[String]) -> ExitCode {
     // another kind: a GNOME-only home armed with its login password got a
     // new GNOME keyring token, sealed and never keyed into the keyring. A
     // KDE wallet key is derived again with the wallet's salt, and no other
-    // kind carries one. Only an irlumed that does not say what is armed
-    // leaves the choice to the arm-time rules.
-    let kind = match kind.or(armed) {
-        Some(irlume_common::KeyringSecretKind::KdeWalletKey) if wallet_salt.is_none() => {
-            eprintln!(
-                "[reseal] '{user}' is armed with a KDE wallet key, but the wallet's salt file \
-                 cannot be found, so the key cannot be derived again. Nothing was sealed. Run \
-                 `irlume keyring forget`, then `irlume keyring arm`."
-            );
-            return ExitCode::FAILURE;
-        }
-        Some(kind) => {
-            if kind != irlume_common::KeyringSecretKind::KdeWalletKey {
-                wallet_salt = None;
-            }
-            Some(kind)
-        }
-        None => match crate::secrets::arm_kind_hint(&user, wallet_salt.as_ref()) {
-            Ok(kind) => kind,
-            Err(e) => {
-                eprintln!("[reseal] failed: {e}");
-                return ExitCode::FAILURE;
-            }
-        },
-    };
-    println!("[reseal] Re-binding '{user}'s sealed secret to the current TPM/PCR state.");
-    let Some(pw) = prompt_login_password() else {
+    // kind carries one. Because unidentified armed envelopes were refused
+    // above, `kind` is always concrete here.
+    let kind = kind.unwrap_or(armed);
+    if kind == irlume_common::KeyringSecretKind::KdeWalletKey && wallet_salt.is_none() {
+        let _ = writeln!(
+            err,
+            "[reseal] '{user}' is armed with a KDE wallet key, but the wallet's salt file \
+             cannot be found, so the key cannot be derived again. Nothing was sealed. Run \
+             `irlume keyring forget`, then `irlume keyring arm`."
+        );
+        return ExitCode::FAILURE;
+    }
+    if kind != irlume_common::KeyringSecretKind::KdeWalletKey {
+        wallet_salt = None;
+    }
+    let _ = writeln!(
+        out,
+        "[reseal] Re-binding '{user}'s sealed secret to the current TPM/PCR state."
+    );
+    let Some(pw) = (hooks.prompt)() else {
         return ExitCode::from(2);
     };
-    let user_for_note = user.clone();
-    let reply = daemon_request(&Request::SealPassword {
-        kind,
-        user,
+    let reply = send(&Request::SealPassword {
+        kind: Some(kind),
+        user: user.to_string(),
         // Copy the bytes out rather than moving the `String`: `Zeroizing`
         // owns the buffer and wipes it on drop, and `SecretBytes` wipes
         // the copy.
@@ -3924,20 +3963,39 @@ pub fn reseal(args: &[String]) -> ExitCode {
     });
     match reply {
         Ok(Response::PasswordSealed) => {
-            println!("[reseal] re-bound to current PCRs {OK}; face unlock will release it again.");
-            crate::print_seal_storage_note(&user_for_note);
+            let _ = writeln!(
+                out,
+                "[reseal] re-bound to current PCRs {OK}; face unlock will release it again."
+            );
+            (hooks.print_storage_note)(user);
             ExitCode::SUCCESS
         }
+        Ok(Response::TokenSealed { minted, .. }) => {
+            let what = if minted {
+                "unexpectedly minted and sealed a new GNOME keyring token"
+            } else {
+                "returned a sealed GNOME keyring token"
+            };
+            let _ = writeln!(
+                err,
+                "[reseal] failed: irlumed {what}, and `irlume reseal` does not re-key \
+                 gnome-keyring, so it refuses to ignore the token. The sealed token envelope \
+                 was left in place; keep {} and run `irlume keyring status`. To finish re-keying \
+                 your login keyring inside your graphical session, run `irlume keyring arm`.",
+                irlume_core::keyring::envelope_path(user).display()
+            );
+            ExitCode::FAILURE
+        }
         Ok(Response::Error(e)) => {
-            eprintln!("[reseal] failed: {e}");
+            let _ = writeln!(err, "[reseal] failed: {e}");
             ExitCode::FAILURE
         }
         Ok(other) => {
-            eprintln!("[reseal] unexpected response: {other:?}");
+            let _ = writeln!(err, "[reseal] unexpected response: {other:?}");
             ExitCode::FAILURE
         }
         Err(e) => {
-            eprintln!("[reseal] failed: {e}");
+            let _ = writeln!(err, "[reseal] failed: {e}");
             ExitCode::FAILURE
         }
     }
@@ -3974,6 +4032,205 @@ pub(crate) fn prompt_login_password_checked(
         return Err(PasswordPromptError::Empty);
     }
     Ok(pw)
+}
+
+#[cfg(test)]
+mod reseal_tests {
+    use super::*;
+    use irlume_common::{KeyringSecretKind, SecretBytes};
+
+    fn run_reseal_case(
+        send: impl FnMut(&Request) -> Result<Response, String>,
+        password: Option<&str>,
+    ) -> (ExitCode, String, String, bool) {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut prompted = false;
+        let mut seal_kind = |_: &str| Ok(crate::nixos::SealKind::DaemonDecides);
+        let mut request_fields = |_: crate::nixos::SealKind, _: &str| Ok((None, None));
+        let mut prompt = || {
+            prompted = true;
+            password.map(|p| zeroize::Zeroizing::new(p.to_string()))
+        };
+        let mut print_storage_note = |_: &str| {};
+        let mut hooks = ResealHooks {
+            seal_kind: &mut seal_kind,
+            request_fields: &mut request_fields,
+            prompt: &mut prompt,
+            print_storage_note: &mut print_storage_note,
+        };
+        let code = reseal_with("alice", send, &mut hooks, &mut out, &mut err);
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+            prompted,
+        )
+    }
+
+    #[test]
+    fn reseal_refuses_unidentified_armed_envelope_on_legacy_keyring_info_fallback() {
+        for legacy_err in ["bad request", "no such request"] {
+            let mut seen = Vec::new();
+            let (code, out, err, prompted) = run_reseal_case(
+                |req| {
+                    seen.push(req.clone());
+                    Ok(match req {
+                        Request::HasSealedPassword { .. } => Response::HasPassword(true),
+                        Request::KeyringMetadata { .. } => Response::Error(legacy_err.into()),
+                        Request::KeyringInfo { .. } => Response::KeyringInfo {
+                            armed: true,
+                            policy: None,
+                            pcrs: Vec::new(),
+                            drifted: None,
+                            kind: None,
+                        },
+                        Request::SealPassword { .. } => Response::PasswordSealed,
+                        _ => Response::Error("unexpected request".into()),
+                    })
+                },
+                Some("pw"),
+            );
+            assert_eq!(code, ExitCode::FAILURE, "{legacy_err}: {out}\n{err}");
+            assert!(
+                !prompted,
+                "{legacy_err}: must not prompt on unidentified envelope"
+            );
+            assert!(
+                !seen
+                    .iter()
+                    .any(|r| matches!(r, Request::SealPassword { .. })),
+                "{legacy_err}: must never send SealPassword: {seen:?}"
+            );
+            assert!(
+                err.contains("sealed secret irlumed cannot read")
+                    && err.contains("GNOME keyring token")
+                    && err.contains("Nothing was sealed")
+                    && err.contains(
+                        &irlume_core::keyring::envelope_path("alice")
+                            .display()
+                            .to_string()
+                    ),
+                "{legacy_err}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn reseal_refuses_unidentified_armed_envelope_on_keyring_metadata() {
+        let mut seen = Vec::new();
+        let (code, out, err, prompted) = run_reseal_case(
+            |req| {
+                seen.push(req.clone());
+                Ok(match req {
+                    Request::HasSealedPassword { .. } => Response::HasPassword(true),
+                    Request::KeyringMetadata { .. } => Response::KeyringInfo {
+                        armed: true,
+                        policy: None,
+                        pcrs: Vec::new(),
+                        drifted: None,
+                        kind: None,
+                    },
+                    _ => Response::Error("unexpected request".into()),
+                })
+            },
+            Some("pw"),
+        );
+        assert_eq!(code, ExitCode::FAILURE, "{out}\n{err}");
+        assert!(!prompted, "must not prompt on unreadable KeyringMetadata");
+        assert!(
+            !seen.iter().any(|r| matches!(
+                r,
+                Request::KeyringInfo { .. } | Request::SealPassword { .. }
+            )),
+            "must not fall back or seal: {seen:?}"
+        );
+        assert!(
+            err.contains("sealed secret irlumed cannot read") && err.contains("Nothing was sealed"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn reseal_reports_explicit_error_on_token_sealed_without_leaking_token() {
+        let secret = "top-secret-minted-keyring-token-9876";
+        for minted in [true, false] {
+            let (code, out, err, prompted) = run_reseal_case(
+                |req| {
+                    Ok(match req {
+                        Request::HasSealedPassword { .. } => Response::HasPassword(true),
+                        Request::KeyringMetadata { .. } => Response::KeyringInfo {
+                            armed: true,
+                            policy: None,
+                            pcrs: Vec::new(),
+                            drifted: None,
+                            kind: Some(KeyringSecretKind::LoginPassword),
+                        },
+                        Request::SealPassword { .. } => Response::TokenSealed {
+                            token: SecretBytes::new(secret.as_bytes().to_vec()),
+                            minted,
+                        },
+                        _ => Response::Error("unexpected request".into()),
+                    })
+                },
+                Some("pw"),
+            );
+            assert_eq!(code, ExitCode::FAILURE, "minted={minted}: {out}\n{err}");
+            assert!(prompted, "minted={minted}: should reach SealPassword");
+            assert!(
+                !err.contains("unexpected response"),
+                "minted={minted}: must handle TokenSealed explicitly, not generic fallback: {err}"
+            );
+            assert!(
+                err.contains("gnome-keyring")
+                    && err.contains("refuses to ignore the token")
+                    && err.contains("irlume keyring arm")
+                    && err.contains(
+                        &irlume_core::keyring::envelope_path("alice")
+                            .display()
+                            .to_string()
+                    ),
+                "minted={minted}: {err}"
+            );
+            if minted {
+                assert!(err.contains("minted"), "{err}");
+            }
+            assert!(
+                !out.contains(secret) && !err.contains(secret),
+                "minted={minted}: must never leak token bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn reseal_rebinds_known_kind_via_legacy_keyring_info_fallback() {
+        let mut sealed_kind = None;
+        let (code, out, err, prompted) = run_reseal_case(
+            |req| {
+                Ok(match req {
+                    Request::HasSealedPassword { .. } => Response::HasPassword(true),
+                    Request::KeyringMetadata { .. } => Response::Error("bad request".into()),
+                    Request::KeyringInfo { .. } => Response::KeyringInfo {
+                        armed: true,
+                        policy: None,
+                        pcrs: Vec::new(),
+                        drifted: None,
+                        kind: Some(KeyringSecretKind::LoginPassword),
+                    },
+                    Request::SealPassword { kind, .. } => {
+                        sealed_kind = *kind;
+                        Response::PasswordSealed
+                    }
+                    _ => Response::Error("unexpected request".into()),
+                })
+            },
+            Some("pw"),
+        );
+        assert_eq!(code, ExitCode::SUCCESS, "{out}\n{err}");
+        assert!(prompted);
+        assert_eq!(sealed_kind, Some(KeyringSecretKind::LoginPassword));
+        assert!(out.contains("re-bound to current PCRs"), "{out}");
+    }
 }
 
 /// Shared no-echo login-password prompt with a confirm step (catches typos that

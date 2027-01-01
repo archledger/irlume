@@ -182,6 +182,23 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden CLI `reseal`, PAM token stack inspection, NixOS lock-screen PAM
+  placement, and TUI recovery parity: refuse unidentified armed envelopes
+  (`armed: true, kind: None`) in `irlume reseal` regardless of whether the
+  reply came from `KeyringMetadata` or legacy `KeyringInfo` fallback, and
+  handle `Response::TokenSealed` explicitly instead of dropping a minted token
+  or falling through to a generic error; route `pamwire::token`
+  `stack_delivers` and `tokens_a_restore_strands` through `read_stack_file` so
+  FIFOs, special files, and oversize stacks fail closed without blocking; run
+  `scanStack` on trailing rules (`order >= unsealOrder`) in NixOS `lockResult`
+  so `required`/`requisite` 2FA or policy gates after `sufficient pam_irlume.so`
+  are rejected while preserving standard lock-screen modules (`pam_unix.so`,
+  `pam_deny.so`, `pam_fprintd.so`, `pam_kwallet*`, `pam_gnome_keyring.so`,
+  `pam_oo7.so`); and gate TUI Diagnostics `Recovery backstop` and the Recovery
+  screen on `enrolled_known()` so enrolled plaintext templates on a TPM host
+  warn with a recovery fix and confirmed empty stores render
+  `"no enrollment yet"`.
+
 - Harden V4L2 camera control reads, descriptor inheritance, udev polling,
   daemon emitter setup, lease stream refcounting, UVC emitter restoration,
   override memoization, and POSIX ACL mirroring in `irlume-camera` and

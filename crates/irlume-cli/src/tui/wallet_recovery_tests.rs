@@ -844,7 +844,10 @@ fn the_recognition_result_is_whole_under_a_full_faces_list_at_80_columns() {
             .take(text.lines().count().saturating_sub(3))
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(!body_lines.contains("…"), "nothing in the pane is cut: {text}");
+        assert!(
+            !body_lines.contains("…"),
+            "nothing in the pane is cut: {text}"
+        );
     }
 }
 
@@ -1918,4 +1921,215 @@ fn f6_reaches_the_unanswered_remedy_exactly_while_it_is_drawn() {
     app.on_key(KeyCode::Enter);
     assert_eq!(app.screen, SC_REPAIR);
     drain_loads(&mut app);
+}
+
+#[test]
+fn diagnostics_recovery_backstop_gates_unencrypted_tpm_hosts_on_enrollment() {
+    let find_backstop = |app: &App| {
+        app.repair
+            .iter()
+            .find(|c| c.label == "Recovery backstop")
+            .cloned()
+            .expect("Recovery backstop check must be emitted")
+    };
+
+    // 1. Enrolled plaintext templates on a TPM host warn and route to RecoveryPass,
+    //    even if a stale recovery_set flag is already true.
+    for recovery_set in [false, true] {
+        let mut app = test_app();
+        app.profiles_loaded = true;
+        app.profiles = vec![profile("alice", &["front"])];
+        app.recovery = Some(RecoveryInfo {
+            encrypted: false,
+            key_present: false,
+            recovery_set,
+            tpm_present: true,
+        });
+        app.run_checks();
+        let check = find_backstop(&app);
+        assert!(
+            check.sev == Sev::Warn,
+            "recovery_set={recovery_set}: expected Sev::Warn, got {:?} ({})",
+            check.sev,
+            check.detail
+        );
+        assert!(
+            matches!(check.fix, Fix::Goto(GotoFix::RecoveryPass)),
+            "recovery_set={recovery_set}: expected Fix::Goto(RecoveryPass) ({})",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("plaintext"),
+            "recovery_set={recovery_set}: {}",
+            check.detail
+        );
+    }
+
+    // 2. Confirmed empty store on a TPM host stays Ok with "no enrollment yet".
+    let mut app = test_app();
+    app.profiles_loaded = true;
+    app.profiles.clear();
+    app.recovery = Some(RecoveryInfo {
+        encrypted: false,
+        key_present: false,
+        recovery_set: false,
+        tpm_present: true,
+    });
+    app.run_checks();
+    let check = find_backstop(&app);
+    assert!(check.sev == Sev::Ok, "{:?}: {}", check.sev, check.detail);
+    assert!(
+        matches!(check.fix, Fix::None),
+        "expected Fix::None ({})",
+        check.detail
+    );
+    assert!(
+        check.detail.contains("no enrollment yet"),
+        "{}",
+        check.detail
+    );
+
+    // 3. Profiles not loaded yet (enrolled_known == None) on an unencrypted TPM host
+    //    stays conservative (Sev::Unknown) instead of claiming green Ok.
+    let mut app = test_app();
+    app.profiles_loaded = false;
+    app.profiles.clear();
+    app.recovery = Some(RecoveryInfo {
+        encrypted: false,
+        key_present: false,
+        recovery_set: false,
+        tpm_present: true,
+    });
+    app.run_checks();
+    let check = find_backstop(&app);
+    assert!(
+        check.sev == Sev::Unknown,
+        "{:?}: {}",
+        check.sev,
+        check.detail
+    );
+    assert!(
+        matches!(check.fix, Fix::None),
+        "expected Fix::None ({})",
+        check.detail
+    );
+    assert!(
+        check.detail.contains("enrollment status unknown"),
+        "{}",
+        check.detail
+    );
+
+    // 4. Encrypted + key present + recovery set stays green Ok.
+    let mut app = test_app();
+    app.profiles_loaded = true;
+    app.profiles = vec![profile("alice", &["front"])];
+    app.recovery = Some(RecoveryInfo {
+        encrypted: true,
+        key_present: true,
+        recovery_set: true,
+        tpm_present: true,
+    });
+    app.run_checks();
+    let check = find_backstop(&app);
+    assert!(check.sev == Sev::Ok, "{:?}: {}", check.sev, check.detail);
+    assert!(
+        matches!(check.fix, Fix::None),
+        "expected Fix::None ({})",
+        check.detail
+    );
+    assert!(
+        check.detail.contains("encrypted + recovery set"),
+        "{}",
+        check.detail
+    );
+}
+
+#[test]
+fn recovery_screen_distinguishes_empty_store_enrolled_plaintext_unknown_and_encrypted() {
+    // 1. Confirmed empty store renders "no enrollment yet" (never "○ Plaintext" /
+    //    "○ plaintext at rest"), whether or not a TPM is present.
+    for tpm_present in [true, false] {
+        let mut app = test_app();
+        app.screen = SC_RECOVERY;
+        app.profiles_loaded = true;
+        app.profiles.clear();
+        app.recovery = Some(RecoveryInfo {
+            encrypted: false,
+            key_present: false,
+            recovery_set: false,
+            tpm_present,
+        });
+        let text = draw_text_at(&app, 120, 40);
+        assert!(
+            text.contains("○ no enrollment yet"),
+            "tpm_present={tpm_present}: missing empty-store row:\n{text}"
+        );
+        assert!(
+            text.contains("○ No enrollment yet"),
+            "tpm_present={tpm_present}: missing empty-store card slot:\n{text}"
+        );
+        assert!(
+            !text.contains("○ Plaintext") && !text.contains("○ plaintext at rest"),
+            "tpm_present={tpm_present}: empty store must not claim plaintext:\n{text}"
+        );
+    }
+
+    // 2. Enrolled plaintext on a TPM host warns clearly and invites encryption.
+    let mut app = test_app();
+    app.screen = SC_RECOVERY;
+    app.profiles_loaded = true;
+    app.profiles = vec![profile("alice", &["front"])];
+    app.recovery = Some(RecoveryInfo {
+        encrypted: false,
+        key_present: false,
+        recovery_set: false,
+        tpm_present: true,
+    });
+    let text = draw_text_at(&app, 120, 40);
+    assert!(text.contains("⚠ Plaintext"), "{text}");
+    assert!(
+        text.contains("⚠ plaintext at rest (set recovery passphrase to encrypt)"),
+        "{text}"
+    );
+    assert!(!text.contains("no enrollment yet"), "{text}");
+
+    // 3. Profiles not loaded yet on an unencrypted TPM host stays conservative.
+    let mut app = test_app();
+    app.screen = SC_RECOVERY;
+    app.profiles_loaded = false;
+    app.profiles.clear();
+    app.recovery = Some(RecoveryInfo {
+        encrypted: false,
+        key_present: false,
+        recovery_set: false,
+        tpm_present: true,
+    });
+    let text = draw_text_at(&app, 120, 40);
+    assert!(text.contains("◐ Unknown"), "{text}");
+    assert!(
+        text.contains("◐ unencrypted metadata (enrollment status unknown)"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("○ Plaintext")
+            && !text.contains("○ plaintext at rest")
+            && !text.contains("no enrollment yet"),
+        "{text}"
+    );
+
+    // 4. Enrolled + encrypted + key present + recovery set stays green/active.
+    let mut app = test_app();
+    app.screen = SC_RECOVERY;
+    app.profiles_loaded = true;
+    app.profiles = vec![profile("alice", &["front"])];
+    app.recovery = Some(RecoveryInfo {
+        encrypted: true,
+        key_present: true,
+        recovery_set: true,
+        tpm_present: true,
+    });
+    let text = draw_text_at(&app, 120, 40);
+    assert!(text.contains("● Active"), "{text}");
+    assert!(text.contains("● encrypted"), "{text}");
+    assert!(text.contains("● set"), "{text}");
 }

@@ -440,7 +440,70 @@
               (plain "unixreq" "requisite" "/lib/security/pam_unix.so" 9500)
               (inc "login" 10100)
             ];
-            lockSubStack = [ (sub "common-auth" 11000) ];
+            lockSubStack = [
+              (sub "company-policy" 10000)
+              (plain "unix" "sufficient" "/lib/security/pam_unix.so" 11700)
+              (plain "deny" "required" "/lib/security/pam_deny.so" 12500)
+            ];
+            lockTrailingJumpSubStack = [ (sub "common-auth" 11000) ];
+            lockTrailingDefaultSub = [ (sub "login" 11700) ];
+            lockWithFprintd = [
+              (plain "fprintd" "sufficient" "/lib/security/pam_fprintd.so" 11400)
+              (plain "unix" "sufficient" "/lib/security/pam_unix.so" 11700)
+              (plain "deny" "required" "/lib/security/pam_deny.so" 12500)
+            ];
+            lockWithOo7 = [
+              (plain "unix-early" "optional" "/lib/security/pam_unix.so" 11700)
+              (plain "oo7" "optional" "/lib/security/pam_oo7.so" 12300)
+              (plain "unix" "sufficient" "/lib/security/pam_unix.so" 13100)
+              (plain "deny" "required" "/lib/security/pam_deny.so" 13900)
+            ];
+            lockWithRequiredFprintd = [
+              (plain "unix" "sufficient" "/lib/security/pam_unix.so" 11700)
+              (plain "fprintd" "required" "/lib/security/pam_fprintd.so" 12000)
+              (plain "deny" "required" "/lib/security/pam_deny.so" 12500)
+            ];
+            lockTrailingU2f = [
+              (plain "unix" "sufficient" "/lib/security/pam_unix.so" 11700)
+              (plain "u2f" "required" "/lib/security/pam_u2f.so" 12000)
+              (plain "deny" "required" "/lib/security/pam_deny.so" 12500)
+            ];
+            lockAtSlotRequisiteU2f = [
+              (plain "unix" "sufficient" "/lib/security/pam_unix.so" 11700)
+              (plain "u2f" "requisite" "/lib/security/pam_u2f.so" 11800)
+              (plain "deny" "required" "/lib/security/pam_deny.so" 12500)
+            ];
+            lockTrailingFaillock = [
+              (plain "unix" "sufficient" "/lib/security/pam_unix.so" 11700)
+              (plain "faillock" "required" "/lib/security/pam_faillock.so" 12000)
+              (plain "deny" "required" "/lib/security/pam_deny.so" 12500)
+            ];
+            lockTrailingSucceedIf = [
+              (plain "unix" "sufficient" "/lib/security/pam_unix.so" 11700)
+              (plain "allow" "required" "/lib/security/pam_succeed_if.so" 12000)
+              (plain "deny" "required" "/lib/security/pam_deny.so" 12500)
+            ];
+            lockTrailingSufficientAllowlist = [
+              (plain "unix" "sufficient" "/lib/security/pam_unix.so" 11700)
+              (plain "allow" "sufficient" "/lib/security/pam_succeed_if.so" 12000)
+              (plain "deny" "required" "/lib/security/pam_deny.so" 12500)
+            ];
+            lockTrailingNologin = [
+              (plain "unix" "sufficient" "/lib/security/pam_unix.so" 11700)
+              (plain "nologin" "required" "/lib/security/pam_nologin.so" 12000)
+              (plain "deny" "required" "/lib/security/pam_deny.so" 12500)
+            ];
+            lockGatesAboveSlot = [
+              (plain "faillock" "required" "/lib/security/pam_faillock.so" 10300)
+              (plain "u2f" "required" "/lib/security/pam_u2f.so" 10800)
+              (plain "unix" "sufficient" "/lib/security/pam_unix.so" 11700)
+              (plain "deny" "required" "/lib/security/pam_deny.so" 12500)
+            ];
+            lockTrailingDelegatedGate = [ (inc "login" 11700) ];
+            lockTrailingDenyFirst = [
+              (plain "deny" "required" "/lib/security/pam_deny.so" 11200)
+              (plain "unix" "sufficient" "/lib/security/pam_unix.so" 11700)
+            ];
             policySubJumpInner = sn:
                if sn == "company-policy" then
                  [ (plain "gate" "[success=1 default=ignore]" "/lib/security/pam_succeed_if.so" 10000) ]
@@ -805,10 +868,30 @@
           assert !(r "login" flatThenAllowlist).ok;
           assert !(r "login" flatDenyFirst).ok;
           # A substack is atomic for jump counting: internal jumps neither
-          # block a lock screen nor a policy substack above the anchor.
-          assert (placement.computePlacement { profile = "lock"; others = lockSubStack; innerOf = commonAuthJumpInner; }).ok
-            && (placement.computePlacement { profile = "lock"; others = lockSubStack; innerOf = commonAuthJumpInner; }).unsealOrder == 10950;
+          # block a lock screen above the face line nor a policy substack above
+          # the anchor.
+          assert (placement.computePlacement { profile = "lock"; others = lockSubStack; innerOf = policySubJumpInner; }).ok
+            && (placement.computePlacement { profile = "lock"; others = lockSubStack; innerOf = policySubJumpInner; }).unsealOrder == 11699;
           assert (placement.computePlacement { profile = "login"; others = policyFirst; innerOf = policySubJumpInner; }).ok;
+          # Lock screens use `sufficient`, so scanStack rejects any trailing
+          # 2FA/policy gate, bracketed control, allowlist, delegated gate, or
+          # deny-first terminator at or after the face line while keeping
+          # standard lock-screen stacks (unix/deny/kwallet/fprintd/oo7 and
+          # gates ordered above the face line) accepted.
+          assert (r "lock" lockWithFprintd).ok;
+          assert (r "lock" lockWithOo7).ok;
+          assert (r "lock" lockGatesAboveSlot).ok;
+          assert (r "lock" lockTrailingDefaultSub).ok;
+          assert !(r "lock" lockWithRequiredFprintd).ok;
+          assert !(r "lock" lockTrailingU2f).ok;
+          assert !(r "lock" lockAtSlotRequisiteU2f).ok;
+          assert !(r "lock" lockTrailingFaillock).ok;
+          assert !(r "lock" lockTrailingSucceedIf).ok;
+          assert !(r "lock" lockTrailingSufficientAllowlist).ok;
+          assert !(r "lock" lockTrailingNologin).ok;
+          assert !(r "lock" lockTrailingDenyFirst).ok;
+          assert !(placement.computePlacement { profile = "lock"; others = lockTrailingDelegatedGate; innerOf = gatedInner; }).ok;
+          assert !(placement.computePlacement { profile = "lock"; others = lockTrailingJumpSubStack; innerOf = commonAuthJumpInner; }).ok;
           # A fatal password rule above the anchor makes the face line dead,
           # directly or inside a preceding delegation.
           assert !(r "login" fatalBeforeSub).ok;

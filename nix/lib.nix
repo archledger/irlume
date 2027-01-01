@@ -129,16 +129,17 @@ let
         folded;
 
   # Modules that may sit inside a stack the face success skips whole (an
-  # include anchor's expansion, or a substack the jump clears): password
-  # verification, non-required fingerprint auth (`pam_fprintd.so`; `gate`
-  # still rejects `required`/`requisite`), the keyring handoff modules
-  # (`pam_kwallet*`, `pam_gnome_keyring`, `pam_oo7`), and the denial
-  # terminator. On a cold login whose face match set the login password as
-  # PAM_AUTHTOK, kr makes the face line return IGNORE, so those rules run with
-  # it; their being skipped otherwise is fine. Anything else - an allowlist
-  # (sufficient pam_succeed_if), faillock, nologin, an exec, a permit - is
-  # policy or a side effect the face path would silently skip, so the
-  # wiring is refused as unproven.
+  # include anchor's expansion, a substack the jump clears, or the trailing
+  # rules after a lock screen's sufficient line): password verification,
+  # non-required fingerprint auth (`pam_fprintd.so`; `gate` still rejects
+  # `required`/`requisite`), the keyring handoff modules (`pam_kwallet*`,
+  # `pam_gnome_keyring`, `pam_oo7`), and the denial terminator. On a cold
+  # login whose face match set the login password as PAM_AUTHTOK, kr makes
+  # the face line return IGNORE, so those rules run with it; their being
+  # skipped otherwise is fine. Anything else - an allowlist (sufficient
+  # pam_succeed_if), faillock, nologin, u2f, an exec, a permit - is policy
+  # or a side effect the face path would silently skip, so the wiring is
+  # refused as unproven.
   skippedSafeModules = [
     "pam_unix.so"
     "pam_deny.so"
@@ -434,7 +435,7 @@ let
       else if gate != null then
         folded // { gate = gate; }
       else if offender != null then
-        folded // { unproven = "rule '${offender.name}' loads '${offender.modulePath}', which is neither a password, keyring nor denial module, and a face success would skip it"; }
+        folded // { unproven = "rule '${offender.name}' loads '${offender.modulePath}', which is neither a password, non-required fingerprint, keyring nor denial module, and a face success would skip it"; }
       else if denyFirst then
         folded // { unproven = "a fatal pam_deny appears before any sufficient password verifier, so the stack denies every login and a face success would skip the denial"; }
       else
@@ -553,16 +554,15 @@ in
       rendered = lib.sort (a: b: a.order < b.order) (lib.filter (r: r.enable) others);
       reject = reason: { ok = false; reason = "services.irlume.pam wiring: ${reason}; wire the service manually."; };
 
-      # A lock screen grants outright (`sufficient`, no `kr`, no landing).
-      # Compute an unoccupied slot dynamically via `slotBefore` ahead of the
-      # earliest known password delegation, `pam_unix.so`, or non-required
-      # `pam_fprintd.so` (`sufficient`/`optional`, never `required`/`requisite`)
-      # rule, falling back to the first delegation, first enabled rule, or
-      # 11000 on an empty chain. This avoids order collisions with rules at
-      # order 11000 (such as `pam_ussh`), keeps `pam_irlume.so` ahead of
-      # blocking `fprintAuth` (`pam_fprintd.so` at order 11400) and `pam_unix`,
-      # and ensures `useDefaultRules = false` lock stacks delegating
-      # `substack login` at order 10100 run face auth before the substack.
+      # A lock screen grants outright (`sufficient`, no `kr`, no landing), so a
+      # face match skips every rule at or after the insertion slot. Compute an
+      # unoccupied slot dynamically via `slotBefore` ahead of the earliest known
+      # password delegation, `pam_unix.so`, or non-required `pam_fprintd.so`
+      # (`sufficient`/`optional`, never `required`/`requisite`) rule, falling
+      # back to the first delegation, first enabled rule, or 11000 on an empty
+      # chain. Guard against existing numeric jumps, fatal password rules above
+      # the anchor, and any policy gate or unproven rule at or after the
+      # computed slot that `sufficient` would silently bypass.
       lockAnchor =
         let
           firstNamed = if named == [ ] then null else lib.head named;
@@ -611,6 +611,12 @@ in
               { slot = 11000; }
             else
               slotBefore { rendered = rendered; anchor = lockAnchor; };
+          after =
+            if before ? slot then
+              lib.filter (r: r.order >= before.slot) others
+            else
+              [ ];
+          afterScan = scanStack { inherit innerOf; seen = [ ]; rules = after; };
         in
         if j ? jump then
           reject "the chain already contains a numeric jump on '${j.jump.name}' (${j.jump.control}) whose destination an insertion could change"
@@ -622,6 +628,10 @@ in
           reject "a delegation above '${lockAnchor.name}' cannot be inspected: ${fatalResult.unproven}"
         else if before ? bad then
           reject before.bad
+        else if afterScan ? gate then
+          reject "the ${norm afterScan.gate.control} rule '${afterScan.gate.name}' sits at or after the lock-screen face line, and the sufficient form returns at the face line, so a face unlock would bypass it"
+        else if afterScan ? unproven then
+          reject "the rules at or after the lock-screen face line cannot be proven safe: ${afterScan.unproven}"
         else
           {
             ok = true;

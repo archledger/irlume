@@ -6154,11 +6154,13 @@ impl LightdmBed {
         ] {
             std::fs::write(pam.join(name), content).unwrap();
         }
-        std::os::unix::fs::symlink(
-            "/usr/lib/systemd/system/lightdm.service",
-            units.join("display-manager.service"),
+        std::fs::write(
+            units.join("lightdm.service"),
+            "[Service]\nExecStart=/usr/sbin/lightdm\n",
         )
         .unwrap();
+        std::os::unix::fs::symlink("lightdm.service", units.join("display-manager.service"))
+            .unwrap();
         serve(&sock(&sb), move |req| match req {
             Request::Health => Response::Health {
                 tier: tier.into(),
@@ -6619,11 +6621,12 @@ fn a_token_arm_is_refused_before_sealing_where_gnome_keyring_was_never_initializ
          session optional pam_irlume.so reseal\n",
     )
     .unwrap();
-    std::os::unix::fs::symlink(
-        "/usr/lib/systemd/system/gdm.service",
-        units.join("display-manager.service"),
+    std::fs::write(
+        units.join("gdm.service"),
+        "[Service]\nExecStart=/usr/sbin/gdm\n",
     )
     .unwrap();
+    std::os::unix::fs::symlink("gdm.service", units.join("display-manager.service")).unwrap();
     let arm = |owned: &str| {
         // Non-root user namespace in the host's PID namespace: the session
         // check reads the fake gnome-keyring's pid from its socket and its

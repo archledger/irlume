@@ -1560,3 +1560,158 @@ fn a_mirror_whose_host_stack_moved_to_the_vendor_directory_reads_the_vendor_stac
     std::os::unix::fs::symlink("/run/irlume-lightdm-source/etc/other-auth", &link).unwrap();
     assert_eq!(view.walk().unwrap_err().0, link);
 }
+
+#[test]
+fn hermetic_usr_etc_pam_d_is_collected_and_verified() {
+    let (root, _guard) = crate::testenv::scratch("recipe-usr-etc");
+    let etc_pam = root.join("etc/pam.d");
+    let usr_etc_pam = root.join("usr/etc/pam.d");
+    std::fs::create_dir_all(&etc_pam).unwrap();
+    std::fs::create_dir_all(&usr_etc_pam).unwrap();
+    std::fs::create_dir_all(root.join("etc/irlume")).unwrap();
+
+    write_0644(usr_etc_pam.join("plasmalogin"), UPSTREAM_ARCH);
+    for name in ["system-login", "system-auth"] {
+        write_0644(usr_etc_pam.join(name), fixture("arch", name));
+    }
+
+    let records = Records::default();
+    for path in [
+        "/usr/etc/pam.d/plasmalogin",
+        "/usr/etc/pam.d/system-login",
+        "/usr/etc/pam.d/system-auth",
+    ] {
+        records.ship(&root, path);
+    }
+
+    // Wire override via fallback to `/usr/etc/pam.d/plasmalogin`.
+    let svc = arch_svc(&root);
+    let wire = |c: &str| super::super::wire_greeter_impl(c, true, false, true);
+    let outcome = wire_service(&svc, true, true, &wire).unwrap();
+    assert_eq!(
+        outcome.change,
+        super::super::PlannedChange::MaterializeOverride,
+        "{outcome}"
+    );
+    std::fs::set_permissions(svc.etc, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let read = plain_read(&root);
+    let record = records.reader(&root);
+    assert_eq!(
+        recipe_current_in(&svc, true, false, true, &read, &record).unwrap(),
+        RecipeCheck::Recipe
+    );
+
+    // `/usr/lib/pam.d` takes precedence over `/usr/etc/pam.d` when present,
+    // and an untrusted `/usr/lib/pam.d` vendor file must fail rather than
+    // silently falling back to `/usr/etc/pam.d`.
+    let usr_lib_pam = root.join("usr/lib/pam.d");
+    std::fs::create_dir_all(&usr_lib_pam).unwrap();
+    let bad_primary = usr_lib_pam.join("plasmalogin");
+    std::fs::write(&bad_primary, UPSTREAM_ARCH).unwrap();
+    std::fs::set_permissions(&bad_primary, std::fs::Permissions::from_mode(0o664)).unwrap();
+    let err = recipe_current_in(&svc, true, false, true, &read, &record).unwrap_err();
+    assert_eq!(err.kind, io::ErrorKind::InvalidData);
+    assert_eq!(err.file, bad_primary);
+}
+
+#[test]
+fn admission_recipe_accepts_gnome_46_to_51_ondemand_gdm_password() {
+    let declared = greeter("/etc/pam.d/gdm-password");
+    let wants = Wants {
+        face_login: true,
+        face_lock: true,
+        fp_keyring: false,
+    };
+
+    // GNOME 50 wires gdm-password with `ondemand: true`.
+    let flags_ondemand = greeter_recipe_for(declared, wants, Some(50), false);
+    assert!(flags_ondemand.2, "GNOME 50 gdm-password uses ondemand=true");
+    let recorded_ondemand = recorded_entry("gdm-password", flags_ondemand);
+    assert_eq!(
+        admission_recipe("gdm-password", Method::Auto, &recorded_ondemand).unwrap(),
+        flags_ondemand
+    );
+
+    // Older / undetected GNOME wires gdm-password with `ondemand: false`.
+    let flags_facefirst = greeter_recipe_for(declared, wants, None, false);
+    assert!(!flags_facefirst.2);
+    let recorded_facefirst = recorded_entry("gdm-password", flags_facefirst);
+    assert_eq!(
+        admission_recipe("gdm-password", Method::Auto, &recorded_facefirst).unwrap(),
+        flags_facefirst
+    );
+
+    // Non-GDM greeters still enforce their fixed `ondemand` profile.
+    let bad_plasma = RecordedRecipe {
+        service: "plasmalogin".to_owned(),
+        face: true,
+        keyring: false,
+        ondemand: false,
+    };
+    assert!(admission_recipe("plasmalogin", Method::Auto, &bad_plasma).is_err());
+
+    // End-to-end: on-disk GNOME 50 `ondemand: true` gdm-password stack passes
+    // when recorded with `ondemand: true`, and fails when recorded with
+    // `ondemand: false`.
+    let (root, _guard) = crate::testenv::scratch("recipe-gdm-ondemand");
+    let etc_pam = root.join("etc/pam.d");
+    let usr_lib_pam = root.join("usr/lib/pam.d");
+    std::fs::create_dir_all(&etc_pam).unwrap();
+    std::fs::create_dir_all(&usr_lib_pam).unwrap();
+    std::fs::create_dir_all(root.join("etc/irlume")).unwrap();
+
+    let stock_gdm = fixture("fedora-45", "gdm-password");
+    write_0644(usr_lib_pam.join("gdm-password"), &stock_gdm);
+    write_0644(
+        usr_lib_pam.join("gdm-password-auth-substack"),
+        "auth required pam_unix.so\naccount required pam_unix.so\nsession required pam_unix.so\n",
+    );
+    write_0644(
+        usr_lib_pam.join("password-auth"),
+        "auth required pam_unix.so\naccount required pam_unix.so\npassword required pam_unix.so\nsession required pam_unix.so\n",
+    );
+    write_0644(
+        usr_lib_pam.join("postlogin"),
+        "session optional pam_umask.so\n",
+    );
+    let records = Records::default();
+    for path in [
+        "/usr/lib/pam.d/gdm-password",
+        "/usr/lib/pam.d/gdm-password-auth-substack",
+        "/usr/lib/pam.d/password-auth",
+        "/usr/lib/pam.d/postlogin",
+    ] {
+        records.ship(&root, path);
+    }
+
+    let svc = under_root(&root, declared);
+    let wire = |c: &str| {
+        super::super::wire_greeter_impl(c, flags_ondemand.0, flags_ondemand.1, flags_ondemand.2)
+    };
+    wire_service(&svc, true, true, &wire).unwrap();
+    std::fs::set_permissions(svc.etc, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let recipes = root.join("etc/irlume/login-recipes.json");
+    write_0644(
+        &recipes,
+        r#"[{"service":"gdm-password","face":true,"keyring":false,"ondemand":true}]"#,
+    );
+    let read = plain_read(&root);
+    let record = records.reader(&root);
+    assert_eq!(
+        greeter_recipe_current("gdm-password", &read, &record).unwrap(),
+        RecipeCheck::Recipe
+    );
+
+    // Flipping recorded `ondemand` to `false` must disagree with the on-disk
+    // `ondemand` line in `check_collected`.
+    write_0644(
+        &recipes,
+        r#"[{"service":"gdm-password","face":true,"keyring":false,"ondemand":false}]"#,
+    );
+    assert_eq!(
+        greeter_recipe_current("gdm-password", &read, &record).unwrap(),
+        not_recipe(Path::new("/etc/pam.d/gdm-password"), "irlume's lines")
+    );
+}

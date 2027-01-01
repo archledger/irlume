@@ -168,6 +168,22 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden `pamwire` vendor/DM detection, PAM include scanning, Arch `ly`
+  diagnostics, and NixOS greeter/lock-screen wiring: follow symlinked vendor
+  PAM files in `vendor_digest_now`; resolve NixOS/openSUSE generic
+  `display-manager` units via `ExecStart`, handle masked (`/dev/null`, relative,
+  and runtime `/run`) and dangling unit symlinks with `clamp_under_root`
+  confinement; set `"ly"` `dm_profile` to `ondemand: true` and break the Arch
+  `ly` `NoAnchor` `doctor` loop; support `/usr/etc/pam.d` in `recipe` and
+  `kde-fingerprint` uninstall scans; handle `@INCLUDE`, `-@include`, and
+  `[include]`/`[substack]` in `extract_pam_include`; unify `O_PATH` bounded
+  file reads across `files.rs` and `token.rs`; accept GNOME 46-51 `ondemand`
+  `gdm-password` recipes; fail closed on dangling `vendor: None` symlinks; and
+  update NixOS `nix/lib.nix`, `nix/module.nix`, and `flake.nix` to allow
+  non-required `pam_fprintd.so`/`pam_oo7.so`, compute lock `unsealOrder`
+  dynamically via `slotBefore`, propagate `login.kwallet.forceRun` for
+  `greetd`/`ly`, and cover all 10 `knownLock` screen lockers.
+
 - Harden CLI keyring, `pamwire`, NixOS PAM wiring, and uninstall guards:
   verify `root_uid` trust boundaries and `O_PATH | O_NOFOLLOW` `(dev, ino, uid,
   nlink)` invariants before unlinking sealed envelopes during

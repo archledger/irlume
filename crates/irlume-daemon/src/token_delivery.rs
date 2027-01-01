@@ -554,8 +554,13 @@ pub(crate) mod tests {
             "session optional pam_irlume.so reseal\n",
         )
         .unwrap();
+        std::fs::write(
+            fixture.0.join("units/lightdm.service"),
+            "[Service]\nExecStart=/usr/sbin/lightdm\n",
+        )
+        .unwrap();
         std::os::unix::fs::symlink(
-            "/usr/lib/systemd/system/lightdm.service",
+            "lightdm.service",
             fixture.0.join("units/display-manager.service"),
         )
         .unwrap();

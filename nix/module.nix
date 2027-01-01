@@ -66,16 +66,37 @@ let
   # override per service with `pam.services.<name>.profile`.
   knownLock = [
     "kde"
+    "kscreensaver"
+    "xscreensaver"
+    "gnome-screensaver"
     "swaylock"
+    "i3lock"
     "hyprlock"
     "gtklock"
     "waylock"
+    "cinnamon-screensaver"
   ];
   # Text-mode greeters: not a graphical session, so kwallet needs forceRun.
   tuiGreeters = [
     "greetd"
     "ly"
   ];
+  tuiGreetersConfigured = lib.filter (n: lib.elem n tuiGreeters) (lib.attrNames cfg.pam.services);
+  delegatesToLogin =
+    name:
+    let
+      rules = svcRuleList name;
+    in
+    !(config.security.pam.services.${name}.useDefaultRules or true)
+    && rules != null
+    && lib.any (
+      r:
+      let
+        c = lib.toLower (lib.trim r.control);
+      in
+      r.enable && (c == "substack" || c == "include") && r.modulePath == "login"
+    ) rules;
+  tuiDelegatesToLogin = lib.any delegatesToLogin tuiGreetersConfigured;
 
   pamServiceModule =
     { name, ... }:
@@ -588,10 +609,17 @@ in
       # itself unless forced. Only meaningful when the service actually enables
       # kwallet; harmless otherwise.
       (lib.mkMerge (
-        map (name: { ${name}.kwallet.forceRun = true; }) (
-          lib.filter (n: lib.elem n tuiGreeters) (lib.attrNames cfg.pam.services)
-        )
+        map (name: { ${name}.kwallet.forceRun = true; }) tuiGreetersConfigured
       ))
+      # Current nixpkgs greetd and ly set `useDefaultRules = false` and
+      # delegate to `login`, so pam_kwallet runs inside `login` rather than
+      # the greeter service itself. Propagate `forceRun` to `login` when it
+      # enables kwallet.
+      (lib.mkIf (tuiGreetersConfigured != [ ]) {
+        login.kwallet.forceRun = lib.mkIf (
+          tuiDelegatesToLogin && (config.security.pam.services.login.kwallet.enable or false)
+        ) true;
+      })
     ];
   };
 }

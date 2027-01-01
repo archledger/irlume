@@ -904,8 +904,9 @@ fn dm_profile_tailors_per_login_manager() {
                                                                     // LightDM + SDDM: validated → on-demand.
     assert!(dm_profile("/etc/pam.d/lightdm", None).ondemand);
     assert!(dm_profile("/etc/pam.d/sddm", None).ondemand);
-    // greetd: submit-driven family → on-demand.
+    // greetd and ly: submit-driven TUI greeters -> on-demand.
     assert!(dm_profile("/etc/pam.d/greetd", None).ondemand);
+    assert!(dm_profile("/etc/pam.d/ly", None).ondemand);
     // plasmalogin (SDDM fork): submit-driven → on-demand.
     assert!(dm_profile("/etc/pam.d/plasmalogin", None).ondemand);
     // an untested/unknown greeter defaults to the safe facefirst.
@@ -2678,4 +2679,138 @@ fn enable_permitted_refuses_when_daemon_caps_not_established() {
     assert!(enable_permitted(true, true).is_ok());
     assert!(enable_permitted(false, false).is_ok());
     assert!(enable_permitted(false, true).is_ok());
+}
+
+#[test]
+fn greeter_has_no_anchor_in_detects_arch_ly_without_probing_daemon() {
+    let (root, _guard) = scratch("ly-no-anchor");
+    let etc_pam = root.join("etc/pam.d");
+    std::fs::create_dir_all(&etc_pam).unwrap();
+    // Arch's stock `/etc/pam.d/ly` delegates to `login`, whose auth stack
+    // starts with `pam_nologin.so` before `system-local-login`, so automatic
+    // greeter wiring refuses with `NoAnchor`.
+    std::fs::write(
+        etc_pam.join("ly"),
+        "#%PAM-1.0\nauth include login\naccount include login\npassword include login\nsession include login\n",
+    )
+    .unwrap();
+    std::fs::write(
+        etc_pam.join("login"),
+        "#%PAM-1.0\nauth requisite pam_nologin.so\nauth include system-local-login\naccount include system-local-login\nsession include system-local-login\n",
+    )
+    .unwrap();
+    std::fs::write(
+        etc_pam.join("system-local-login"),
+        "#%PAM-1.0\nauth include system-login\n",
+    )
+    .unwrap();
+    std::fs::write(
+        etc_pam.join("system-login"),
+        "#%PAM-1.0\nauth include system-auth\n",
+    )
+    .unwrap();
+    std::fs::write(
+        etc_pam.join("system-auth"),
+        "#%PAM-1.0\nauth required pam_unix.so\n",
+    )
+    .unwrap();
+    assert!(greeter_has_no_anchor_in(&root, "ly"));
+
+    // A direct `system-login` ly stack has a safe anchor and is not NoAnchor.
+    std::fs::write(
+        etc_pam.join("ly"),
+        "#%PAM-1.0\nauth include system-login\naccount include system-login\nsession include system-login\n",
+    )
+    .unwrap();
+    assert!(!greeter_has_no_anchor_in(&root, "ly"));
+
+    // Missing service or unknown service is not NoAnchor.
+    std::fs::remove_file(etc_pam.join("ly")).unwrap();
+    assert!(!greeter_has_no_anchor_in(&root, "ly"));
+    assert!(!greeter_has_no_anchor_in(&root, "unknown-dm"));
+}
+
+#[test]
+fn wired_host_pam_paths_follows_case_insensitive_at_include_bracketed_controls_and_usr_etc_kde_fp()
+{
+    let (root, _guard) = scratch("host-pam-include-variants");
+    let etc_pam = root.join("etc/pam.d");
+    let sec_dir = root.join("etc/security");
+    let usr_etc_pam = root.join("usr/etc/pam.d");
+    std::fs::create_dir_all(&etc_pam).unwrap();
+    std::fs::create_dir_all(&sec_dir).unwrap();
+    std::fs::create_dir_all(&usr_etc_pam).unwrap();
+
+    // Direct unit checks on `scan_pam_bytes` / `extract_pam_include` for all new spellings.
+    for (line, is_pam_conf) in [
+        ("@INCLUDE /etc/security/face-auth\n", false),
+        ("-@include /etc/security/face-auth\n", false),
+        ("-@INCLUDE /etc/security/face-auth\n", false),
+        ("auth [include] /etc/security/face-auth\n", false),
+        ("auth [substack] /etc/security/face-auth\n", false),
+        ("[-auth] [INCLUDE] /etc/security/face-auth\n", false),
+        ("login auth [substack] /etc/security/face-auth\n", true),
+        ("-@INCLUDE /etc/security/face-auth\n", true),
+    ] {
+        let scan = files::scan_pam_bytes(line.as_bytes(), is_pam_conf);
+        assert!(!scan.malformed_include, "{line:?}");
+        assert_eq!(
+            scan.includes,
+            vec![PathBuf::from("/etc/security/face-auth")],
+            "{line:?}"
+        );
+    }
+
+    // End-to-end uninstall scan (`wired_host_pam_paths_in`) must follow all of them.
+    std::fs::write(
+        etc_pam.join("svc-variants"),
+        "@INCLUDE /etc/security/face-upper\n\
+         -@include /etc/security/face-opt\n\
+         auth [include] /etc/security/face-br-inc\n\
+         auth [substack] /etc/security/face-br-sub\n\
+         @INCLUDE /etc/security/clean-upper\n",
+    )
+    .unwrap();
+    for name in ["face-upper", "face-opt", "face-br-inc", "face-br-sub"] {
+        std::fs::write(sec_dir.join(name), "auth sufficient pam_irlume.so\n").unwrap();
+    }
+    std::fs::write(sec_dir.join("clean-upper"), "auth required pam_unix.so\n").unwrap();
+
+    std::fs::write(
+        root.join("etc/pam.conf"),
+        "-@INCLUDE /etc/security/conf-opt-upper\n\
+         login auth [include] /etc/security/conf-br-inc\n",
+    )
+    .unwrap();
+    std::fs::write(
+        sec_dir.join("conf-opt-upper"),
+        "auth sufficient pam_irlume.so\n",
+    )
+    .unwrap();
+    std::fs::write(sec_dir.join("conf-br-inc"), "auth required pam_irlume.so\n").unwrap();
+
+    // Hermetic `/usr/etc/pam.d/kde-fingerprint` seed.
+    std::fs::write(
+        usr_etc_pam.join("kde-fingerprint"),
+        "auth sufficient pam_irlume.so wait\n",
+    )
+    .unwrap();
+
+    let wired = wired_host_pam_paths_in(&root);
+    for expected in [
+        sec_dir.join("face-upper"),
+        sec_dir.join("face-opt"),
+        sec_dir.join("face-br-inc"),
+        sec_dir.join("face-br-sub"),
+        sec_dir.join("conf-opt-upper"),
+        sec_dir.join("conf-br-inc"),
+        usr_etc_pam.join("kde-fingerprint"),
+    ] {
+        assert!(
+            wired.contains(&expected),
+            "expected {} in {wired:?}",
+            expected.display()
+        );
+    }
+    assert!(!wired.contains(&sec_dir.join("clean-upper")));
 }

@@ -57,49 +57,8 @@ fn read_stack(service: &str) -> Result<Option<String>, String> {
 /// symlinks, including absolute includes; re-opening the pathname after a
 /// metadata check would let a replacement bypass the file-type check.
 pub(super) fn read_stack_file(path: &Path) -> std::io::Result<String> {
-    use std::io::{Error, ErrorKind, Read};
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-
-    let pinned = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
-        .open(path)?;
-    let meta = pinned.metadata()?;
-    if !meta.is_file() {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "PAM stack is not a regular file",
-        ));
-    }
-    if meta.len() > SESSION_STACK_MAX_BYTES as u64 {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "PAM stack exceeds 64 KiB",
-        ));
-    }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))?;
-    let opened = file.metadata()?;
-    if !opened.is_file() || (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "PAM stack identity changed",
-        ));
-    }
-    // Metadata is not a read bound: the file can grow or report length zero.
-    let mut bytes = Vec::new();
-    file.take(SESSION_STACK_MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > SESSION_STACK_MAX_BYTES {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "PAM stack exceeds 64 KiB",
-        ));
-    }
-    String::from_utf8(bytes).map_err(|e| Error::new(ErrorKind::InvalidData, e))
+    let (bytes, _meta) = files::read_regular_file_bounded(path, SESSION_STACK_MAX_BYTES as u64)?;
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 /// [`token_delivery_refusal`] with the login manager, the stack reader and the

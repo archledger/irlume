@@ -1154,13 +1154,16 @@ pub(crate) fn login_wiring_check(
 }
 
 /// Active-surface-aware `login-wiring` verdict (R2-DIAG-BUG-004,
-/// R2-DIAG-BUG-005): distinguishes unreadable/non-UTF-8 stacks (`Unknown`) and
+/// R2-DIAG-BUG-005): distinguishes unreadable/non-UTF-8 stacks (`Unknown`),
 /// unmapped display managers (`Info`, since `display-manager` carries the
-/// warning) from confirmed unwired stacks.
+/// warning), and stacks with no safe anchor (`Warn` when enrolled / `Info`
+/// when not, without suggesting a dead-end `login enable` loop) from
+/// confirmed unwired stacks.
 pub(crate) fn login_wiring_check_for(
     active_greeter: &crate::pamwire::ActiveLoginWiring,
     enrollment: &EnrollmentObservation,
     remote_seat_blocked: bool,
+    no_anchor: bool,
 ) -> (crate::doctor_report::State, Option<&'static str>) {
     use crate::doctor_report::State;
     use crate::pamwire::ActiveLoginWiring;
@@ -1192,16 +1195,60 @@ pub(crate) fn login_wiring_check_for(
         } => match enrollment {
             EnrollmentObservation::Known { enrolled: true, .. } => (
                 State::Warn,
-                remote_seat_blocked
-                    .then_some("active greeter is excluded while serving remote login screens"),
+                if remote_seat_blocked {
+                    Some("active greeter is excluded while serving remote login screens")
+                } else if no_anchor {
+                    Some("active greeter PAM stack has no safe anchor for automatic wiring")
+                } else {
+                    None
+                },
             ),
             EnrollmentObservation::Known {
                 enrolled: false, ..
-            } => (State::Info, None),
+            } => (
+                State::Info,
+                no_anchor
+                    .then_some("active greeter PAM stack has no safe anchor for automatic wiring"),
+            ),
             EnrollmentObservation::Unknown(failure) => {
                 (State::Unknown, Some(enrollment_unknown_detail(*failure)))
             }
         },
+    }
+}
+
+/// Pure `display-manager` verdict combining recognition, remote-seat
+/// exclusion, no-anchor stock PAM stacks, and PAM instruction visibility.
+pub(crate) fn display_manager_check_for(
+    dm_name: Option<&str>,
+    recognized: bool,
+    remote_seat_blocked: Option<&str>,
+    no_anchor: bool,
+    hides_pam_instructions: bool,
+) -> (crate::doctor_report::State, Option<String>) {
+    use crate::doctor_report::State;
+    match (dm_name, recognized, remote_seat_blocked) {
+        (Some(dm), true, Some(why)) => (
+            State::Warn,
+            Some(format!(
+                "{dm}; irlume keeps face and fingerprint off it: {why}"
+            )),
+        ),
+        (Some(dm), true, None) if no_anchor => (
+            State::Warn,
+            Some(format!(
+                "{dm}; active PAM stack has no safe anchor for automatic wiring"
+            )),
+        ),
+        (Some(dm), true, None) if hides_pam_instructions => (
+            State::Pass,
+            Some(format!(
+                "{dm}; does not display PAM instructions to the user"
+            )),
+        ),
+        (Some(_), true, None) => (State::Pass, None),
+        (Some(_), false, _) => (State::Warn, None),
+        (None, _, _) => (State::Info, None),
     }
 }
 
@@ -2328,6 +2375,19 @@ pub(crate) fn face_kept_off_login_line(user: &str, dm: &str) -> String {
         "[doctor] ⚠ {user} is enrolled, but {dm}'s login screen has no face line: irlume\n     \
          keeps face off it while it serves remote login screens (the {dm} note below\n     \
          says why and how to turn that off). `irlume login enable` does not change that."
+    )
+}
+
+/// Doctor's line when the active display manager's stock PAM stack has no
+/// safe anchor for automatic wiring (for example Arch's `/etc/pam.d/ly`
+/// delegating `auth include login` where `login` begins with `pam_nologin.so`),
+/// in place of [`unwired_login_line`]: no regeneration stripped it, and
+/// re-running `sudo irlume login enable --apply` skips it with no anchor.
+pub(crate) fn no_anchor_login_line(user: &str, service: &str) -> String {
+    format!(
+        "[doctor] ⚠ {user} is enrolled, but /etc/pam.d/{service} has no safe anchor for\n     \
+         automatic wiring (`irlume login enable` skips it by design). Your password\n     \
+         still works; inspect the PAM stack or switch to a supported layout."
     )
 }
 
@@ -3568,10 +3628,23 @@ fn doctor_run_inner(
         rgb_only_tier,
         irlume_core::policy::method().face_disabled(),
     );
+    let no_anchor_service: Option<&str> = if !nixos && unwired.is_none() {
+        match &surface_decision.active_greeter {
+            crate::pamwire::ActiveLoginWiring::NotWired {
+                service,
+                present: true,
+                ..
+            } if crate::pamwire::greeter_has_no_anchor(service) => Some(service.as_str()),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let (login_state, login_detail) = login_wiring_check_for(
         &surface_decision.active_greeter,
         &enrollment,
         unwired.is_some(),
+        no_anchor_service.is_some(),
     );
     report.check_opt_detail_with_reason(
         "login-wiring",
@@ -3618,8 +3691,9 @@ fn doctor_run_inner(
             ..
         } => match &enrollment {
             EnrollmentObservation::Known { enrolled: true, .. } => {
-                let line = match &unwired {
-                    Some((dm, _)) if !nixos => face_kept_off_login_line(&user, dm),
+                let line = match (&unwired, no_anchor_service) {
+                    (Some((dm, _)), _) if !nixos => face_kept_off_login_line(&user, dm),
+                    (_, Some(service)) => no_anchor_login_line(&user, service),
                     _ => unwired_login_line(&user, nixos),
                 };
                 dout!(report, "{line}");
@@ -3682,22 +3756,28 @@ fn doctor_run_inner(
     // `login enable` can't target it, so face login there quietly stays on the
     // password no matter how the reconcile self-heal runs. Derived from the
     // same `dm_fact` used by `login-wiring` above.
-    match (dm_fact.name.as_deref(), dm_fact.recognized, &unwired) {
-        (Some(dm), true, Some((_, why))) => report.check_detail(
-            "display-manager",
-            State::Warn,
-            format!("{dm}; irlume keeps face and fingerprint off it: {why}"),
-        ),
-        (Some(dm), true, None) if crate::pamwire::active_dm_hides_pam_instructions().is_some() => {
-            report.check_detail(
-                "display-manager",
-                State::Pass,
-                format!("{dm}; does not display PAM instructions to the user"),
-            )
+    let (dm_state, dm_detail) = display_manager_check_for(
+        dm_fact.name.as_deref(),
+        dm_fact.recognized,
+        unwired.as_ref().map(|(_, why)| why.as_str()),
+        no_anchor_service.is_some(),
+        crate::pamwire::active_dm_hides_pam_instructions().is_some(),
+    );
+    match dm_detail {
+        Some(detail) => report.check_detail("display-manager", dm_state, detail),
+        None => report.check("display-manager", dm_state),
+    }
+    if let (Some(dm), Some(service)) = (dm_fact.name.as_deref(), no_anchor_service) {
+        if !matches!(
+            enrollment,
+            EnrollmentObservation::Known { enrolled: true, .. }
+        ) {
+            dout!(
+                report,
+                "[doctor] ⚠ {dm}: /etc/pam.d/{service} has no safe anchor for automatic wiring\n     \
+                 (`irlume login enable` skips it by design; your password still works)."
+            );
         }
-        (Some(_), true, None) => report.check("display-manager", State::Pass),
-        (Some(_), false, _) => report.check("display-manager", State::Warn),
-        (None, _, _) => report.check("display-manager", State::Info),
     }
     if let Some((dm, why)) = &unwired {
         // Said from the stack itself: where the reseal lines could not be
@@ -4314,11 +4394,20 @@ mod model_cache_report_tests {
 
     #[test]
     fn login_wiring_check_for_handles_unreadable_and_unrecognized_dm_honestly() {
-        use super::{login_wiring_check_for, EnrollmentObservation};
+        use super::{
+            display_manager_check_for, login_wiring_check_for, no_anchor_login_line,
+            EnrollmentObservation,
+        };
         use crate::pamwire::{ActiveLoginWiring, SurfaceReadState};
 
         let enrolled = EnrollmentObservation::Known {
             enrolled: true,
+            ir_ratio_calibrated: true,
+            camera_groups: Vec::new(),
+            camera_store_error: None,
+        };
+        let not_enrolled = EnrollmentObservation::Known {
+            enrolled: false,
             ir_ratio_calibrated: true,
             camera_groups: Vec::new(),
             camera_store_error: None,
@@ -4332,6 +4421,7 @@ mod model_cache_report_tests {
             },
             &enrolled,
             false,
+            false,
         );
         assert_eq!(state, State::Unknown);
         assert!(detail.unwrap().contains("unreadable"), "{detail:?}");
@@ -4343,12 +4433,54 @@ mod model_cache_report_tests {
             },
             &enrolled,
             false,
+            false,
         );
         assert_eq!(state, State::Info);
         assert!(
             detail.unwrap().contains("no PAM wiring recipe"),
             "{detail:?}"
         );
+
+        // Recognized DM (e.g. Arch `ly`) whose stock PAM stack returns NoAnchor:
+        // must warn honestly without claiming system-update regeneration or
+        // looping the user back into `sudo irlume login enable --apply`.
+        let ly_not_wired = ActiveLoginWiring::NotWired {
+            service: "ly".into(),
+            present: true,
+            mode: None,
+        };
+        let (state, detail) = login_wiring_check_for(&ly_not_wired, &enrolled, false, true);
+        assert_eq!(state, State::Warn);
+        let detail = detail.unwrap();
+        assert!(detail.contains("no safe anchor"), "{detail}");
+        assert!(!detail.contains("login enable"), "{detail}");
+
+        let (state, detail) = login_wiring_check_for(&ly_not_wired, &not_enrolled, false, true);
+        assert_eq!(state, State::Info);
+        assert!(detail.unwrap().contains("no safe anchor"));
+
+        let (dm_state, dm_detail) = display_manager_check_for(Some("ly"), true, None, true, false);
+        assert_eq!(dm_state, State::Warn);
+        let dm_detail = dm_detail.unwrap();
+        assert!(
+            dm_detail.starts_with("ly;") && dm_detail.contains("no safe anchor"),
+            "{dm_detail}"
+        );
+
+        let (dm_pass, dm_pass_detail) =
+            display_manager_check_for(Some("ly"), true, None, false, false);
+        assert_eq!(dm_pass, State::Pass);
+        assert_eq!(dm_pass_detail, None);
+
+        let hint = no_anchor_login_line("alice", "ly");
+        assert!(hint.contains("/etc/pam.d/ly"), "{hint}");
+        assert!(hint.contains("no safe anchor"), "{hint}");
+        assert!(!hint.contains("regenerated"), "{hint}");
+        assert!(!hint.contains("login enable --apply"), "{hint}");
+        assert!(!hint.contains('\u{2014}'), "{hint}");
+        for line in hint.lines() {
+            assert!(line.chars().count() <= 80, "line too wide: {line}");
+        }
     }
 
     #[test]

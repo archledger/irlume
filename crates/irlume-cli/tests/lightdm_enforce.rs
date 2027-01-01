@@ -68,8 +68,13 @@ impl Bed {
             )
             .unwrap();
         }
+        std::fs::write(
+            root.join("units/system/lightdm.service"),
+            "[Service]\nExecStart=/usr/sbin/lightdm\n",
+        )
+        .unwrap();
         std::os::unix::fs::symlink(
-            "/usr/lib/systemd/system/lightdm.service",
+            "lightdm.service",
             root.join("units/system/display-manager.service"),
         )
         .unwrap();

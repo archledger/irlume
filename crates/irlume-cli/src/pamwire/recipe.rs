@@ -318,8 +318,10 @@ pub(super) fn parse_recipes(text: &str) -> Option<Vec<RecordedRecipe>> {
 /// The one flag set `(face_line, keyring_line, ondemand)` admission accepts
 /// for a shared-stack row's `service`: the recorded variant, after it is
 /// checked against the row. The face line is required, `ondemand` is the
-/// display manager's profile, and the keyring line is absent when the
-/// installed method is `Face`.
+/// display manager's profile (either trigger for `gdm-password`, which gates
+/// `ondemand` on the GNOME Shell major version and is verified against the
+/// on-disk stack in [`check_collected`]), and the keyring line is absent when
+/// the installed method is `Face`.
 ///
 /// # Errors
 /// A recorded variant the row or the installed method does not allow.
@@ -345,7 +347,7 @@ pub(crate) fn admission_recipe(
     if method == Method::Fingerprint {
         return refuse("has a face line while the installed method is fingerprint");
     }
-    if recorded.ondemand != dm_profile(service, None).ondemand {
+    if service != "gdm-password" && recorded.ondemand != dm_profile(service, None).ondemand {
         return refuse("does not use this login screen's trigger");
     }
     if recorded.keyring && method == Method::Face {
@@ -468,17 +470,23 @@ struct Collected {
 }
 
 /// Where libpam finds a stack an include in `etc` names: `etc/pam.d`, then
-/// `usr/lib/pam.d`, under the root the service file sits in.
+/// `usr/lib/pam.d`, then `usr/etc/pam.d` (openSUSE hermetic-`/usr` fallback),
+/// under the root the service file sits in.
 fn stack_dirs(etc: &str) -> Vec<PathBuf> {
     let dir = Path::new(etc).parent().unwrap_or_else(|| Path::new("/"));
     let root = dir.ancestors().nth(2).unwrap_or_else(|| Path::new("/"));
-    vec![root.join("etc/pam.d"), root.join("usr/lib/pam.d")]
+    vec![
+        root.join("etc/pam.d"),
+        root.join("usr/lib/pam.d"),
+        root.join("usr/etc/pam.d"),
+    ]
 }
 
-/// Read `s`'s service file, its vendor copy when it is irlume's override,
-/// and every stack an `include`, `@include` or `substack` names, at any
-/// depth, through `read`. A service file that does not exist leaves the
-/// list empty.
+/// Read `s`'s service file, its vendor copy when it is irlume's override
+/// (following Linux-PAM / openSUSE vendor search order: `/usr/lib/pam.d` first,
+/// falling back to `/usr/etc/pam.d` only when primary is `NotFound`), and
+/// every stack an `include`, `@include` or `substack` names, at any depth,
+/// through `read`. A service file that does not exist leaves the list empty.
 fn collect(s: &Svc, read: StackRead<'_>) -> Result<Collected, CheckError> {
     let etc = Path::new(s.etc);
     let dirs = stack_dirs(s.etc);
@@ -499,8 +507,26 @@ fn collect(s: &Svc, read: StackRead<'_>) -> Result<Collected, CheckError> {
     let text = top.text.clone();
     files.push(top);
     if let (true, Some(vendor)) = (is_override, s.vendor) {
-        let vendor = Path::new(vendor);
-        files.push(read(vendor).map_err(|error| CheckError::read(vendor, &error))?);
+        let primary = Path::new(vendor);
+        let vendor_file = match read(primary) {
+            Ok(file) => file,
+            Err(primary_err) if primary_err.kind() == io::ErrorKind::NotFound => {
+                if let Some(fallback) = super::vendor_fallback_path(vendor) {
+                    let fallback_path = Path::new(&fallback);
+                    match read(fallback_path) {
+                        Ok(file) => file,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            return Err(CheckError::read(primary, &primary_err));
+                        }
+                        Err(err) => return Err(CheckError::read(fallback_path, &err)),
+                    }
+                } else {
+                    return Err(CheckError::read(primary, &primary_err));
+                }
+            }
+            Err(primary_err) => return Err(CheckError::read(primary, &primary_err)),
+        };
+        files.push(vendor_file);
     }
     let nested = files.len();
     let mut visited = BTreeMap::new();
@@ -593,7 +619,7 @@ fn resolve(dirs: &[PathBuf], name: &str, read: StackRead<'_>) -> Result<StackFil
     Err(CheckError {
         kind: io::ErrorKind::NotFound,
         file: dirs[0].join(name),
-        detail: format!("{name} is in neither PAM directory"),
+        detail: format!("{name} is not in any PAM directory"),
     })
 }
 

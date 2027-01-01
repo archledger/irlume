@@ -1241,6 +1241,7 @@ impl App {
             }
         }
         if let Some(r) = self.recovery {
+            let enrolled = self.enrolled_known();
             if r.encrypted && !r.key_present {
                 v.push(mk(
                     "Recovery backstop",
@@ -1265,16 +1266,50 @@ impl App {
                     "templates encrypted but no recovery passphrase".into(),
                     Fix::Goto(GotoFix::RecoveryPass),
                 ));
+            } else if r.encrypted {
+                v.push(mk(
+                    "Recovery backstop",
+                    Sev::Ok,
+                    "encrypted + recovery set".into(),
+                    Fix::None,
+                ));
+            } else if r.tpm_present {
+                match enrolled {
+                    Some(true) => v.push(mk(
+                        "Recovery backstop",
+                        Sev::Warn,
+                        if r.recovery_set {
+                            "enrolled templates are still plaintext on a TPM host (recovery passphrase set); set recovery passphrase again to encrypt at rest"
+                                .into()
+                        } else {
+                            "enrolled templates stored plaintext on a TPM host; set a recovery passphrase to encrypt and back up the template key"
+                                .into()
+                        },
+                        Fix::Goto(GotoFix::RecoveryPass),
+                    )),
+                    Some(false) => v.push(mk(
+                        "Recovery backstop",
+                        Sev::Ok,
+                        "no enrollment yet (TPM available; encrypts at enroll)".into(),
+                        Fix::None,
+                    )),
+                    None => v.push(mk(
+                        "Recovery backstop",
+                        Sev::Unknown,
+                        "templates reported unencrypted; enrollment status unknown until profiles load"
+                            .into(),
+                        Fix::None,
+                    )),
+                }
             } else {
                 v.push(mk(
                     "Recovery backstop",
                     Sev::Ok,
-                    if r.encrypted {
-                        "encrypted + recovery set".into()
-                    } else if r.tpm_present {
-                        "templates not encrypted yet (TPM available; encrypts at enroll)".into()
-                    } else {
-                        "templates not encrypted (no TPM on this device)".into()
+                    match enrolled {
+                        Some(false) => "no enrollment yet (no TPM on this device)".into(),
+                        Some(true) | None => {
+                            "templates not encrypted (no TPM on this device)".into()
+                        }
                     },
                     Fix::None,
                 ));
@@ -1348,8 +1383,10 @@ impl App {
             | "Inference runtime" | "ONNX Runtime" | "LiteRT runtime" => (true, true, false),
             "Method wiring" => (false, true, true),
             "Enrollment" | "IR calibration" | "Legacy eyes-open" => (false, false, true),
-            "Daemon (irlumed)" | "Daemon" | "Daemon version" | "Cameras" | "Camera"
-            | "Recovery backstop" => (true, false, false),
+            "Recovery backstop" => (true, false, true),
+            "Daemon (irlumed)" | "Daemon" | "Daemon version" | "Cameras" | "Camera" => {
+                (true, false, false)
+            }
             _ => (false, false, false),
         }
     }

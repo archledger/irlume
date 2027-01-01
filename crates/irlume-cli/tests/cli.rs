@@ -4464,8 +4464,10 @@ fn reseal_on_nixos_keeps_to_the_login_password() {
 /// got a new GNOME keyring token, sealed and never keyed into the keyring. A
 /// login password goes without a wallet salt even where a wallet exists, a
 /// KDE wallet key with it; a KDE wallet key whose salt is gone is refused
-/// before the password prompt. An irlumed that does not say what is armed
-/// still gets the arm-time choice.
+/// before the password prompt. An irlumed that cannot identify what is armed
+/// (`armed: true, kind: None`), even over legacy `KeyringInfo`, is also
+/// refused before the password prompt so a GNOME keyring token cannot be
+/// overwritten or stranded.
 #[test]
 fn reseal_rebinds_the_kind_that_is_armed() {
     use irlume_common::KeyringSecretKind as K;
@@ -4521,13 +4523,23 @@ fn reseal_rebinds_the_kind_that_is_armed() {
             true,
             (Some(K::KdeWalletKey), true),
         ),
-        ("older", None, false, (None, false)),
     ] {
         let (code, out, err, sealed) = run_reseal(tag, armed, salt);
         assert_eq!(code, 0, "{tag}\n{out}\n{err}");
         assert!(out.contains("re-bound to current PCRs"), "{tag}: {out}");
         assert_eq!(sealed, [want], "{tag}");
     }
+
+    // Legacy fallback KeyringInfo with `armed: true, kind: None` must refuse
+    // before prompting instead of sealing with `kind: None`.
+    let (code, out, err, sealed) = run_reseal("older", None, false);
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(
+        err.contains("cannot read or identify") && err.contains("Nothing was sealed"),
+        "{err}"
+    );
+    assert!(!out.contains("Re-binding"), "asked for a password: {out}");
+    assert!(sealed.is_empty());
 
     let (code, out, err, sealed) = run_reseal("kk-no-salt", Some(K::KdeWalletKey), false);
     assert_eq!(code, 1, "{out}\n{err}");
@@ -8773,10 +8785,8 @@ fn reseal_aborts_on_transient_metadata_failure_without_sealing_or_prompting() {
         "unreadable KeyringMetadata must not fall back or seal: {sent_unreadable:?}"
     );
 
-    // 5. Failed arm_kind_hint (oo7-daemon session reaching arm_kind_hint via
-    //    legacy KeyringInfo fallback when 1st KeyringInfo omits kind and
-    //    arm_kind_hint's KeyringInfo reports a GNOME token) must fail BEFORE
-    //    prompting.
+    // 5. Legacy KeyringInfo fallback with `armed: true, kind: None` (even on an
+    //    oo7-daemon session) refuses BEFORE prompting or sealing.
     if !is_root() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let sb_oo7 = secret_service_sandbox("reseal-oo7-fail-before-prompt", "oo7-daemon");
@@ -8819,16 +8829,29 @@ fn reseal_aborts_on_transient_metadata_failure_without_sealing_or_prompting() {
         assert_eq!(code, 1, "{out}\n{err}");
         assert!(
             !out.contains("Re-binding"),
-            "failed arm_kind_hint must abort before password prompt: {out}"
+            "unidentified legacy KeyringInfo must abort before password prompt: {out}"
         );
-        assert!(err.contains("GNOME keyring token"), "{err}");
+        assert!(
+            err.contains("cannot read or identify") && err.contains("GNOME keyring token"),
+            "{err}"
+        );
+        assert_eq!(
+            log_oo7
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| matches!(r, Request::KeyringInfo { .. }))
+                .count(),
+            1,
+            "must refuse on the first unidentified KeyringInfo without calling arm_kind_hint"
+        );
         assert!(
             !log_oo7
                 .lock()
                 .unwrap()
                 .iter()
                 .any(|r| matches!(r, Request::SealPassword { .. })),
-            "failed arm_kind_hint must never send SealPassword"
+            "unidentified legacy KeyringInfo must never send SealPassword"
         );
     }
 }

@@ -122,13 +122,21 @@ pub(super) fn delivery_refusal_with(
     }
 }
 
-/// Whether the stack at `path` carries irlume's `reseal` line. One that
-/// exists and cannot be read counts: it may carry one.
-fn stack_delivers(path: &str) -> bool {
-    match std::fs::read_to_string(path) {
+/// Whether the stack at `path` carries irlume's `reseal` line. Missing files
+/// deliver nothing; any other read failure (unreadable, non-regular file such
+/// as a FIFO or device, oversize file, invalid UTF-8, or I/O error) fails
+/// closed as `true` because the path may carry one.
+fn stack_path_delivers(path: &Path) -> bool {
+    match read_stack_file(path) {
         Ok(text) => delivers_tokens(&text),
         Err(e) => e.kind() != std::io::ErrorKind::NotFound,
     }
+}
+
+/// Whether the stack at `path` carries irlume's `reseal` line. One that
+/// exists and cannot be read counts: it may carry one.
+fn stack_delivers(path: &str) -> bool {
+    stack_path_delivers(Path::new(path))
 }
 
 /// The token holders a run strands that leaves the stacks at `dropping`
@@ -192,18 +200,24 @@ pub(crate) fn tokens_a_disable_strands() -> Result<Vec<String>, String> {
 pub(crate) fn tokens_a_restore_strands<'a>(
     restores: impl IntoIterator<Item = (&'a Path, Option<&'a str>)>,
 ) -> Result<Vec<String>, String> {
-    let login_path = login_path_stacks();
+    tokens_a_restore_strands_with(
+        restores,
+        login_path_stacks().as_deref(),
+        crate::uninstall::root_sealed_token_holders,
+    )
+}
+
+fn tokens_a_restore_strands_with<'a>(
+    restores: impl IntoIterator<Item = (&'a Path, Option<&'a str>)>,
+    login_path: Option<&[String]>,
+    holders: impl FnOnce() -> Result<Vec<String>, String>,
+) -> Result<Vec<String>, String> {
     let loses_one = restores.into_iter().any(|(path, before)| {
-        let on_path = login_path
-            .as_ref()
-            .is_none_or(|stacks| stacks.iter().any(|stack| Path::new(stack) == path));
-        let now = match std::fs::read_to_string(path) {
-            Ok(text) => delivers_tokens(&text),
-            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-        };
-        on_path && now && !before.is_some_and(delivers_tokens)
+        let on_path =
+            login_path.is_none_or(|stacks| stacks.iter().any(|stack| Path::new(stack) == path));
+        on_path && !before.is_some_and(delivers_tokens) && stack_path_delivers(path)
     });
-    tokens_stranded_with(loses_one, crate::uninstall::root_sealed_token_holders)
+    tokens_stranded_with(loses_one, holders)
 }
 
 fn tokens_stranded_with(
@@ -723,5 +737,158 @@ mod tests {
             "{how}"
         );
         assert!(!how.contains("keyring forget"), "{how}");
+    }
+
+    #[test]
+    #[ignore = "child of stack_delivers_and_restore_fail_closed_on_special_files_without_waiting"]
+    fn stack_delivers_and_restore_special_file_child() {
+        let path = std::env::var("IRLUME_TOKEN_DELIVERS_SPECIAL_FIXTURE").unwrap();
+        assert!(
+            stack_delivers(&path),
+            "stack_delivers must fail closed on special file {path}"
+        );
+        let p = Path::new(&path);
+        assert_eq!(
+            tokens_a_restore_strands_with([(p, None)], None, || Ok(vec!["alice".to_string()])),
+            Ok(vec!["alice".to_string()]),
+            "tokens_a_restore_strands_with must fail closed on special file {path}"
+        );
+        let login_path = [path.clone()];
+        assert_eq!(
+            tokens_a_restore_strands_with(
+                [(p, Some("session optional pam_unix.so\n"))],
+                Some(&login_path),
+                || Ok(vec!["alice".to_string()])
+            ),
+            Ok(vec!["alice".to_string()]),
+            "matched login-path restore must fail closed on special file {path}"
+        );
+        let other_path = ["/etc/pam.d/other".to_string()];
+        assert_eq!(
+            tokens_a_restore_strands_with([(p, None)], Some(&other_path), || {
+                panic!("off-path restore must not query holders")
+            }),
+            Ok(Vec::new()),
+        );
+    }
+
+    #[test]
+    fn stack_delivers_and_restore_fail_closed_on_special_files_without_waiting() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let fixture = StackFixture::new("delivers-special");
+        let fifo = fixture.0.join("fifo");
+        assert!(Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let fifo_link = fixture.0.join("fifo-link");
+        std::os::unix::fs::symlink(&fifo, &fifo_link).unwrap();
+        let dev_link = fixture.0.join("device-link");
+        std::os::unix::fs::symlink("/dev/null", &dev_link).unwrap();
+        let mut failures = Vec::new();
+        for path in [
+            fifo,
+            fifo_link,
+            dev_link,
+            PathBuf::from("/dev/null"),
+            fixture.0.clone(),
+        ] {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "pamwire::token::tests::stack_delivers_and_restore_special_file_child",
+                ])
+                .env("IRLUME_TOKEN_DELIVERS_SPECIAL_FIXTURE", &path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if child.try_wait().unwrap().is_none() {
+                child.kill().unwrap();
+                failures.push(format!("{} blocked", path.display()));
+            }
+            let output = child.wait_with_output().unwrap();
+            if !output.status.success()
+                || !String::from_utf8_lossy(&output.stdout).contains("1 passed;")
+            {
+                failures.push(format!(
+                    "{}: {}\n{}",
+                    path.display(),
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn stack_delivers_and_restore_handle_missing_regular_and_oversize_files() {
+        let fixture = StackFixture::new("delivers-regular");
+        let missing = fixture.0.join("does-not-exist");
+        assert!(!stack_delivers(missing.to_str().unwrap()));
+        assert_eq!(
+            tokens_a_restore_strands_with([(missing.as_path(), None)], None, || {
+                panic!("missing file must not strand")
+            }),
+            Ok(Vec::new())
+        );
+
+        let plain = fixture.0.join("plain");
+        std::fs::write(&plain, "session optional pam_unix.so\n").unwrap();
+        assert!(!stack_delivers(plain.to_str().unwrap()));
+        assert_eq!(
+            tokens_a_restore_strands_with([(plain.as_path(), None)], None, || {
+                panic!("unwired file must not strand")
+            }),
+            Ok(Vec::new())
+        );
+
+        let wired = fixture.0.join("wired");
+        std::fs::write(&wired, WIRED).unwrap();
+        assert!(stack_delivers(wired.to_str().unwrap()));
+        assert_eq!(
+            tokens_a_restore_strands_with([(wired.as_path(), None)], None, || Ok(vec![
+                "alice".to_string()
+            ])),
+            Ok(vec!["alice".to_string()])
+        );
+        // Restoring to a before-state that also delivers strands nobody.
+        assert_eq!(
+            tokens_a_restore_strands_with([(wired.as_path(), Some(WIRED))], None, || {
+                panic!("kept delivery must not strand")
+            }),
+            Ok(Vec::new())
+        );
+
+        // Oversize (> 64 KiB) and invalid UTF-8 regular files fail closed.
+        let oversize = fixture.0.join("oversize");
+        std::fs::write(&oversize, vec![b' '; 64 * 1024 + 1]).unwrap();
+        assert!(stack_delivers(oversize.to_str().unwrap()));
+        assert_eq!(
+            tokens_a_restore_strands_with([(oversize.as_path(), None)], None, || Ok(vec![
+                "alice".to_string()
+            ])),
+            Ok(vec!["alice".to_string()])
+        );
+
+        let bad_utf8 = fixture.0.join("bad-utf8");
+        std::fs::write(&bad_utf8, [0xff]).unwrap();
+        assert!(stack_delivers(bad_utf8.to_str().unwrap()));
+        assert_eq!(
+            tokens_a_restore_strands_with([(bad_utf8.as_path(), None)], None, || Ok(vec![
+                "alice".to_string()
+            ])),
+            Ok(vec!["alice".to_string()])
+        );
     }
 }

@@ -398,9 +398,13 @@ impl App {
         }
 
         let theme = th();
+        let enrolled = self.enrolled_known();
         let vault_tone = match self.recovery {
             Some(r) if !r.tpm_present || (r.encrypted && !r.key_present) => widgets::CardTone::Err,
             Some(r) if r.encrypted && !r.recovery_set => widgets::CardTone::Warn,
+            Some(r) if !r.encrypted && r.tpm_present && enrolled == Some(true) => {
+                widgets::CardTone::Warn
+            }
             Some(r) if r.encrypted && r.recovery_set && r.key_present => widgets::CardTone::Ok,
             _ => widgets::CardTone::Neutral,
         };
@@ -433,7 +437,16 @@ impl App {
                         "✕ Key Missing",
                         Style::new().fg(theme.err).add_modifier(Modifier::BOLD),
                     ),
-                    Some(_) => ("○ Plaintext", theme.muted_style()),
+                    Some(_) if enrolled == Some(false) => {
+                        ("○ No enrollment yet", theme.muted_style())
+                    }
+                    Some(r) if enrolled == Some(true) && r.tpm_present => (
+                        "⚠ Plaintext",
+                        Style::new().fg(theme.warn).add_modifier(Modifier::BOLD),
+                    ),
+                    Some(_) if enrolled == Some(true) => ("○ Plaintext", theme.muted_style()),
+                    Some(r) if !r.tpm_present => ("○ Plaintext", theme.muted_style()),
+                    Some(_) => ("◐ Unknown", Style::new().fg(theme.warn)),
                     None => ("◐ Unknown", Style::new().fg(theme.warn)),
                 };
                 let fb_slot = (
@@ -519,7 +532,24 @@ impl App {
                 },
                 Style::new().fg(theme.err).add_modifier(Modifier::BOLD),
             ),
-            Some(_) => Span::styled("○ plaintext at rest", theme.muted_style()),
+            Some(_) if enrolled == Some(false) => {
+                Span::styled("○ no enrollment yet", theme.muted_style())
+            }
+            Some(r) if enrolled == Some(true) && r.tpm_present => Span::styled(
+                "⚠ plaintext at rest (set recovery passphrase to encrypt)",
+                Style::new().fg(theme.warn).add_modifier(Modifier::BOLD),
+            ),
+            Some(_) if enrolled == Some(true) => {
+                Span::styled("○ plaintext at rest", theme.muted_style())
+            }
+            Some(r) if !r.tpm_present => Span::styled(
+                "○ plaintext at rest (enrollment status unknown)",
+                theme.muted_style(),
+            ),
+            Some(_) => Span::styled(
+                "◐ unencrypted metadata (enrollment status unknown)",
+                Style::new().fg(theme.warn),
+            ),
             None => unknown(),
         };
         let rec = match self.recovery {
@@ -567,6 +597,20 @@ impl App {
                 lines.push(Line::from(Span::styled(
                     "  ⚠ No backstop: set one now, or a broken seal means re-enrolling.",
                     Style::new().fg(theme.err),
+                )));
+            }
+            Some(r) if !r.encrypted && r.tpm_present && enrolled == Some(true) => {
+                lines.push(Line::raw(""));
+                lines.push(Line::from(Span::styled(
+                    "  ⚠ Enrolled templates are stored plaintext; set a recovery passphrase to encrypt and back up the template key.",
+                    Style::new().fg(theme.warn),
+                )));
+            }
+            Some(r) if !r.encrypted && r.tpm_present && enrolled == Some(false) => {
+                lines.push(Line::raw(""));
+                lines.push(Line::from(Span::styled(
+                    "  No enrollment yet; enroll a face on Faces to encrypt templates with the TPM before setting a recovery passphrase.",
+                    theme.muted_style(),
                 )));
             }
             Some(_) | None => {}

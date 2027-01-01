@@ -1458,6 +1458,9 @@ impl App {
                 Some(r) if r.encrypted && !r.key_present => CardTone::Err,
                 Some(r) if r.recovery_set && r.encrypted => CardTone::Ok,
                 Some(r) if r.recovery_set => CardTone::Warn,
+                Some(r) if !r.encrypted && r.tpm_present && self.enrolled_known() == Some(true) => {
+                    CardTone::Warn
+                }
                 _ => CardTone::Neutral,
             },
             _ => match ok {
@@ -1597,6 +1600,15 @@ impl App {
                         "✕ Template key missing",
                         Style::new().fg(theme.err),
                     )),
+                    Some(_) if self.enrolled_known() == Some(false) => {
+                        Line::from(Span::styled("○ No enrollment yet", theme.muted_style()))
+                    }
+                    Some(r) if r.tpm_present && self.enrolled_known() == Some(true) => Line::from(
+                        Span::styled("⚠ Plaintext at rest", Style::new().fg(theme.warn)),
+                    ),
+                    Some(r) if r.tpm_present && self.enrolled_known().is_none() => {
+                        Line::from(Span::styled("◐ Enrollment unknown", theme.muted_style()))
+                    }
                     Some(_) => Line::from(Span::styled("○ Plaintext at rest", theme.muted_style())),
                     None => Line::from(Span::styled(
                         "◐ Status pending",

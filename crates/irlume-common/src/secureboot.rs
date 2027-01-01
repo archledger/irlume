@@ -103,16 +103,6 @@ fn secure_boot_present_in(efivars: &Path) -> bool {
     read_efivar_u8_in(efivars, SECUREBOOT_VAR).is_some()
 }
 
-/// Best-effort active boot loader / stub name.
-pub fn loader_identity() -> Option<String> {
-    loader_identity_in(Path::new(EFIVARS))
-}
-
-fn loader_identity_in(efivars: &Path) -> Option<String> {
-    read_efivar_utf16_in(efivars, STUB_INFO_VAR)
-        .or_else(|| read_efivar_utf16_in(efivars, LOADER_INFO_VAR))
-}
-
 /// The image-security database of allowed signers (`db`).
 const DB_VAR: &str = "db-d719b2cb-3d3a-4596-a3bc-dad00e67656f";
 /// The Key Exchange Key database, whose keys sign `db` and `dbx` updates.
@@ -481,23 +471,6 @@ fn read_efivar_bytes_in(efivars: &Path, name: &str) -> Option<Vec<u8>> {
 
 fn read_efivar_u8_in(efivars: &Path, name: &str) -> Option<u8> {
     read_efivar_bytes_in(efivars, name).and_then(|b| b.first().copied())
-}
-
-fn read_efivar_utf16_in(efivars: &Path, name: &str) -> Option<String> {
-    let data = read_efivar_bytes_in(efivars, name)?;
-    if data.len() < 2 {
-        return None;
-    }
-    // An odd trailing byte is not a UTF-16 unit: `as_chunks` leaves it in the
-    // remainder, which is dropped.
-    let u16s: Vec<u16> = data
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&unit| u16::from_le_bytes(unit))
-        .take_while(|&c| c != 0)
-        .collect();
-    String::from_utf16(&u16s).ok()
 }
 
 fn grub_artifacts_present() -> bool {
@@ -1057,51 +1030,6 @@ mod tests {
     }
 
     #[test]
-    fn loader_identity_decodes_utf16le_and_prefers_the_stub() {
-        let dir = scratch("loader");
-        let utf16 = |s: &str, nul_terminated: bool| -> Vec<u8> {
-            let mut v: Vec<u8> = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
-            if nul_terminated {
-                v.extend_from_slice(&[0, 0]);
-                // Trailing garbage after the terminator must be ignored.
-                v.extend_from_slice(&[0x41, 0x00]);
-            }
-            v
-        };
-        // LoaderInfo alone.
-        write_var(&dir, LOADER_INFO_VAR, &utf16("systemd-boot 257.6", true));
-        assert_eq!(
-            loader_identity_in(&dir).as_deref(),
-            Some("systemd-boot 257.6")
-        );
-        // StubInfo present too: the stub name wins (a UKI boot chains through
-        // systemd-boot, but the stub is what measured the kernel).
-        write_var(&dir, STUB_INFO_VAR, &utf16("systemd-stub 257.6", false));
-        assert_eq!(
-            loader_identity_in(&dir).as_deref(),
-            Some("systemd-stub 257.6")
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn loader_identity_rejects_undecodable_values() {
-        let dir = scratch("badloader");
-        // One byte of value after attrs: too short for a UTF-16 unit.
-        write_var(&dir, LOADER_INFO_VAR, &[0x41]);
-        assert_eq!(loader_identity_in(&dir), None);
-        // An unpaired UTF-16 surrogate (0xD800) cannot decode.
-        write_var(&dir, LOADER_INFO_VAR, &0xD800u16.to_le_bytes());
-        assert_eq!(loader_identity_in(&dir), None);
-        // Odd trailing byte: the reader drops it; the rest still decodes.
-        let mut odd: Vec<u8> = "ok".encode_utf16().flat_map(u16::to_le_bytes).collect();
-        odd.push(0x00);
-        write_var(&dir, STUB_INFO_VAR, &odd);
-        assert_eq!(loader_identity_in(&dir).as_deref(), Some("ok"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn boot_mode_detection_orders_stub_loader_grub_unknown() {
         let no_efi = scratch("noefi-root").join("missing");
         let efivars = scratch("bootmode");
@@ -1159,12 +1087,7 @@ mod tests {
             );
             assert!(!setup, "enforcing Secure Boot excludes setup mode");
         }
-        // detect_boot_mode + loader_identity must never panic; a decoded
-        // loader name is never the empty string (the first UTF-16 unit of a
-        // real StubInfo/LoaderInfo value is printable, not NUL).
+        // detect_boot_mode must never panic.
         let _ = detect_boot_mode();
-        if let Some(name) = loader_identity() {
-            assert!(!name.is_empty());
-        }
     }
 }

@@ -228,7 +228,7 @@ fn evict_fixture_at(handle: u32) {
     let mut ctx = open_context().expect("context");
     let persistent = PersistentTpmHandle::new(handle).expect("handle");
     let wanted = TpmHandle::Persistent(persistent);
-    if !tpm_handle_exists(&mut ctx, TPM2_HR_PERSISTENT, wanted).expect("handle probe") {
+    if !handle_present(&mut ctx, wanted).expect("handle probe") {
         return;
     }
     let Ok(object) = ctx.tr_from_tpm_public(wanted) else {
@@ -361,12 +361,20 @@ fn require_swtpm() {
 /// while it ran, beyond those it held already (#1320).
 fn most_contexts_open_during<T>(body: impl FnOnce() -> T) -> (T, usize) {
     let before = OPEN_CONTEXTS.with(|open| {
-        let (live, _) = open.get();
-        open.set((live, live));
+        let (live, _, total) = open.get();
+        open.set((live, live, total));
         live
     });
     let out = body();
     (out, OPEN_CONTEXTS.with(|open| open.get().1) - before)
+}
+
+/// `body`'s value, and the total number of TPM contexts opened on this thread
+/// while it ran.
+fn contexts_opened_during<T>(body: impl FnOnce() -> T) -> (T, usize) {
+    let before = OPEN_CONTEXTS.with(|open| open.get().2);
+    let out = body();
+    (out, OPEN_CONTEXTS.with(|open| open.get().2) - before)
 }
 
 /// Extends PCR 16, so a policy bound to its earlier value refuses.
@@ -486,7 +494,7 @@ impl RetirementCalls {
 /// proofs of the original key and its evictions in `calls`: a proof's
 /// derivation is transient, so the TPM keeps nothing of it to read back.
 struct Counted<'a> {
-    tpm: DaExemptKeyTpm,
+    tpm: DaExemptKeyTpm<'static>,
     calls: &'a RetirementCalls,
 }
 
@@ -522,6 +530,9 @@ impl storage_key::KeyTpm for Counted<'_> {
     fn evict(&mut self, handle: u32, name: &[u8]) -> Result<bool> {
         self.calls.evictions.set(self.calls.evictions.get() + 1);
         storage_key::KeyTpm::evict(&mut self.tpm, handle, name)
+    }
+    fn has_da_exempt_shape(&mut self, handle: u32, name: &[u8]) -> Result<bool> {
+        storage_key::KeyTpm::has_da_exempt_shape(&mut self.tpm, handle, name)
     }
     fn holds_da_exempt_key(&mut self, handle: u32, name: &[u8]) -> Result<bool> {
         storage_key::KeyTpm::holds_da_exempt_key(&mut self.tpm, handle, name)
@@ -1111,6 +1122,43 @@ impl PcrlockFixture {
             .unwrap(),
         )
         .unwrap();
+    }
+
+    /// Rewrite this fixture's existing NV index and prediction JSON for
+    /// arbitrary per-PCR predicted value lists (including > 8 branches).
+    pub(crate) fn reprovision_entries(&self, entries: &[(u32, Vec<[u8; 32]>)]) {
+        use tss_esapi::structures::MaxNvBuffer;
+        let json_entries: Vec<_> = entries
+            .iter()
+            .map(|(pcr, values)| {
+                let hexes: Vec<String> = values
+                    .iter()
+                    .map(|v| v.iter().map(|b| format!("{b:02x}")).collect())
+                    .collect();
+                serde_json::json!({"pcr": pcr, "values": hexes})
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "pcrBank": "sha256", "pcrValues": json_entries, "nvIndex": self.nv_index
+        }))
+        .unwrap();
+        let plock = parse_pcrlock_json(&bytes, "fixture").expect("parse fixture");
+        let super_pcr = build_super_pcr(&plock).expect("super pcr");
+
+        let mut ctx = open_context().unwrap();
+        let nv = nv_index_handle(&mut ctx, self.nv_index).unwrap();
+        let mut content = vec![0x00, 0x0b];
+        content.extend_from_slice(super_pcr.root.value());
+        ctx.execute_with_nullauth_session(|ctx| {
+            ctx.nv_write(
+                NvAuth::Owner,
+                nv,
+                MaxNvBuffer::try_from(content).unwrap(),
+                0,
+            )
+        })
+        .unwrap();
+        std::fs::write(self.dir.join("pcrlock.json"), bytes).unwrap();
     }
 }
 

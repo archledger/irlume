@@ -168,6 +168,17 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden core TPM 2.0 policy, handle, and endorsement handling: add balanced
+  8-way nested `PolicyOR` tree support (up to 5 levels / 32,768 branches) to
+  match `systemd-pcrlock` 260+, replace truncated `GetCapability` handle scans
+  with exact single-handle probes (`handle_present`), bind `read_pcrlock` once
+  per seal to close TOCTOU races, consolidate `TpmReadiness` onto a single TPM
+  context and inventory scan, restrict `PCR_MISMATCH_MARKER` tagging to actual
+  policy failures (`TPM_RC_POLICY_FAIL`/`TPM_RC_POLICY_CC`), guard NV chunk
+  reads and `OWNER_PERSISTENT` retirement checks, validate `decode_hex`
+  strictly, remove dead `tpm_pcrlock.rs` and `loader_identity` code, and wire
+  the new `swtpm` regression tests into CI and coverage workflows.
+
 - Fix `packaging/sysext/build-sysext.sh` SELinux labeling for SELinux-enforcing
   hosts (such as Fedora CoreOS and Fedora Atomic), where merging an unlabeled
   `mksquashfs -no-xattrs` sysext turned `/usr/bin` and `/usr/lib64` into

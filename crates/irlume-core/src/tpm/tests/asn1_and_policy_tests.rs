@@ -135,32 +135,162 @@ fn srk_identity_match_accepts_ours_rejects_foreign() {
     assert!(!is_irlume_srk(&sealed).unwrap());
 }
 
-/// #601: the quiet-existence probe's matching core must find the exact
-/// persistent or NV handle in a capability list and miss everything else,
-/// because the probe decides whether the expected-miss path runs at all.
 #[test]
-fn capability_list_has_matches_exact_persistent_and_nv_handles() {
-    let srk = TpmHandle::Persistent(PersistentTpmHandle::new(0x8101_0002).unwrap());
-    let nv = TpmHandle::NvIndex(NvIndexTpmHandle::new(0x0140_0001).unwrap());
-    let list = HandleList::try_from(vec![
-        TpmHandle::Persistent(PersistentTpmHandle::new(0x8100_0001).unwrap()),
-        srk,
+fn policy_or_tree_partition_and_depth_match_systemd_for_9_and_65_branches() {
+    // Systemd's balanced 8-way PolicyOR partitioning:
+    //   9  -> [5, 4] (depth 2)
+    //   65 -> [8, 8, 7, 7, 7, 7, 7, 7, 7] -> [5, 4] -> [2] (depth 3)
+    assert_eq!(policy_or_depth(1), 0);
+    assert_eq!(policy_or_depth(8), 1);
+    assert_eq!(policy_or_depth(9), 2);
+    assert_eq!(policy_or_depth(64), 2);
+    assert_eq!(policy_or_depth(65), 3);
+    assert_eq!(policy_or_depth(32_768), 5);
+    assert!(!policy_or_branches_supported(0));
+    assert!(policy_or_branches_supported(32_768));
+    assert!(!policy_or_branches_supported(32_769));
+
+    let nine: Vec<usize> = (0..9).collect();
+    let nine_sizes: Vec<usize> = (0..policy_or_n_groups(nine.len()))
+        .map(|g| policy_or_group_slice(&nine, g).len())
+        .collect();
+    assert_eq!(nine_sizes, vec![5, 4]);
+    for i in 0..9 {
+        let g = policy_or_group_of(9, i);
+        assert!(policy_or_group_slice(&nine, g).contains(&i));
+    }
+
+    let sixty_five: Vec<usize> = (0..65).collect();
+    let l1_sizes: Vec<usize> = (0..policy_or_n_groups(sixty_five.len()))
+        .map(|g| policy_or_group_slice(&sixty_five, g).len())
+        .collect();
+    assert_eq!(l1_sizes, vec![8, 8, 7, 7, 7, 7, 7, 7, 7]);
+    for i in 0..65 {
+        let g = policy_or_group_of(65, i);
+        assert!(policy_or_group_slice(&sixty_five, g).contains(&i));
+    }
+
+    let make_branches = |count: usize| -> Vec<Digest> {
+        (0..count)
+            .map(|i| {
+                let mut bytes = [0u8; 32];
+                bytes[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                Digest::try_from(bytes.to_vec()).unwrap()
+            })
+            .collect()
+    };
+
+    // 9 branches: PolicyOrTree root matches manual [5, 4] fold and software_replay.
+    let b9 = make_branches(9);
+    let tree9 = PolicyOrTree::build(b9.clone()).expect("9-branch tree");
+    assert_eq!(tree9.levels.len(), 3);
+    assert_eq!(tree9.levels[1].len(), 2);
+    let manual9 = policy_or_digest(&[
+        policy_or_digest(&b9[0..5]).unwrap(),
+        policy_or_digest(&b9[5..9]).unwrap(),
     ])
     .unwrap();
-    assert!(capability_list_has(list, srk));
-    let empty = HandleList::try_from(Vec::new()).unwrap();
-    assert!(
-        !capability_list_has(empty, srk),
-        "an empty TPM has no SRK: this is the first-use state"
+    assert_eq!(tree9.root().value(), manual9.value());
+    assert_eq!(
+        software_replay(&[PolicyStep::Or(b9)]).unwrap().value(),
+        manual9.value()
     );
-    let persistent_only = HandleList::try_from(vec![TpmHandle::Persistent(
-        PersistentTpmHandle::new(0x8100_0001).unwrap(),
-    )])
+
+    // 65 branches: 3 PolicyOR levels matching systemd's [8,8,7*7] -> [5,4] -> [2].
+    let b65 = make_branches(65);
+    let tree65 = PolicyOrTree::build(b65.clone()).expect("65-branch tree");
+    assert_eq!(tree65.levels.len(), 4);
+    assert_eq!(tree65.levels[1].len(), 9);
+    assert_eq!(tree65.levels[2].len(), 2);
+    assert_eq!(
+        software_replay(&[PolicyStep::Or(b65)]).unwrap().value(),
+        tree65.root().value()
+    );
+
+    // Beyond 5 levels (8^5 = 32,768) is refused.
+    assert!(PolicyOrTree::build(Vec::new()).is_err());
+    assert!(PolicyOrTree::build(make_branches(32_769)).is_err());
+}
+
+#[test]
+fn diagnose_pcrs_dispatches_by_policy_kind_without_false_drift() {
+    // Literal policy compares against the recorded seal-time snapshot.
+    assert_eq!(
+        diagnose_literal_pcrs(
+            &[pcr(7, 0xaa), pcr(16, 0xbb)],
+            &[pcr(7, 0xaa), pcr(16, 0xcc)]
+        ),
+        vec![16]
+    );
+    assert!(diagnose_literal_pcrs(&[pcr(7, 0xaa)], &[pcr(7, 0xaa)]).is_empty());
+
+    // PcrlockNv compares against pcrlock.json predictions, so moving to another
+    // predicted branch is healthy (no false drift) while an unpredicted value drifts.
+    let v0 = "aa".repeat(32);
+    let v1 = "bb".repeat(32);
+    let plock = parse_pcrlock_json(
+        format!(
+            r#"{{"pcrBank":"sha256","pcrValues":[{{"pcr":7,"values":["{v0}"]}},{{"pcr":16,"values":["{v0}","{v1}"]}}],"nvIndex":25280513}}"#
+        )
+        .as_bytes(),
+        "test",
+    )
     .unwrap();
     assert!(
-        !capability_list_has(persistent_only, nv),
-        "an NV handle never matches a persistent-handle list"
+        diagnose_pcrlock_pcrs(&plock, &[pcr(7, 0xaa), pcr(16, 0xbb)])
+            .unwrap()
+            .is_empty(),
+        "a live PCR matching a different predicted branch is healthy"
     );
+    assert_eq!(
+        diagnose_pcrlock_pcrs(&plock, &[pcr(7, 0xaa), pcr(16, 0xcc)]).unwrap(),
+        vec![16],
+        "an unpredicted PCR value must be reported as drifted"
+    );
+
+    // Authorized policy verifies against pcrsig signatures over the live policy digest.
+    let live = vec![pcr(7, 0xaa), pcr(11, 0xbb)];
+    let approved = literal_auth_policy(&live).unwrap();
+    let matching_sig = crate::pcrsig::PcrSignature {
+        pcrs: vec![7, 11],
+        pkfp: "deadbeef".into(),
+        pol: approved.value().to_vec(),
+        sig: vec![0x01],
+    };
+    assert!(
+        diagnose_authorized_pcrs(&[7, 11], &live, &[matching_sig])
+            .unwrap()
+            .is_empty(),
+        "a live PCR state with a matching signed policy has no drift"
+    );
+    assert_eq!(
+        diagnose_authorized_pcrs(&[7, 11], &live, &[]).unwrap(),
+        vec![7, 11],
+        "missing signature for live PCRs reports the bound PCRs as drifted"
+    );
+}
+
+#[test]
+fn only_policy_fail_and_value_trigger_pcr_mismatch_diagnosis() {
+    let code = |rc: u32| tss_esapi::Error::Tss2Error(rc.into());
+    // TPM2_RC_POLICY_FAIL (0x09d, plus session-numbered format-1 forms) and TPM2_RC_VALUE (0x084 / 0x1c4).
+    for policy_mismatch in [0x09d_u32, 0x99d, 0x084, 0x1c4] {
+        assert!(
+            is_policy_mismatch_rc(&code(policy_mismatch)),
+            "{policy_mismatch:#x} must trigger PCR mismatch diagnosis"
+        );
+    }
+    // Lockout (0x921), BadAuth (0x0a2), AuthFail (0x08e), NvLocked (0x148),
+    // NvUninitialized (0x14a), PcrChanged (0x128), transport / wrapper errors must not.
+    for non_mismatch in [0x921_u32, 0x0a2, 0x08e, 0x148, 0x14a, 0x128, 0x000a_000a] {
+        assert!(
+            !is_policy_mismatch_rc(&code(non_mismatch)),
+            "{non_mismatch:#x} must never be relabelled as PCR drift"
+        );
+    }
+    assert!(!is_policy_mismatch_rc(&tss_esapi::Error::WrapperError(
+        tss_esapi::WrapperErrorKind::WrongParamSize
+    )));
 }
 
 #[test]
@@ -197,8 +327,10 @@ fn hex32_rejects_malformed_without_panicking() {
     assert!(hex32("abc").is_err());
     // A multibyte char (even byte length) must error, not split a boundary.
     assert!(hex32("aé").is_err());
-    // Right length, non-hex digits.
+    // Right length, non-hex digits or leading '+' sign.
     assert!(hex32(&"zz".repeat(32)).is_err());
+    assert!(hex32(&format!("+1{}", "00".repeat(31))).is_err());
+    assert!(hex32(&format!("+a{}", "00".repeat(31))).is_err());
     // Valid hex but wrong byte count.
     assert!(hex32("aabb").is_err());
 }
@@ -1438,12 +1570,10 @@ fn tpm_only_irlumes_da_exempt_key_is_evicted() {
         "the fixture's handles {} are taken; it touches nothing it did not place",
         taken.join(", ")
     );
-    let shared =
+    let (shared, shared_public) =
         create_storage_key(&mut ctx, tcg_shared_rsa_srk_template()).expect("TCG storage key");
-    let (shared_public, _, _) = ctx.read_public(shared).expect("read the TCG key");
     persist_at(&mut ctx, shared, SHARED);
-    let ours = create_storage_key(&mut ctx, exempt.clone()).expect("irlume's key");
-    let (ours_public, _, _) = ctx.read_public(ours).expect("read irlume's key");
+    let (ours, ours_public) = create_storage_key(&mut ctx, exempt.clone()).expect("irlume's key");
     persist_at(&mut ctx, ours, OURS);
     let parent = create_srk(&mut ctx).expect("transient parent");
     let planted = ctx
@@ -1513,7 +1643,7 @@ fn tpm_uninstall_evicts_both_keys_through_the_transport_irlumed_names() {
         let original = create_srk(&mut ctx).expect("the original template's key");
         persist_at(&mut ctx, original, ORIGINAL);
         let template = da_exempt_srk_template().expect("template");
-        let da_exempt = create_storage_key(&mut ctx, template).expect("the DA-exempt key");
+        let (da_exempt, _) = create_storage_key(&mut ctx, template).expect("the DA-exempt key");
         persist_at(&mut ctx, da_exempt, DA_EXEMPT);
     }
     persist_child_at(da_exempt_srk_template().expect("template"), SUPERSEDED);

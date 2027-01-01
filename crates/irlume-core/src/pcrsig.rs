@@ -94,6 +94,7 @@ pub fn signed_policy_available() -> bool {
 }
 
 /// Read the authorizing public key as PEM text.
+#[cfg(test)]
 #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
 pub fn load_pubkey_pem() -> Result<String> {
     let path = discover_pubkey_path()
@@ -149,29 +150,19 @@ pub fn find_for_policy<'a>(
 /// The PCR set covered by the discovered signatures (e.g. `[11]`). Used to seal
 /// against exactly the PCRs systemd signs, rather than guessing. Returns the
 /// first entry's `pcrs` for the requested bank; `None` if no signatures.
+#[cfg(test)]
 pub fn signed_pcrs(bank: &str) -> Option<Vec<u32>> {
     load_signatures(bank).ok()?.first().map(|s| s.pcrs.clone())
 }
 
 fn from_hex(s: &str) -> Result<Vec<u8>> {
-    // The byte-indexed slicing below (`&s[i..i + 2]`) is only safe on ASCII:
-    // a multibyte UTF-8 character would let `s.len()` pass the even-length
-    // check yet make the slice split a char boundary and panic. Hex digits are
-    // ASCII by definition, so reject anything else first. A tampered `.pcrsig`
-    // that put a multibyte char in a hex field used to crash the daemon here.
-    if !s.is_ascii() {
-        return Err(Error::Protocol("non-hex characters in hex string".into()));
-    }
-    if !s.len().is_multiple_of(2) {
-        return Err(Error::Protocol("odd-length hex string".into()));
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| {
-            u8::from_str_radix(&s[i..i + 2], 16)
-                .map_err(|e| Error::Protocol(format!("bad hex: {e}")))
-        })
-        .collect()
+    irlume_common::decode_hex(s).ok_or_else(|| {
+        if s.len() % 2 != 0 {
+            Error::Protocol("odd-length hex string".into())
+        } else {
+            Error::Protocol("bad hex in PCR signature".into())
+        }
+    })
 }
 
 #[cfg(test)]
@@ -213,6 +204,8 @@ mod tests {
     fn rejects_bad_hex() {
         let bad = r#"{"sha256":[{"pcrs":[11],"pkfp":"a","pol":"xyz","sig":"AA=="}]}"#;
         assert!(parse_signatures(bad, "sha256").is_err());
+        let plus = r#"{"sha256":[{"pcrs":[11],"pkfp":"a","pol":"+1","sig":"AA=="}]}"#;
+        assert!(parse_signatures(plus, "sha256").is_err());
     }
 
     #[test]

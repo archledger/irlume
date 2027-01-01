@@ -7985,18 +7985,14 @@ fn tpm_readiness_report() -> Response {
         };
     }
     let text = |e: irlume_common::Error| e.to_string();
-    // The original key is checked once, with the derivation a weak one needs,
-    // and the per-key report reuses that check, so the request stays within
-    // its client's budget on a slow TPM.
-    let storage_key = irlume_core::tpm::storage_key_check().map_err(text);
+    let snapshot = irlume_core::tpm::readiness_snapshot();
     Response::TpmReadiness {
-        identity: irlume_core::tpm::tpm_identity().map_err(text),
-        pcr_bank: irlume_core::tpm::pcr_bank_readiness().map_err(text),
-        storage_keys: irlume_core::storage_key::storage_keys(storage_key.clone().ok())
-            .map_err(text),
-        storage_key,
-        lockout: irlume_core::tpm::lockout_state().map_err(text),
-        da_exempt_key: irlume_core::storage_key::report().map_err(text),
+        identity: snapshot.identity.map_err(text),
+        pcr_bank: snapshot.pcr_bank.map_err(text),
+        storage_key: snapshot.storage_key.map_err(text),
+        lockout: snapshot.lockout.map_err(text),
+        da_exempt_key: snapshot.da_exempt_key.map_err(text),
+        storage_keys: snapshot.storage_keys.map_err(text),
     }
 }
 

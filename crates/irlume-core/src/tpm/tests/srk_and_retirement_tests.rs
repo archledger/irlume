@@ -1168,9 +1168,7 @@ fn tpm_a_failed_proof_is_recorded_and_tried_again_in_a_later_boot() {
 #[ignore = "needs swtpm; CI runs it by name on swtpm, and scripts/with-swtpm.sh \
             runs it anywhere"]
 fn tpm_a_retirement_attempt_left_recorded_before_its_proof_is_retried_in_a_later_boot() {
-    use crate::storage_key::{
-        ensure_at_start_reporting, settle_in, unhex, Census, Outcome, Retirement,
-    };
+    use crate::storage_key::{ensure_at_start_reporting, settle_in, Census, Outcome, Retirement};
     const PREFERRED: u32 = 0x8101_0003;
     require_swtpm();
     let _env = crate::testenv::ENV_LOCK
@@ -1225,7 +1223,9 @@ fn tpm_a_retirement_attempt_left_recorded_before_its_proof_is_retried_in_a_later
         },
     );
     let left = record();
-    let recorded_name = left["original"]["name"].as_str().and_then(unhex);
+    let recorded_name = left["original"]["name"]
+        .as_str()
+        .and_then(irlume_common::decode_hex);
     let at_handle = name_at_handle(original);
     let calls_in_b = calls.get();
     // A restart in boot B, in irlumed's order: the start-up step, then

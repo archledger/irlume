@@ -121,6 +121,44 @@ impl Svc {
     }
 }
 
+/// Alternate vendor PAM path under `/usr/etc/pam.d/<name>` (openSUSE
+/// MicroOS/Aeon/Kalpa hermetic-`/usr` layout) for a `/usr/lib/pam.d/<name>`
+/// vendor path, preserving any leading fixture-root prefix.
+pub(super) fn vendor_fallback_path(primary: &str) -> Option<String> {
+    let primary_path = Path::new(primary);
+    let name = primary_path.file_name()?.to_str()?;
+    let parent = primary_path.parent()?;
+    if !parent.ends_with("usr/lib/pam.d") {
+        return None;
+    }
+    let usr_dir = parent.ancestors().nth(2)?;
+    Some(
+        usr_dir
+            .join("etc/pam.d")
+            .join(name)
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+/// Resolve the effective vendor PAM file in Linux-PAM / openSUSE search order:
+/// `/usr/lib/pam.d/<name>` first, falling back to `/usr/etc/pam.d/<name>` ONLY
+/// when the primary path reports `NotFound` (never masking an unreadable or
+/// dangling `/usr/lib/pam.d/<name>` entry).
+pub(super) fn resolve_vendor_path(primary: &str) -> String {
+    match std::fs::symlink_metadata(primary) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return primary.to_owned(),
+    }
+    if let Some(fallback) = vendor_fallback_path(primary) {
+        match std::fs::symlink_metadata(&fallback) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return fallback,
+        }
+    }
+    primary.to_owned()
+}
+
 const GREETERS: &[Svc] = &[
     Svc {
         etc: "/etc/pam.d/gdm-password",
@@ -1456,9 +1494,11 @@ fn write_refused_by_admin(error: &str) -> bool {
 
 /// The maintenance step for one surface: the line to log when it wrote.
 fn maintain_override(svc: &Svc, recipe: overrides::Recipe) -> Result<Option<String>, String> {
-    let (etc, Some(vendor_path)) = (Path::new(svc.etc), svc.vendor) else {
+    let (etc, Some(configured_vendor)) = (Path::new(svc.etc), svc.vendor) else {
         return Ok(None);
     };
+    let vendor_owned = resolve_vendor_path(configured_vendor);
+    let vendor_path = vendor_owned.as_str();
     // A symlink or a file with several names is refused by every write here;
     // skipping it keeps the unit from failing every half hour over a file
     // doctor already reports.
@@ -1531,8 +1571,13 @@ fn maintain_override(svc: &Svc, recipe: overrides::Recipe) -> Result<Option<Stri
     let vendor_moved = std::cell::Cell::new(false);
     let still = || -> Result<(), String> {
         #[cfg(test)]
-        change_vendor_for_test(Path::new(vendor_path));
-        if vendor_digest_now(vendor_path) == decided {
+        {
+            change_vendor_for_test(Path::new(vendor_path));
+            appear_primary_vendor_for_test(Path::new(configured_vendor));
+        }
+        if resolve_vendor_path(configured_vendor) == vendor_path
+            && vendor_digest_now(vendor_path) == decided
+        {
             check_remote()
         } else {
             vendor_moved.set(true);
@@ -1599,9 +1644,11 @@ fn marked_for_maintenance(
 /// decision [`maintain_override`] takes, so the offer and the repair agree.
 fn refresh_due_for(svc: &Svc, recipe: overrides::Recipe) -> bool {
     let etc = Path::new(svc.etc);
-    let Some(vendor_path) = svc.vendor else {
+    let Some(configured_vendor) = svc.vendor else {
         return false;
     };
+    let vendor_owned = resolve_vendor_path(configured_vendor);
+    let vendor_path = vendor_owned.as_str();
     if !file_is_created_override(etc) || inspect_target(etc).is_err() {
         return false;
     }
@@ -1705,12 +1752,13 @@ fn summarize_override_states(
 pub(crate) fn override_drift_summary() -> OverrideDriftSummary {
     let states = override_surfaces().into_iter().filter_map(|(svc, _)| {
         let etc_path = Path::new(svc.etc);
-        let vendor_path = svc.vendor?;
+        let configured_vendor = svc.vendor?;
+        let vendor_path = resolve_vendor_path(configured_vendor);
         let etc_read = read_optional(etc_path).map_err(|_| ());
         Some(classify_override_surface(
             etc_read.as_ref().map(|opt| opt.as_deref()).map_err(|_| ()),
             || inspect_target(etc_path).is_ok(),
-            || read_optional(Path::new(vendor_path)).map_err(|_| ()),
+            || read_optional(Path::new(&vendor_path)).map_err(|_| ()),
         ))
     });
     summarize_override_states(states)
@@ -1758,7 +1806,9 @@ pub(crate) fn override_reports() -> Vec<OverrideReport> {
         .into_iter()
         .filter_map(|(svc, recipe)| {
             let etc = Path::new(svc.etc);
-            let vendor_path = svc.vendor?;
+            let configured_vendor = svc.vendor?;
+            let vendor_owned = resolve_vendor_path(configured_vendor);
+            let vendor_path = vendor_owned.as_str();
             if !file_is_created_override(etc) {
                 return None;
             }
@@ -1857,7 +1907,7 @@ pub(crate) fn vendor_gone_in(surfaces: &[(&str, &str)], path: &Path) -> bool {
     surfaces
         .iter()
         .find(|(etc, _)| Path::new(etc) == path)
-        .is_some_and(|(_, vendor)| !vendor_usable(vendor))
+        .is_some_and(|(_, vendor)| !vendor_usable(&resolve_vendor_path(vendor)))
 }
 
 /// Whether PAM can use the vendor file at `vendor_path` as the service's
@@ -2127,7 +2177,8 @@ fn lockscreen_regressed(with_lock: bool) -> bool {
         return false;
     }
     let (svc, _) = lock_surface();
-    lock_regressed(Path::new(svc.etc), svc.vendor.map(Path::new))
+    let vendor_owned = svc.vendor.map(resolve_vendor_path);
+    lock_regressed(Path::new(svc.etc), vendor_owned.as_deref().map(Path::new))
 }
 
 /// Testable core of [`lockscreen_regressed`]: the /etc override was stripped in
@@ -2219,9 +2270,16 @@ fn wired_surface_regressed(with_login: bool, with_sudo: bool, with_polkit: bool)
     } else {
         Vec::new()
     };
+    let sudo_vendor = SUDO.vendor.map(resolve_vendor_path);
+    let polkit_vendor = POLKIT.vendor.map(resolve_vendor_path);
     surfaces_regressed(
-        with_sudo.then(|| (Path::new(SUDO.etc), SUDO.vendor.map(Path::new))),
-        with_polkit.then(|| (Path::new(POLKIT.etc), POLKIT.vendor.map(Path::new))),
+        with_sudo.then(|| (Path::new(SUDO.etc), sudo_vendor.as_deref().map(Path::new))),
+        with_polkit.then(|| {
+            (
+                Path::new(POLKIT.etc),
+                polkit_vendor.as_deref().map(Path::new),
+            )
+        }),
         &fp,
     )
 }
@@ -2327,8 +2385,10 @@ pub(crate) fn lock_screens_wired() -> bool {
 /// `vendor` only when `/etc` is genuinely `NotFound`.
 fn svc_has_module_fail_closed(s: &Svc) -> bool {
     path_has_module_fail_closed(Path::new(s.etc)).unwrap_or_else(|| {
-        s.vendor
-            .is_some_and(|v| path_has_module_fail_closed(Path::new(v)).unwrap_or(false))
+        s.vendor.is_some_and(|v| {
+            let resolved = resolve_vendor_path(v);
+            path_has_module_fail_closed(Path::new(&resolved)).unwrap_or(false)
+        })
     })
 }
 
@@ -2543,6 +2603,9 @@ pub(crate) fn wired_host_pam_paths_in(root: &Path) -> Vec<PathBuf> {
             file_queue.push_back((etc, false, 0));
         } else if let Some(vendor) = svc.vendor {
             file_queue.push_back((join_abs(vendor), false, 0));
+            if let Some(fallback) = vendor_fallback_path(vendor) {
+                file_queue.push_back((join_abs(&fallback), false, 0));
+            }
         }
     }
     for kde_fp in [
@@ -2869,7 +2932,7 @@ pub(crate) fn active_greeter_hands_tokens_over() -> bool {
     active_display_manager().is_some_and(|dm| {
         let (greeter, _) = dm_pam_services(&dm);
         let etc = format!("/etc/pam.d/{greeter}");
-        let vendor = format!("/usr/lib/pam.d/{greeter}");
+        let vendor = resolve_vendor_path(&format!("/usr/lib/pam.d/{greeter}"));
         let bytes = match read_pam_bytes_bounded(Path::new(&etc)) {
             Ok(Some(bytes)) => Some(bytes),
             Ok(None) => read_pam_bytes_bounded(Path::new(&vendor)).ok().flatten(),
@@ -5087,19 +5150,20 @@ fn wire_override(
             adjustable: false,
         });
     }
-    // Read once, and compared with the plan's digest when there is one, so the
-    // bytes decided on are the bytes the plan showed. An unreadable vendor file
-    // is an error, never "removed": treating it as gone would wire the override
-    // as the service's only configuration.
-    let vendor = match std::fs::read(vendor_path) {
-        Ok(bytes) => {
+    // Read once via `read_pam_bytes_bounded`, and compare with the plan's
+    // digest when there is one, so the bytes decided on are the bytes the plan
+    // showed. An unreadable vendor file (including a directory or dangling
+    // symlink) is an error, never "removed": treating it as gone would wire
+    // the override as the service's only configuration.
+    let vendor = match read_pam_bytes_bounded(Path::new(vendor_path)) {
+        Ok(Some(bytes)) => {
             let digest = crate::logintx::sha256_hex(&bytes);
             if opts.expect_vendor.as_ref().is_some_and(|e| *e != digest) {
                 return Err(drift_message_ref(s).into());
             }
             Some(String::from_utf8(bytes).map_err(|e| format!("read {vendor_path}: {e}"))?)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Ok(None) => {
             if opts
                 .expect_vendor
                 .as_ref()
@@ -5151,6 +5215,14 @@ fn wire_override(
             .as_deref()
             .map(|v| crate::logintx::sha256_hex(v.as_bytes()));
         let vendor_now = || vendor_digest_now(vendor_path);
+        // Re-check vendor search precedence too: if `/usr/lib/pam.d/<svc>`
+        // appears above `/usr/etc/pam.d/<svc>` mid-operation, the fallback copy
+        // we read is no longer the active vendor file even if its own bytes
+        // stayed unchanged.
+        let vendor_path_still_active = || {
+            s.vendor
+                .is_none_or(|configured| resolve_vendor_path(configured) == vendor_path)
+        };
         match &decision.write {
             overrides::Write::Nothing => {}
             overrides::Write::Replace(content) => {
@@ -5170,8 +5242,13 @@ fn wire_override(
                 // package may have removed. The file then goes back as it was.
                 let still = || -> Result<(), String> {
                     #[cfg(test)]
-                    change_vendor_for_test(Path::new(vendor_path));
-                    if vendor_now() == decided {
+                    {
+                        change_vendor_for_test(Path::new(vendor_path));
+                        if let Some(configured) = s.vendor {
+                            appear_primary_vendor_for_test(Path::new(configured));
+                        }
+                    }
+                    if vendor_path_still_active() && vendor_now() == decided {
                         Ok(())
                     } else {
                         Err(format!(
@@ -5195,9 +5272,14 @@ fn wire_override(
                 // override goes back if it is no longer the same.
                 let still = || -> Result<(), String> {
                     #[cfg(test)]
-                    remove_vendor_for_test(Path::new(vendor_path));
+                    {
+                        remove_vendor_for_test(Path::new(vendor_path));
+                        if let Some(configured) = s.vendor {
+                            appear_primary_vendor_for_test(Path::new(configured));
+                        }
+                    }
                     let now = vendor_now();
-                    if now.is_some() && now == decided {
+                    if vendor_path_still_active() && now.is_some() && now == decided {
                         Ok(())
                     } else {
                         Err(format!(
@@ -5321,8 +5403,9 @@ fn wire_service_with_ref(
         // line set from the current stack with irlume's lines stripped, so a
         // method switch (which changes which lines are wanted) actually takes
         // effect instead of being a silent no-op when any pam_irlume line exists.
-        if let (true, Some(vendor_path)) = (use_override, s.vendor) {
-            wire_override(s, vendor_path, true, opts, wire)
+        if let (true, Some(configured_vendor)) = (use_override, s.vendor) {
+            let vendor_path = resolve_vendor_path(configured_vendor);
+            wire_override(s, &vendor_path, true, opts, wire)
         } else {
             if !etc.exists() {
                 return out(
@@ -5471,8 +5554,9 @@ fn wire_service_with_ref(
         }
     } else {
         // disable / unwire
-        if let (true, Some(vendor_path)) = (use_override, s.vendor) {
-            wire_override(s, vendor_path, false, opts, wire)
+        if let (true, Some(configured_vendor)) = (use_override, s.vendor) {
+            let vendor_path = resolve_vendor_path(configured_vendor);
+            wire_override(s, &vendor_path, false, opts, wire)
         } else if etc.exists() {
             let bak = PathBuf::from(format!("{}{BACKUP}", s.etc));
             if let Some(bak_content) = read_checked_backup(&bak)? {
@@ -5722,21 +5806,26 @@ fn unwire_no_anchor(
 }
 
 /// Reads the stacks an include in the file at `path` names where libpam
-/// finds them for that file: under the root the file sits in, in `etc/pam.d`
-/// and then `usr/lib/pam.d`, the directories irlume reads a service from;
-/// for a file anywhere else, in the directory it is in. A name with a `/`
-/// in it, and a stack that is there but cannot be read, read as none.
+/// finds them for that file: under the root the file sits in, in `etc/pam.d`,
+/// `usr/lib/pam.d`, and `usr/etc/pam.d` (openSUSE hermetic-`/usr` fallback),
+/// the directories irlume reads a service from; for a file anywhere else, in
+/// the directory it is in. A name with a `/` in it, and a stack that is there
+/// but cannot be read, read as none.
 fn stack_reader(path: &str) -> StackReader {
     let dir = Path::new(path).parent().unwrap_or_else(|| Path::new("/"));
-    let root = if dir.ends_with("etc/pam.d") {
-        dir.ancestors().nth(2)
-    } else if dir.ends_with("usr/lib/pam.d") {
+    let root = if dir.ends_with("usr/lib/pam.d") || dir.ends_with("usr/etc/pam.d") {
         dir.ancestors().nth(3)
+    } else if dir.ends_with("etc/pam.d") {
+        dir.ancestors().nth(2)
     } else {
         None
     };
     let dirs = match root {
-        Some(root) => vec![root.join("etc/pam.d"), root.join("usr/lib/pam.d")],
+        Some(root) => vec![
+            root.join("etc/pam.d"),
+            root.join("usr/lib/pam.d"),
+            root.join("usr/etc/pam.d"),
+        ],
         None => vec![dir.to_path_buf()],
     };
     std::rc::Rc::new(move |name: &str| {
@@ -5744,9 +5833,9 @@ fn stack_reader(path: &str) -> StackReader {
             return None;
         }
         for dir in &dirs {
-            match std::fs::read_to_string(dir.join(name)) {
-                Ok(text) => return Some(text),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            match files::read_pam_bytes_follow_bounded(&dir.join(name)) {
+                Ok(Some(bytes)) => return String::from_utf8(bytes).ok(),
+                Ok(None) => {}
                 Err(_) => return None,
             }
         }

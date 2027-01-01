@@ -101,6 +101,109 @@ Once no retained GNOME keyring token depends on irlume, set \
 `/var/lib/irlume` and `/etc/irlume` manually if desired (docs/user/NIXOS.md). \
 Nothing was changed.";
 
+/// Return an upfront refusal message (BEFORE any PAM, TPM, or state mutation)
+/// when `irlume uninstall` cannot remove the package or binaries directly on
+/// this immutable / image-based install origin.
+fn immutable_uninstall_refusal(
+    origin: &InstallOrigin,
+    immutable: Option<irlume_common::platform::ImmutableKind>,
+) -> Option<String> {
+    use irlume_common::platform::ImmutableKind;
+    match (origin, immutable) {
+        (InstallOrigin::NixOs, _) | (_, Some(ImmutableKind::NixOs)) => {
+            Some(NIXOS_UNINSTALL_REFUSAL.to_owned())
+        }
+        (InstallOrigin::BootcImage(img), _) => {
+            let label = if img.is_empty() {
+                "the base OCI image".to_owned()
+            } else {
+                format!("`{img}`")
+            };
+            Some(format!(
+                "[uninstall] refusing: irlume is baked into {label} rather than layered via \
+                 rpm-ostree, so rpm-ostree cannot uninstall it directly.\n\
+                 [uninstall] disable PAM wiring first: sudo irlume login disable --apply\n\
+                 [uninstall] then remove irlume from your Containerfile (or rebase to an image \
+                 without irlume), run `sudo bootc upgrade`, and reboot. Remove leftover local \
+                 state under `/var/lib/irlume` and `/etc/irlume` manually if desired. Nothing was \
+                 changed."
+            ))
+        }
+        (InstallOrigin::SystemdSysext(path), _) => {
+            let where_at = if path.is_empty() {
+                "/var/lib/extensions/irlume*".to_owned()
+            } else {
+                path.clone()
+            };
+            let remove_target = if where_at.starts_with("/run/extensions/") {
+                format!(
+                    "`{where_at}` (and any persistent copy under `/var/lib/extensions/irlume*`)"
+                )
+            } else {
+                format!("`{where_at}`")
+            };
+            Some(format!(
+                "[uninstall] refusing: irlume is installed as a systemd-sysext extension \
+                 ({where_at}), so no package manager owns it.\n\
+                 [uninstall] disable PAM wiring first: sudo irlume login disable --apply\n\
+                 [uninstall] then remove {remove_target}, run \
+                 `sudo systemd-sysext refresh`, and clean `/var/lib/irlume` and `/etc/irlume` \
+                 manually if desired. Nothing was changed."
+            ))
+        }
+        (InstallOrigin::Source, Some(ImmutableKind::Ostree)) => Some(
+            "[uninstall] refusing: this ostree/bootc immutable host mounts /usr read-only, so \
+             source-built files cannot be removed directly.\n\
+             [uninstall] disable PAM wiring first: sudo irlume login disable --apply\n\
+             [uninstall] if irlume was layered via rpm-ostree, reboot or run \
+             `sudo rpm-ostree uninstall irlume`; if installed under `/usr/local` or via a \
+             systemd-sysext extension (`/run/extensions/irlume*` or `/var/lib/extensions/irlume*`), \
+             remove those files manually and run `sudo systemd-sysext refresh` if applicable. \
+             Nothing was changed."
+                .to_owned(),
+        ),
+        (InstallOrigin::Source, Some(ImmutableKind::TransactionalUpdate)) => Some(
+            "[uninstall] refusing: this openSUSE transactional-update host mounts /usr read-only \
+             on the live root, so source-built files cannot be removed directly.\n\
+             [uninstall] disable PAM wiring first: sudo irlume login disable --apply\n\
+             [uninstall] remove source-installed files inside a \
+             `sudo transactional-update shell` transaction and reboot (or remove any \
+             `/run/extensions/irlume*` or `/var/lib/extensions/irlume*` sysext image and run \
+             `sudo systemd-sysext refresh`). Nothing was changed."
+                .to_owned(),
+        ),
+        (InstallOrigin::Source, Some(ImmutableKind::SteamOs)) => Some(
+            "[uninstall] refusing: SteamOS uses an A/B immutable root filesystem, so direct file \
+             removal under /usr is not supported.\n\
+             [uninstall] disable PAM wiring first: sudo irlume login disable --apply\n\
+             [uninstall] remove any `/run/extensions/irlume*` or `/var/lib/extensions/irlume*` \
+             sysext image and run `sudo systemd-sysext refresh`, or remove manually placed files \
+             after `sudo steamos-readonly disable` (then re-enable with \
+             `sudo steamos-readonly enable`). Nothing was changed."
+                .to_owned(),
+        ),
+        (InstallOrigin::Source, Some(ImmutableKind::AbRoot)) => Some(
+            "[uninstall] refusing: Vanilla OS (ABRoot) uses an immutable root filesystem, so \
+             direct file removal under /usr is not supported.\n\
+             [uninstall] disable PAM wiring first: sudo irlume login disable --apply\n\
+             [uninstall] remove any `/run/extensions/irlume*` or `/var/lib/extensions/irlume*` \
+             sysext image (`sudo systemd-sysext refresh`) or remove files inside an \
+             `abroot shell` transaction and reboot. Nothing was changed."
+                .to_owned(),
+        ),
+        (InstallOrigin::Source, Some(ImmutableKind::ReadOnlyUsr)) => Some(
+            "[uninstall] refusing: /usr is mounted read-only on this immutable host, so direct \
+             file removal under /usr would fail with EROFS.\n\
+             [uninstall] disable PAM wiring first: sudo irlume login disable --apply\n\
+             [uninstall] remove any `/run/extensions/irlume*` or `/var/lib/extensions/irlume*` \
+             extension (`sudo systemd-sysext refresh`) or remove irlume through your \
+             distribution's image/update mechanism. Nothing was changed."
+                .to_owned(),
+        ),
+        _ => None,
+    }
+}
+
 /// Validate arguments and host platform before any root check, confirmation,
 /// or state mutation. Extracted so tests can inject `is_nixos` directly and
 /// verify zero teardown mutations.
@@ -206,6 +309,12 @@ fn run_supported(assume_yes: bool, keep_data: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Some(refusal) =
+        immutable_uninstall_refusal(&origin, crate::immutable::host_immutable_kind())
+    {
+        eprintln!("{refusal}");
+        return ExitCode::FAILURE;
+    }
 
     println!("irlume uninstall will:");
     println!("  1. remove irlume from every PAM stack (greeters, sudo, lock screen)");
@@ -314,12 +423,13 @@ fn run_supported(assume_yes: bool, keep_data: bool) -> ExitCode {
     println!();
     // Read once, so the removal and its manual fallback name the same packages.
     let arch_packages = arch_packages_for(&origin);
+    let ostree_plan = ostree_uninstall_plan_for(&origin);
     // Clean the leftovers a package `remove` doesn't (recognized irlume
     // drop-ins, empty dirs, repo) ONLY after confirmed package/source removal;
     // on removal failure, preserve installed runtime files and channel config.
     let removed = remove_and_clean_with(
         Ok(&origin),
-        |o| remove_irlume(o, &arch_packages, keep_data),
+        |o| remove_irlume(o, &arch_packages, &ostree_plan, keep_data),
         |o| clean_residuals(o, keep_data),
     );
     // Name the one deliberate leave-behind the audit found (F6): the polkit
@@ -420,11 +530,26 @@ where
 fn remove_irlume(
     origin: &InstallOrigin,
     arch_packages: &[String],
+    ostree_plan: &crate::immutable::OstreeUninstallPlan,
     keep_data: bool,
 ) -> Result<String, String> {
     match origin {
         InstallOrigin::Copr | InstallOrigin::CoprNightly | InstallOrigin::LocalRpm(_) => {
             run_pkg(SystemCommand::Dnf, &["remove", "-y", "irlume"])
+        }
+        InstallOrigin::OstreeCopr
+        | InstallOrigin::OstreeCoprNightly
+        | InstallOrigin::OstreeLocalRpm(_) => {
+            remove_ostree_with(ostree_plan, |args| run_pkg(SystemCommand::RpmOstree, args))
+        }
+        InstallOrigin::TransactionalRpm => run_pkg(
+            SystemCommand::TransactionalUpdate,
+            &["--non-interactive", "pkg", "rm", "irlume"],
+        )
+        .map(|msg| format!("{msg} (reboot to activate the new snapshot: systemctl reboot)")),
+        InstallOrigin::BootcImage(_) | InstallOrigin::SystemdSysext(_) | InstallOrigin::NixOs => {
+            Err(immutable_uninstall_refusal(origin, None)
+                .unwrap_or_else(|| "cannot uninstall this immutable origin automatically".into()))
         }
         // purge, not remove, so any packaged conffiles go too (nothing left).
         InstallOrigin::Ppa | InstallOrigin::PpaNightly | InstallOrigin::LocalDeb => {
@@ -442,6 +567,65 @@ fn remove_irlume(
         }
         InstallOrigin::Source => remove_source_files(keep_data),
     }
+}
+
+fn remove_ostree_with(
+    plan: &crate::immutable::OstreeUninstallPlan,
+    mut run_ostree: impl FnMut(&[&str]) -> Result<String, String>,
+) -> Result<String, String> {
+    match plan {
+        crate::immutable::OstreeUninstallPlan::AlreadyStaged => Ok(
+            "rpm-ostree package removal already staged (reboot to complete removal: systemctl reboot)"
+                .to_owned(),
+        ),
+        crate::immutable::OstreeUninstallPlan::Uninstall(pkgs) => {
+            let args = ostree_remove_args(pkgs);
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            run_ostree(&arg_refs)
+                .map(|msg| format!("{msg} (reboot to complete removal: systemctl reboot)"))
+        }
+        crate::immutable::OstreeUninstallPlan::Fallback => {
+            let args = ostree_remove_args(&[]);
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            run_ostree(&arg_refs)
+                .map(|msg| format!("{msg} (reboot to complete removal: systemctl reboot)"))
+        }
+    }
+}
+
+/// Plan `rpm-ostree uninstall` against the active target deployment (pending
+/// when staged, otherwise booted); returns `Fallback` for non-ostree origins
+/// or status query failures.
+fn ostree_uninstall_plan_for(origin: &InstallOrigin) -> crate::immutable::OstreeUninstallPlan {
+    match origin {
+        InstallOrigin::OstreeCopr
+        | InstallOrigin::OstreeCoprNightly
+        | InstallOrigin::OstreeLocalRpm(_) => {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            crate::immutable::query_ostree_status_until(deadline)
+                .map(|s| s.uninstall_plan())
+                .unwrap_or(crate::immutable::OstreeUninstallPlan::Fallback)
+        }
+        _ => crate::immutable::OstreeUninstallPlan::Fallback,
+    }
+}
+
+/// The `rpm-ostree` removal arguments for layered `irlume*` packages, pure so
+/// tests pin multi-package uninstall (`irlume`, `irlume-kcm`,
+/// `irlume-selinux`), exclusion of `irlume-bitwarden-polkit` (audit F6), and
+/// fallback to `irlume`.
+fn ostree_remove_args(packages: &[String]) -> Vec<String> {
+    let mut args = vec!["uninstall".to_owned()];
+    let filtered: Vec<&String> = packages
+        .iter()
+        .filter(|pkg| !crate::immutable::is_bitwarden_polkit_pkg(pkg))
+        .collect();
+    if filtered.is_empty() {
+        args.push("irlume".to_owned());
+    } else {
+        args.extend(filtered.into_iter().cloned());
+    }
+    args
 }
 
 /// The pacman packages an Arch origin removes, from
@@ -875,10 +1059,41 @@ fn remove_install_channel_with(
     Ok(())
 }
 
+/// Remove only the single-section Copr `.repo` file(s) matching the detected
+/// `rpm-ostree` Copr channel under `yum_repos_dir`. Never touches the opposite
+/// channel when both Copr repos are configured (ADR-0037), and leaves both
+/// untouched for `OstreeLocalRpm` (including ambiguous dual-repo detection).
+fn remove_ostree_copr_channel_in(
+    yum_repos_dir: &Path,
+    origin: &InstallOrigin,
+) -> Result<(), String> {
+    match origin {
+        InstallOrigin::OstreeCopr => crate::immutable::remove_copr_repo_files_in(
+            yum_repos_dir,
+            crate::immutable::CoprChannel::Stable,
+        )
+        .map(|_| ()),
+        InstallOrigin::OstreeCoprNightly => crate::immutable::remove_copr_repo_files_in(
+            yum_repos_dir,
+            crate::immutable::CoprChannel::Nightly,
+        )
+        .map(|_| ()),
+        _ => Ok(()),
+    }
+}
+
 /// [`remove_install_channel_with`] for the real machine: what apt lists, and
 /// the `.sources` files that mix our PPA with a repository that is not ours,
 /// which no automatic removal may touch.
 fn remove_install_channel(origin: &InstallOrigin) -> Result<(), String> {
+    if matches!(
+        origin,
+        InstallOrigin::OstreeCopr
+            | InstallOrigin::OstreeCoprNightly
+            | InstallOrigin::OstreeLocalRpm(_)
+    ) {
+        return remove_ostree_copr_channel_in(Path::new("/etc/yum.repos.d"), origin);
+    }
     let configured = crate::commands::configured_ppa_lanes();
     let mixed =
         crate::commands::ppa_sources_mixing_foreign_uris_in(std::path::Path::new("/etc/apt"));
@@ -3624,6 +3839,42 @@ pub fn removal_hint(origin: &InstallOrigin, arch_packages: &[String]) -> String 
     match origin {
         InstallOrigin::Copr | InstallOrigin::CoprNightly | InstallOrigin::LocalRpm(_) => {
             "sudo dnf remove irlume".into()
+        }
+        InstallOrigin::OstreeCopr
+        | InstallOrigin::OstreeCoprNightly
+        | InstallOrigin::OstreeLocalRpm(_) => {
+            "sudo rpm-ostree uninstall irlume && sudo systemctl reboot".into()
+        }
+        InstallOrigin::BootcImage(_) => {
+            "bootc image: remove irlume from your Containerfile, run sudo bootc upgrade, and reboot"
+                .into()
+        }
+        InstallOrigin::TransactionalRpm => {
+            "sudo transactional-update --non-interactive pkg rm irlume && sudo systemctl reboot"
+                .into()
+        }
+        InstallOrigin::SystemdSysext(path) => {
+            let safe_path = !path.is_empty()
+                && (path.starts_with("/run/extensions/")
+                    || path.starts_with("/var/lib/extensions/"))
+                && !path.contains("..")
+                && path
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'));
+            let target = if safe_path {
+                path.as_str()
+            } else {
+                "/var/lib/extensions/irlume*"
+            };
+            let rm_flag = if target.ends_with(".raw") || target.contains('*') {
+                "-f"
+            } else {
+                "-rf"
+            };
+            format!("sudo rm {rm_flag} {target} && sudo systemd-sysext refresh")
+        }
+        InstallOrigin::NixOs => {
+            "NixOS: set services.irlume.enable = false and run sudo nixos-rebuild switch".into()
         }
         InstallOrigin::Ppa | InstallOrigin::PpaNightly | InstallOrigin::LocalDeb => {
             "sudo apt remove irlume".into()
@@ -7285,5 +7536,318 @@ mod tests {
         );
         assert_eq!(code, ExitCode::SUCCESS);
         assert_eq!(observed, Some((true, true)));
+    }
+
+    #[test]
+    fn immutable_uninstall_refusals_and_ostree_transactional_plans() {
+        use irlume_common::platform::ImmutableKind;
+
+        // 1. BootcImage refuses upfront with Containerfile guidance, never rpm-ostree uninstall.
+        let bootc_refusal = immutable_uninstall_refusal(
+            &InstallOrigin::BootcImage("ghcr.io/ublue-os/bluefin:stable".into()),
+            Some(ImmutableKind::Ostree),
+        )
+        .expect("BootcImage must refuse upfront");
+        assert!(bootc_refusal.contains("Containerfile"), "{bootc_refusal}");
+        assert!(
+            bootc_refusal.contains("sudo irlume login disable --apply"),
+            "{bootc_refusal}"
+        );
+        assert!(
+            bootc_refusal.contains("sudo bootc upgrade"),
+            "{bootc_refusal}"
+        );
+        assert!(
+            bootc_refusal.contains("Nothing was changed."),
+            "{bootc_refusal}"
+        );
+
+        // 2. SystemdSysext refuses upfront with detected path (both persistent
+        // /var/lib/extensions and runtime /run/extensions).
+        let sysext_refusal = immutable_uninstall_refusal(
+            &InstallOrigin::SystemdSysext("/var/lib/extensions/irlume.raw".into()),
+            Some(ImmutableKind::ReadOnlyUsr),
+        )
+        .expect("SystemdSysext must refuse upfront");
+        assert!(
+            sysext_refusal.contains("remove `/var/lib/extensions/irlume.raw`"),
+            "{sysext_refusal}"
+        );
+        assert!(
+            sysext_refusal.contains("sudo systemd-sysext refresh"),
+            "{sysext_refusal}"
+        );
+        assert!(
+            sysext_refusal.contains("sudo irlume login disable --apply"),
+            "{sysext_refusal}"
+        );
+        assert_eq!(
+            removal_hint(
+                &InstallOrigin::SystemdSysext("/var/lib/extensions/irlume.raw".into()),
+                &[]
+            ),
+            "sudo rm -f /var/lib/extensions/irlume.raw && sudo systemd-sysext refresh"
+        );
+
+        let run_sysext_refusal = immutable_uninstall_refusal(
+            &InstallOrigin::SystemdSysext("/run/extensions/irlume.raw".into()),
+            Some(ImmutableKind::ReadOnlyUsr),
+        )
+        .expect("runtime SystemdSysext must refuse upfront");
+        assert!(
+            run_sysext_refusal.contains("remove `/run/extensions/irlume.raw`"),
+            "{run_sysext_refusal}"
+        );
+        assert!(
+            run_sysext_refusal.contains("sudo systemd-sysext refresh"),
+            "{run_sysext_refusal}"
+        );
+        assert_eq!(
+            removal_hint(
+                &InstallOrigin::SystemdSysext("/run/extensions/irlume.raw".into()),
+                &[]
+            ),
+            "sudo rm -f /run/extensions/irlume.raw && sudo systemd-sysext refresh"
+        );
+        assert_eq!(
+            removal_hint(
+                &InstallOrigin::SystemdSysext("/run/extensions/irlume".into()),
+                &[]
+            ),
+            "sudo rm -rf /run/extensions/irlume && sudo systemd-sysext refresh"
+        );
+
+        // 3. Every immutable host with Source refuses cleanly before touching /usr.
+        for (kind, needle) in [
+            (ImmutableKind::Ostree, "ostree/bootc"),
+            (ImmutableKind::TransactionalUpdate, "transactional-update"),
+            (ImmutableKind::SteamOs, "steamos-readonly"),
+            (ImmutableKind::AbRoot, "abroot"),
+            (ImmutableKind::ReadOnlyUsr, "EROFS"),
+        ] {
+            let msg = immutable_uninstall_refusal(&InstallOrigin::Source, Some(kind))
+                .expect("read-only immutable Source must refuse");
+            assert!(msg.contains(needle), "{kind:?}: {msg}");
+            assert!(
+                msg.contains("sudo irlume login disable --apply"),
+                "{kind:?}: {msg}"
+            );
+            assert!(msg.contains("Nothing was changed."), "{kind:?}: {msg}");
+        }
+
+        // 4. Layered rpm-ostree and transactional-update origins proceed (no refusal).
+        for origin in [
+            InstallOrigin::OstreeCopr,
+            InstallOrigin::OstreeCoprNightly,
+            InstallOrigin::OstreeLocalRpm("irlume-0.22.0-1.fc44.x86_64".into()),
+        ] {
+            assert_eq!(
+                immutable_uninstall_refusal(&origin, Some(ImmutableKind::Ostree)),
+                None
+            );
+            // Must never route through `dnf copr remove`.
+            assert_eq!(install_channel_command(&origin), None);
+            assert!(removal_hint(&origin, &[]).contains("rpm-ostree uninstall"));
+        }
+        assert_eq!(
+            immutable_uninstall_refusal(
+                &InstallOrigin::TransactionalRpm,
+                Some(ImmutableKind::TransactionalUpdate)
+            ),
+            None
+        );
+        assert_eq!(
+            install_channel_command(&InstallOrigin::TransactionalRpm),
+            None
+        );
+        assert!(removal_hint(&InstallOrigin::TransactionalRpm, &[])
+            .contains("transactional-update --non-interactive pkg rm irlume"));
+
+        // 5. Layered rpm-ostree uninstall args include layered irlume* packages
+        // (including arch-qualified requested package names like `irlume.x86_64`)
+        // while excluding `irlume-bitwarden-polkit` (audit F6).
+        assert_eq!(
+            ostree_remove_args(&[
+                "irlume.x86_64".into(),
+                "irlume-kcm.x86_64".into(),
+                "irlume-selinux".into(),
+                "irlume-bitwarden-polkit".into(),
+                "irlume-bitwarden-polkit-0.22.0-1.fc44.noarch".into(),
+            ]),
+            vec![
+                "uninstall",
+                "irlume.x86_64",
+                "irlume-kcm.x86_64",
+                "irlume-selinux",
+            ]
+        );
+        assert_eq!(ostree_remove_args(&[]), vec!["uninstall", "irlume"]);
+
+        // 5b. Pending deployment drives `rpm-ostree uninstall`:
+        // - pending-only subpackage addition includes `irlume-kcm`
+        // - staged local-RPM upgrade passes ONLY the pending NEVRA
+        // - staged subpackage removal omits the already-removed subpackage
+        // - already-staged full removal succeeds without invoking `rpm-ostree uninstall`.
+        let pending_add = crate::immutable::parse_rpm_ostree_status_json(
+            r#"{
+                "deployments": [
+                    {
+                        "booted": false,
+                        "staged": true,
+                        "checksum": "new1",
+                        "requested-packages": ["irlume", "irlume-kcm"],
+                        "packages": ["irlume", "irlume-kcm"]
+                    },
+                    {
+                        "booted": true,
+                        "staged": false,
+                        "checksum": "old0",
+                        "requested-packages": ["irlume"],
+                        "packages": ["irlume"]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let mut seen_args: Vec<String> = Vec::new();
+        remove_ostree_with(&pending_add.uninstall_plan(), |args| {
+            seen_args = args.iter().map(|s| (*s).to_owned()).collect();
+            Ok("staged removal".into())
+        })
+        .unwrap();
+        assert_eq!(seen_args, vec!["uninstall", "irlume", "irlume-kcm"]);
+
+        let pending_upgrade = crate::immutable::parse_rpm_ostree_status_json(
+            r#"{
+                "deployments": [
+                    {
+                        "booted": false,
+                        "staged": true,
+                        "checksum": "up2",
+                        "requested-local-packages": ["irlume-0.22.1-1.fc44.x86_64"],
+                        "packages": []
+                    },
+                    {
+                        "booted": true,
+                        "staged": false,
+                        "checksum": "up1",
+                        "requested-local-packages": ["irlume-0.22.0-1.fc44.x86_64"],
+                        "packages": []
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        remove_ostree_with(&pending_upgrade.uninstall_plan(), |args| {
+            seen_args = args.iter().map(|s| (*s).to_owned()).collect();
+            Ok("staged removal".into())
+        })
+        .unwrap();
+        assert_eq!(seen_args, vec!["uninstall", "irlume-0.22.1-1.fc44.x86_64"]);
+
+        let pending_subpkg_removed = crate::immutable::parse_rpm_ostree_status_json(
+            r#"{
+                "deployments": [
+                    {
+                        "booted": false,
+                        "staged": true,
+                        "checksum": "sub2",
+                        "requested-packages": ["irlume"],
+                        "packages": ["irlume"]
+                    },
+                    {
+                        "booted": true,
+                        "staged": false,
+                        "checksum": "sub1",
+                        "requested-packages": ["irlume", "irlume-kcm"],
+                        "packages": ["irlume", "irlume-kcm"]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        remove_ostree_with(&pending_subpkg_removed.uninstall_plan(), |args| {
+            seen_args = args.iter().map(|s| (*s).to_owned()).collect();
+            Ok("staged removal".into())
+        })
+        .unwrap();
+        assert_eq!(seen_args, vec!["uninstall", "irlume"]);
+
+        let already_staged_full_removal = crate::immutable::parse_rpm_ostree_status_json(
+            r#"{
+                "deployments": [
+                    {
+                        "booted": false,
+                        "staged": true,
+                        "checksum": "rm2",
+                        "requested-packages": [],
+                        "requested-local-packages": [],
+                        "packages": []
+                    },
+                    {
+                        "booted": true,
+                        "staged": false,
+                        "checksum": "rm1",
+                        "requested-packages": ["irlume"],
+                        "packages": ["irlume"]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let msg = remove_ostree_with(&already_staged_full_removal.uninstall_plan(), |args| {
+            panic!("already-staged removal must not invoke rpm-ostree: {args:?}")
+        })
+        .unwrap();
+        assert!(msg.contains("already staged"), "{msg}");
+        assert!(msg.contains("systemctl reboot"), "{msg}");
+
+        // 6. Dual Copr repo cleanup on ostree uninstall removes ONLY the
+        // detected channel, leaves both untouched on OstreeLocalRpm (ambiguous),
+        // and refuses combined multi-section files.
+        let (dir, _guard) = crate::testenv::scratch("ostree-dual-copr-uninstall");
+        let stable_repo = "\
+[copr:copr.fedorainfracloud.org:archledger:irlume]
+baseurl=https://download.copr.fedorainfracloud.org/results/archledger/irlume/fedora-$releasever-$basearch/
+enabled=1
+";
+        let nightly_repo = "\
+[copr:copr.fedorainfracloud.org:archledger:irlume-nightly]
+baseurl=https://download.copr.fedorainfracloud.org/results/archledger/irlume-nightly/fedora-$releasever-$basearch/
+enabled=1
+";
+        let stable_path = dir.join("_copr:copr.fedorainfracloud.org:archledger:irlume.repo");
+        let nightly_path =
+            dir.join("_copr:copr.fedorainfracloud.org:archledger:irlume-nightly.repo");
+
+        // OstreeLocalRpm (including ambiguous dual-repo fallback) leaves both files intact.
+        std::fs::write(&stable_path, stable_repo).unwrap();
+        std::fs::write(&nightly_path, nightly_repo).unwrap();
+        remove_ostree_copr_channel_in(
+            &dir,
+            &InstallOrigin::OstreeLocalRpm("irlume-0.22.0-1.custom.fc44.x86_64".into()),
+        )
+        .unwrap();
+        assert!(stable_path.exists());
+        assert!(nightly_path.exists());
+
+        // OstreeCoprNightly removes ONLY nightly, leaving stable untouched.
+        remove_ostree_copr_channel_in(&dir, &InstallOrigin::OstreeCoprNightly).unwrap();
+        assert!(stable_path.exists());
+        assert!(!nightly_path.exists());
+
+        // OstreeCopr removes ONLY stable, leaving nightly untouched.
+        std::fs::write(&nightly_path, nightly_repo).unwrap();
+        remove_ostree_copr_channel_in(&dir, &InstallOrigin::OstreeCopr).unwrap();
+        assert!(!stable_path.exists());
+        assert!(nightly_path.exists());
+
+        // Combined multi-section file containing both channels is refused and kept.
+        std::fs::remove_file(&nightly_path).unwrap();
+        let combined = dir.join("both-irlume.repo");
+        std::fs::write(&combined, format!("{stable_repo}\n{nightly_repo}")).unwrap();
+        assert!(remove_ostree_copr_channel_in(&dir, &InstallOrigin::OstreeCopr).is_err());
+        assert!(remove_ostree_copr_channel_in(&dir, &InstallOrigin::OstreeCoprNightly).is_err());
+        assert!(combined.exists());
     }
 }

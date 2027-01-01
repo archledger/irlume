@@ -641,15 +641,23 @@ impl ReportTokenKey {
 
 fn map_install_origin(origin: &crate::commands::InstallOrigin) -> InstallChannel {
     match origin {
-        crate::commands::InstallOrigin::Copr => InstallChannel::FedoraCopr,
-        crate::commands::InstallOrigin::CoprNightly => InstallChannel::FedoraCoprNightly,
-        crate::commands::InstallOrigin::LocalRpm(_) => InstallChannel::LocalRpm,
+        crate::commands::InstallOrigin::Copr | crate::commands::InstallOrigin::OstreeCopr => {
+            InstallChannel::FedoraCopr
+        }
+        crate::commands::InstallOrigin::CoprNightly
+        | crate::commands::InstallOrigin::OstreeCoprNightly => InstallChannel::FedoraCoprNightly,
+        crate::commands::InstallOrigin::LocalRpm(_)
+        | crate::commands::InstallOrigin::OstreeLocalRpm(_)
+        | crate::commands::InstallOrigin::BootcImage(_)
+        | crate::commands::InstallOrigin::TransactionalRpm => InstallChannel::LocalRpm,
         crate::commands::InstallOrigin::Ppa => InstallChannel::UbuntuPpa,
         crate::commands::InstallOrigin::PpaNightly => InstallChannel::UbuntuPpaNightly,
         crate::commands::InstallOrigin::LocalDeb => InstallChannel::LocalDeb,
         crate::commands::InstallOrigin::ArchPkg => InstallChannel::ArchPackage,
         crate::commands::InstallOrigin::ArchGit => InstallChannel::ArchGit,
-        crate::commands::InstallOrigin::Source => InstallChannel::Source,
+        crate::commands::InstallOrigin::Source
+        | crate::commands::InstallOrigin::SystemdSysext(_)
+        | crate::commands::InstallOrigin::NixOs => InstallChannel::Source,
     }
 }
 
@@ -7027,5 +7035,45 @@ ActiveState=inac";
             partial2.display()
         );
         assert_eq!(std::fs::read(&target2).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn immutable_install_origins_map_onto_contract_1_install_channels() {
+        use crate::commands::InstallOrigin;
+
+        assert_eq!(
+            install_channel_name(map_install_origin(&InstallOrigin::OstreeCopr)),
+            "fedora_copr"
+        );
+        assert_eq!(
+            install_channel_name(map_install_origin(&InstallOrigin::OstreeCoprNightly)),
+            "fedora_copr_nightly"
+        );
+        assert_eq!(
+            install_channel_name(map_install_origin(&InstallOrigin::OstreeLocalRpm(
+                "irlume-0.22.0-1.fc44.x86_64".into()
+            ))),
+            "local_rpm"
+        );
+        assert_eq!(
+            install_channel_name(map_install_origin(&InstallOrigin::BootcImage(
+                "ghcr.io/ublue-os/bluefin:stable".into()
+            ))),
+            "local_rpm"
+        );
+        assert_eq!(
+            install_channel_name(map_install_origin(&InstallOrigin::TransactionalRpm)),
+            "local_rpm"
+        );
+        assert_eq!(
+            install_channel_name(map_install_origin(&InstallOrigin::SystemdSysext(
+                "/run/extensions/irlume".into()
+            ))),
+            "source"
+        );
+        assert_eq!(
+            install_channel_name(map_install_origin(&InstallOrigin::NixOs)),
+            "source"
+        );
     }
 }

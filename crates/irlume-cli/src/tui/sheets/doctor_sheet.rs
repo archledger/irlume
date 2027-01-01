@@ -389,6 +389,11 @@ pub(in crate::tui) fn is_safe_cli_fix(candidate: &str) -> bool {
         "tpm2_dictionarylockout" => is_safe_tpm2_dictionarylockout_args(args),
         "mokutil" => is_safe_mokutil_fix_args(args),
         "dnf" => with_sudo && args == ["reinstall", "irlume"],
+        "rpm-ostree" => {
+            with_sudo && matches!(args, ["upgrade"] | ["install", "irlume-bitwarden-polkit"])
+        }
+        "bootc" => with_sudo && args == ["upgrade"],
+        "transactional-update" => with_sudo && args == ["pkg", "in", "--force", "irlume"],
         "apt" | "apt-get" => with_sudo && args == ["install", "--reinstall", "irlume"],
         "pacman" => with_sudo && args == ["-S", "irlume"],
         "aa-enforce" => {
@@ -609,6 +614,9 @@ fn default_fix_command(
 ) -> Option<String> {
     let lower_detail = detail.map(str::to_ascii_lowercase).unwrap_or_default();
     if lower_detail.contains("template key observation complete") {
+        return None;
+    }
+    if id == "install-origin" && lower_detail.contains("pending reboot") {
         return None;
     }
     match state {

@@ -74,10 +74,20 @@ pub enum SystemCommand {
     Gzip,
     /// Directory listing tool used to inspect SELinux labels (`ls -Z`).
     Ls,
+    /// OSTree / Fedora Atomic package layering tool.
+    RpmOstree,
+    /// Bootable container (`bootc`) image management tool.
+    Bootc,
+    /// openSUSE Atomic / MicroOS transactional root update tool.
+    TransactionalUpdate,
+    /// systemd system extension (`systemd-sysext`) image management tool.
+    SystemdSysext,
+    /// Vanilla OS A/B root transaction tool.
+    Abroot,
 }
 
 impl SystemCommand {
-    const ALL: [Self; 30] = [
+    const ALL: [Self; 35] = [
         Self::Loginctl,
         Self::GnomeShell,
         Self::Semodule,
@@ -108,6 +118,11 @@ impl SystemCommand {
         Self::Curl,
         Self::Gzip,
         Self::Ls,
+        Self::RpmOstree,
+        Self::Bootc,
+        Self::TransactionalUpdate,
+        Self::SystemdSysext,
+        Self::Abroot,
     ];
 
     /// The tool's file name, as a refusal names it.
@@ -144,6 +159,11 @@ impl SystemCommand {
             Self::Curl => "curl",
             Self::Gzip => "gzip",
             Self::Ls => "ls",
+            Self::RpmOstree => "rpm-ostree",
+            Self::Bootc => "bootc",
+            Self::TransactionalUpdate => "transactional-update",
+            Self::SystemdSysext => "systemd-sysext",
+            Self::Abroot => "abroot",
         }
     }
 
@@ -609,6 +629,166 @@ pub fn distro_family_from(os: &str) -> DistroFamily {
     }
 }
 
+/// Class of immutable or image-based Linux host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImmutableKind {
+    /// OSTree-based system (`/run/ostree-booted`: Fedora Atomic, Universal Blue, `bootc`).
+    Ostree,
+    /// NixOS (`ID=nixos`, declarative system profile and read-only `/nix/store`).
+    NixOs,
+    /// openSUSE Atomic / MicroOS / Aeon / Kalpa (`transactional-update`).
+    TransactionalUpdate,
+    /// SteamOS (`ID=steamos` or `steamos-readonly` A/B root).
+    SteamOs,
+    /// Vanilla OS (`ID=vanilla` or `abroot` A/B root).
+    AbRoot,
+    /// Generic host whose `/usr` filesystem is mounted read-only.
+    ReadOnlyUsr,
+}
+
+impl ImmutableKind {
+    /// Stable identifier string for diagnostics and logs.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ostree => "ostree",
+            Self::NixOs => "nixos",
+            Self::TransactionalUpdate => "transactional-update",
+            Self::SteamOs => "steamos",
+            Self::AbRoot => "abroot",
+            Self::ReadOnlyUsr => "read-only-usr",
+        }
+    }
+
+    /// Human-readable label for CLI guidance.
+    #[must_use]
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::Ostree => "ostree / bootc immutable Linux",
+            Self::NixOs => "NixOS",
+            Self::TransactionalUpdate => "openSUSE transactional-update (immutable)",
+            Self::SteamOs => "SteamOS (A/B immutable root)",
+            Self::AbRoot => "Vanilla OS (ABRoot immutable)",
+            Self::ReadOnlyUsr => "read-only /usr immutable Linux",
+        }
+    }
+}
+
+/// Whether the filesystem backing `path` is mounted read-only (`ST_RDONLY`).
+///
+/// Fails safe as `false` when `path` contains an interior NUL byte or when
+/// `statvfs(3)` fails (for example `ENOENT` or `EACCES`).
+#[must_use]
+pub fn path_is_read_only(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut buf = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+    loop {
+        // SAFETY: `c_path` is a valid NUL-terminated path and `buf` points to
+        // writable, properly aligned storage for a `libc::statvfs` struct.
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), buf.as_mut_ptr()) };
+        if rc == 0 {
+            break;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
+    // SAFETY: `statvfs` returned 0, so `buf` is fully initialized.
+    let stat = unsafe { buf.assume_init() };
+    (stat.f_flag & libc::ST_RDONLY) != 0
+}
+
+/// Extract the exact `ID` value from `os-release` text (last assignment wins,
+/// unbalanced quotes or empty values fail closed as `None`). Never inspects
+/// `ID_LIKE`.
+fn os_release_id(os_release: &str) -> Option<String> {
+    os_release.lines().rev().find_map(|line| {
+        let (name, raw) = line.trim().split_once('=')?;
+        if name != "ID" {
+            return None;
+        }
+        let val = raw.trim();
+        let unquoted = val
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .or_else(|| val.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+            .unwrap_or(val);
+        let quotes: &[char] = &['"', '\''];
+        if unquoted.is_empty() || unquoted.starts_with(quotes) || unquoted.ends_with(quotes) {
+            Some(None)
+        } else {
+            Some(Some(unquoted.to_ascii_lowercase()))
+        }
+    })?
+}
+
+/// Detect whether the running host is an immutable or image-based Linux
+/// distribution. Returns `None` on mutable systems.
+#[must_use]
+pub fn detect_immutable_host() -> Option<ImmutableKind> {
+    let os = std::fs::read_to_string("/etc/os-release")
+        .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"))
+        .unwrap_or_default();
+    detect_immutable_host_in(Path::new("/"), &os, path_is_read_only(Path::new("/usr")))
+}
+
+/// Pure, root-parameterized core of [`detect_immutable_host`] for deterministic
+/// fixture tests.
+///
+/// Detection priority avoids false positives on mutable hosts that merely have
+/// `bootc`, `transactional-update`, `abroot`, or `nix` binaries installed:
+/// 1. Exact `os-release` `ID=nixos` -> [`ImmutableKind::NixOs`]
+/// 2. `<root>/run/ostree-booted` exists -> [`ImmutableKind::Ostree`]
+/// 3. Exact `ID=steamos` or `<root>/usr/bin/steamos-readonly` exists -> [`ImmutableKind::SteamOs`]
+/// 4. Exact `ID` in `opensuse-microos`, `opensuse-aeon`, `opensuse-kalpa`,
+///    `aeon`, `kalpa`, or (`usr_readonly` with `transactional-update` under
+///    `usr/sbin` or `usr/bin`) -> [`ImmutableKind::TransactionalUpdate`]
+/// 5. Exact `ID=vanilla`, or (`usr_readonly` with `abroot` under `usr/bin` or
+///    `usr/sbin`) -> [`ImmutableKind::AbRoot`]
+/// 6. `usr_readonly` -> [`ImmutableKind::ReadOnlyUsr`]
+/// 7. Otherwise `None` (mutable host).
+#[must_use]
+pub fn detect_immutable_host_in(
+    root: &Path,
+    os_release: &str,
+    usr_readonly: bool,
+) -> Option<ImmutableKind> {
+    let id = os_release_id(os_release);
+    let id_str = id.as_deref();
+
+    if id_str == Some("nixos") {
+        return Some(ImmutableKind::NixOs);
+    }
+    if root.join("run/ostree-booted").exists() {
+        return Some(ImmutableKind::Ostree);
+    }
+    if id_str == Some("steamos") || root.join("usr/bin/steamos-readonly").exists() {
+        return Some(ImmutableKind::SteamOs);
+    }
+    if matches!(
+        id_str,
+        Some("opensuse-microos" | "opensuse-aeon" | "opensuse-kalpa" | "aeon" | "kalpa")
+    ) || (usr_readonly
+        && (root.join("usr/sbin/transactional-update").exists()
+            || root.join("usr/bin/transactional-update").exists()))
+    {
+        return Some(ImmutableKind::TransactionalUpdate);
+    }
+    if id_str == Some("vanilla")
+        || (usr_readonly
+            && (root.join("usr/bin/abroot").exists() || root.join("usr/sbin/abroot").exists()))
+    {
+        return Some(ImmutableKind::AbRoot);
+    }
+    if usr_readonly {
+        return Some(ImmutableKind::ReadOnlyUsr);
+    }
+    None
+}
+
 /// Best-effort "does this user already have a live local graphical session":
 /// the desktop a lock screen would unlock. The PAM module uses it to
 /// distinguish a COLD login (unlock the login keyring: let the auth stack
@@ -1012,7 +1192,7 @@ mod tests {
         }
         assert_eq!(
             SystemCommand::ALL.len(),
-            30,
+            35,
             "each fixed-location tool is listed once"
         );
     }
@@ -1415,5 +1595,197 @@ mod tests {
                 "uid_map {rejected:?} must fail closed"
             );
         }
+    }
+
+    #[test]
+    fn immutable_system_commands_match_basenames_and_trusted_prefixes() {
+        let expected = [
+            (SystemCommand::RpmOstree, "rpm-ostree"),
+            (SystemCommand::Bootc, "bootc"),
+            (SystemCommand::TransactionalUpdate, "transactional-update"),
+            (SystemCommand::SystemdSysext, "systemd-sysext"),
+            (SystemCommand::Abroot, "abroot"),
+        ];
+        let root =
+            std::env::temp_dir().join(format!("irlume-immutable-syscmds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (command, name) in expected {
+            assert_eq!(command.basename(), name);
+            assert!(SystemCommand::ALL.contains(&command), "{name}");
+            let packaged = root.join("usr/bin").join(name);
+            std::fs::create_dir_all(packaged.parent().unwrap()).unwrap();
+            std::fs::write(&packaged, b"fixture").unwrap();
+            std::fs::set_permissions(&packaged, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(command.path_in(&root), Some(packaged), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detect_immutable_host_has_no_false_positives_on_mutable_hosts() {
+        let root = std::env::temp_dir().join(format!("irlume-mutable-host-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // Mutable Fedora Workstation with bootc, rpm-ostree, transactional-update,
+        // and abroot binaries installed, but no /run/ostree-booted and rw /usr.
+        std::fs::create_dir_all(root.join("usr/bin")).unwrap();
+        std::fs::create_dir_all(root.join("usr/sbin")).unwrap();
+        std::fs::create_dir_all(root.join("run")).unwrap();
+        for rel in [
+            "usr/bin/bootc",
+            "usr/bin/rpm-ostree",
+            "usr/sbin/transactional-update",
+            "usr/bin/abroot",
+        ] {
+            std::fs::write(root.join(rel), b"bin").unwrap();
+        }
+
+        for os in [
+            "NAME=\"Fedora Linux\"\nID=fedora\nVARIANT_ID=workstation\n",
+            "NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian\n",
+            "NAME=\"Arch Linux\"\nID=arch\n",
+            "NAME=\"openSUSE Tumbleweed\"\nID=opensuse-tumbleweed\nID_LIKE=\"opensuse suse\"\n",
+            // ID_LIKE=nixos on a mutable Debian host must NEVER match NixOs.
+            "NAME=\"Debian\"\nID=debian\nID_LIKE=nixos\n",
+            // Commented or malformed ID=nixos must fail closed.
+            "# ID=nixos\nID=fedora\n",
+            "ID=nixos\nID=\"\n",
+            "VARIANT_ID=nixos\nID=fedora\n",
+        ] {
+            assert_eq!(
+                detect_immutable_host_in(&root, os, false),
+                None,
+                "mutable host must return None for os-release: {os:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detect_immutable_host_classifies_all_six_immutable_kinds() {
+        let base =
+            std::env::temp_dir().join(format!("irlume-immutable-kinds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let empty = base.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+
+        // 1. NixOS: exact ID=nixos (bare or quoted).
+        assert_eq!(
+            detect_immutable_host_in(&empty, "NAME=NixOS\nID=nixos\n", false),
+            Some(ImmutableKind::NixOs)
+        );
+        assert_eq!(
+            detect_immutable_host_in(&empty, "ID=\"nixos\"\n", false),
+            Some(ImmutableKind::NixOs)
+        );
+
+        // 2. OSTree / Fedora Atomic / Universal Blue / bootc.
+        let ostree = base.join("ostree");
+        std::fs::create_dir_all(ostree.join("run")).unwrap();
+        std::fs::write(ostree.join("run/ostree-booted"), b"").unwrap();
+        assert_eq!(
+            detect_immutable_host_in(
+                &ostree,
+                "NAME=\"Fedora Linux\"\nID=fedora\nVARIANT_ID=silverblue\n",
+                true
+            ),
+            Some(ImmutableKind::Ostree)
+        );
+        assert_eq!(
+            detect_immutable_host_in(
+                &ostree,
+                "NAME=\"Bazzite\"\nID=bazzite\nID_LIKE=fedora\n",
+                false
+            ),
+            Some(ImmutableKind::Ostree)
+        );
+
+        // 3. SteamOS by ID or by steamos-readonly binary.
+        assert_eq!(
+            detect_immutable_host_in(&empty, "NAME=\"SteamOS\"\nID=steamos\nID_LIKE=arch\n", true),
+            Some(ImmutableKind::SteamOs)
+        );
+        let steamos = base.join("steamos");
+        std::fs::create_dir_all(steamos.join("usr/bin")).unwrap();
+        std::fs::write(steamos.join("usr/bin/steamos-readonly"), b"").unwrap();
+        assert_eq!(
+            detect_immutable_host_in(&steamos, "ID=arch\n", false),
+            Some(ImmutableKind::SteamOs)
+        );
+
+        // 4. openSUSE Atomic (MicroOS / Aeon / Kalpa) by ID or ro /usr + transactional-update.
+        for id in [
+            "opensuse-microos",
+            "opensuse-aeon",
+            "opensuse-kalpa",
+            "aeon",
+            "kalpa",
+        ] {
+            assert_eq!(
+                detect_immutable_host_in(&empty, &format!("ID={id}\n"), false),
+                Some(ImmutableKind::TransactionalUpdate),
+                "ID={id}"
+            );
+        }
+        let tu = base.join("tu");
+        std::fs::create_dir_all(tu.join("usr/sbin")).unwrap();
+        std::fs::write(tu.join("usr/sbin/transactional-update"), b"").unwrap();
+        assert_eq!(
+            detect_immutable_host_in(&tu, "ID=opensuse-tumbleweed\n", false),
+            None
+        );
+        assert_eq!(
+            detect_immutable_host_in(&tu, "ID=opensuse-tumbleweed\n", true),
+            Some(ImmutableKind::TransactionalUpdate)
+        );
+
+        // 5. Vanilla OS / ABRoot by ID or ro /usr + abroot.
+        assert_eq!(
+            detect_immutable_host_in(&empty, "NAME=\"Vanilla OS\"\nID=vanilla\n", false),
+            Some(ImmutableKind::AbRoot)
+        );
+        let ab = base.join("abroot");
+        std::fs::create_dir_all(ab.join("usr/bin")).unwrap();
+        std::fs::write(ab.join("usr/bin/abroot"), b"").unwrap();
+        assert_eq!(detect_immutable_host_in(&ab, "ID=debian\n", false), None);
+        assert_eq!(
+            detect_immutable_host_in(&ab, "ID=debian\n", true),
+            Some(ImmutableKind::AbRoot)
+        );
+
+        // 6. Generic read-only /usr (e.g. GNOME OS, Endless OS).
+        assert_eq!(
+            detect_immutable_host_in(&empty, "NAME=\"GNOME OS\"\nID=gnomeos\n", true),
+            Some(ImmutableKind::ReadOnlyUsr)
+        );
+
+        // Labels and stable string tokens are non-empty and distinct.
+        let kinds = [
+            ImmutableKind::Ostree,
+            ImmutableKind::NixOs,
+            ImmutableKind::TransactionalUpdate,
+            ImmutableKind::SteamOs,
+            ImmutableKind::AbRoot,
+            ImmutableKind::ReadOnlyUsr,
+        ];
+        let mut tokens: Vec<&str> = kinds.iter().map(ImmutableKind::as_str).collect();
+        tokens.sort_unstable();
+        tokens.dedup();
+        assert_eq!(tokens.len(), kinds.len());
+        for k in kinds {
+            assert!(!k.label().is_empty(), "{k:?}");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn path_is_read_only_fails_safe_on_missing_or_nul_paths() {
+        assert!(!path_is_read_only(Path::new(
+            "/nonexistent-irlume-statvfs-path"
+        )));
+        assert!(!path_is_read_only(Path::new("bad\0path")));
+        // /tmp is writable on every test host.
+        assert!(!path_is_read_only(&std::env::temp_dir()));
     }
 }

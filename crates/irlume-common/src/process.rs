@@ -33,6 +33,27 @@ pub fn output_until(command: &mut Command, deadline: Instant) -> io::Result<Outp
         command,
         deadline,
         Arc::clone(BUDGET.get_or_init(Default::default)),
+        MAX_OUTPUT,
+    )
+}
+
+/// Like [`output_until`], but raises or lowers the combined stdout + stderr
+/// byte cap to `max_output` for structured JSON helpers whose valid output
+/// exceeds 64 KiB (such as OCI-based `rpm-ostree status --json`).
+///
+/// # Errors
+/// Returns the spawn, timeout, output-limit (`InvalidData`), and child-budget
+/// (`WouldBlock`) errors described by [`output_until`].
+pub fn output_until_with_limit(
+    command: &mut Command,
+    deadline: Instant,
+    max_output: usize,
+) -> io::Result<Output> {
+    output_with_budget(
+        command,
+        deadline,
+        Arc::clone(BUDGET.get_or_init(Default::default)),
+        max_output,
     )
 }
 
@@ -54,6 +75,7 @@ pub fn output_with_input_until(
         Arc::clone(BUDGET.get_or_init(Default::default)),
         None,
         None,
+        MAX_OUTPUT,
     )
 }
 
@@ -61,8 +83,9 @@ fn output_with_budget(
     command: &mut Command,
     deadline: Instant,
     budget: Arc<AtomicUsize>,
+    max_output: usize,
 ) -> io::Result<Output> {
-    output_with_budget_and_input(command, &[], deadline, budget, None, None)
+    output_with_budget_and_input(command, &[], deadline, budget, None, None, max_output)
 }
 
 /// Observe a short helper with an explicitly supplied stdin descriptor.
@@ -85,6 +108,7 @@ pub fn output_with_stdin_until(
         Arc::clone(BUDGET.get_or_init(Default::default)),
         Some(stdin),
         None,
+        MAX_OUTPUT,
     )
 }
 
@@ -107,6 +131,7 @@ pub fn output_with_stdin_until_or_cancel(
         Arc::clone(BUDGET.get_or_init(Default::default)),
         Some(stdin),
         Some(cancelled),
+        MAX_OUTPUT,
     )
 }
 
@@ -117,6 +142,7 @@ fn output_with_budget_and_input(
     budget: Arc<AtomicUsize>,
     supplied_stdin: Option<Stdio>,
     cancelled: Option<&dyn Fn() -> bool>,
+    max_output: usize,
 ) -> io::Result<Output> {
     if input.len() > MAX_INPUT {
         return Err(io::Error::new(
@@ -212,10 +238,10 @@ fn output_with_budget_and_input(
             }
         }
         if !out_eof {
-            progress |= collect(&mut stdout, &mut out, err.len(), &mut out_eof)?;
+            progress |= collect(&mut stdout, &mut out, err.len(), &mut out_eof, max_output)?;
         }
         if !err_eof {
-            progress |= collect(&mut stderr, &mut err, out.len(), &mut err_eof)?;
+            progress |= collect(&mut stderr, &mut err, out.len(), &mut err_eof, max_output)?;
         }
         if status.is_none() {
             status = child.try_wait()?;
@@ -268,6 +294,7 @@ fn collect(
     bytes: &mut Vec<u8>,
     other_len: usize,
     eof: &mut bool,
+    max_output: usize,
 ) -> io::Result<bool> {
     let mut chunk = [0u8; 4096];
     match pipe.read(&mut chunk) {
@@ -276,7 +303,7 @@ fn collect(
             Ok(false)
         }
         Ok(n) => {
-            if bytes.len() + other_len + n > MAX_OUTPUT {
+            if bytes.len().saturating_add(other_len).saturating_add(n) > max_output {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "helper output exceeded limit",
@@ -561,6 +588,7 @@ mod tests {
             &mut Command::new("/nonexistent/no-capacity"),
             Instant::now() + Duration::from_secs(1),
             Arc::clone(&budget),
+            MAX_OUTPUT,
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
@@ -574,6 +602,7 @@ mod tests {
             &mut Command::new("/bin/true"),
             Instant::now() + Duration::from_secs(2),
             Arc::clone(&budget),
+            MAX_OUTPUT,
         )
         .unwrap();
         assert_eq!(budget.load(Ordering::Acquire), 0);
@@ -581,6 +610,7 @@ mod tests {
             &mut Command::new("/nonexistent/helper"),
             Instant::now() + Duration::from_secs(2),
             Arc::clone(&budget),
+            MAX_OUTPUT,
         )
         .is_err());
         assert_eq!(budget.load(Ordering::Acquire), 0);
@@ -589,6 +619,7 @@ mod tests {
                 Command::new("/bin/sleep").arg("20"),
                 Instant::now() + Duration::from_millis(100),
                 Arc::clone(&budget),
+                MAX_OUTPUT,
             )
             .unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::TimedOut);
@@ -653,6 +684,27 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn output_until_with_limit_collects_large_json_and_enforces_custom_cap() {
+        // OCI-based `rpm-ostree status --json` routinely exceeds 100 KiB.
+        let large = output_until_with_limit(
+            Command::new("/bin/sh").args(["-c", "exec head -c 110000 /dev/zero"]),
+            Instant::now() + Duration::from_secs(2),
+            256 * 1024,
+        )
+        .expect("output within explicit limit must succeed");
+        assert!(large.status.success());
+        assert_eq!(large.stdout.len(), 110_000);
+
+        let over = output_until_with_limit(
+            Command::new("/bin/sh").args(["-c", "exec head -c 110000 /dev/zero"]),
+            Instant::now() + Duration::from_secs(2),
+            100_000,
+        )
+        .unwrap_err();
+        assert_eq!(over.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[test]

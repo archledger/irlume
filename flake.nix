@@ -664,7 +664,7 @@
           assert (lineIndexOf kdeUsshText "pam_ussh.so") != -1;
           assert (lineIndexOf kdeUsshText "pam_irlume.so unseal") != -1;
           assert (lineIndexOf kdeUsshText "pam_ussh.so") < (lineIndexOf kdeUsshText "pam_irlume.so unseal");
-          assert (lineIndexOf kdeUsshText "pam_irlume.so unseal") < (lineIndexOf kdeUsshText "pam_unix.so");
+          assert (lineIndexOf kdeUsshText "pam_irlume.so unseal") < (lineIndexOf kdeUsshText "pam_unix.so likeauth nullok");
           assert sysLockAndModules.config.security.pam.services.kde.rules.auth.irlume.order != 11000;
           assert (lineIndexOf swaylockSubText "pam_irlume.so unseal") != -1;
           assert (lineIndexOf swaylockSubText "pam_irlume.so unseal") + 1 == (lineIndexOf swaylockSubText "substack login");

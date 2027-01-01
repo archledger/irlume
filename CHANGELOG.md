@@ -193,7 +193,14 @@ All notable changes to irlume are documented here. This project adheres to
   `camera census`); make TUI V4L2 control inspection (`start_v4l2_inspect`) use
   the shared 120 s diagnostics budget with cancellation on invalidation and exit
   plus `printable()` error scrubbing; preserve the RGB-only lock-screen
-  sensor tier notice in passive TUI `DoctorSheet` on webcam-only hosts; reject
+  sensor tier notice in passive TUI `DoctorSheet` on webcam-only hosts; require
+  both `IRLUME_RGB_DEVICE` and `IRLUME_IR_DEVICE` before overriding daemon
+  camera selection in foreground `irlume doctor` and fall back to local
+  `select_pair` / `select_rgb` discovery when the daemon is unavailable, still
+  starting, or reports an empty cached `Health` selection (keeping passive TUI
+  doctor probe-free); check output directory writability upfront in
+  `irlume camera-tune --emit-record` and retain validated staged measurement
+  evidence on late publication failures; reject
   extra or unknown flags on `irlume camera census` and `irlume camera-mode` with
   exit code 2; and consolidate duplicate camera-detail and word-wrap helpers in
   `crates/irlume-cli/src/tui/views/devices.rs`.
@@ -254,10 +261,11 @@ All notable changes to irlume are documented here. This project adheres to
   match split camera pairs across two distinct `CameraCandidate` entries in TUI
   inventory checks (`observed_ir_pair`, `caps.ir_pair`, and
   `ConfiguredPairIdentity` hotplug confirmation invalidation when
-  `split_trust == Some(true)`); make `irlume doctor` prefer daemon `Health`
-  camera selection (including RGB-only and split pairs) unless explicit device
-  environment variables are set, falling back to `select_pair` and `select_rgb`
-  only when the daemon is unavailable; and mark inherited fds `>= 3`
+  `split_trust == Some(true)`); make foreground `irlume doctor` prefer daemon
+  `Health` camera selection (including RGB-only and split pairs) unless both
+  `IRLUME_RGB_DEVICE` and `IRLUME_IR_DEVICE` are set, falling back to
+  `select_pair` and `select_rgb` when the daemon is unavailable, still
+  starting, or reports an empty cached selection; and mark inherited fds `>= 3`
   close-on-exec in `pre_exec` for daemon helper spawns (`token_delivery`,
   `users`, `retry_recovery`).
 

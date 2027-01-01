@@ -308,3 +308,33 @@ fn buffered_input_cannot_hide_client_disconnect_from_reset() {
     let value: serde_json::Value = serde_json::from_slice(&std::fs::read(face).unwrap()).unwrap();
     assert_eq!(value["strikes"], 4);
 }
+
+#[test]
+fn reap_bounded_hands_unexited_child_to_shared_reaper_without_blocking() {
+    let child = Command::new("/bin/sleep")
+        .arg("20")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sleep");
+    let pid = child.id();
+    let started = Instant::now();
+    reap_bounded(child, Duration::from_millis(60));
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "reap_bounded must return promptly instead of waiting out an unexited child"
+    );
+    // Kill the handed-off child and confirm the shared background reaper reaps it.
+    // SAFETY: `pid` is the live direct child process spawned above.
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+    let proc_dir = Path::new("/proc").join(pid.to_string());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while proc_dir.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !proc_dir.exists(),
+        "shared background reaper must reap the handed-off child without leaking a zombie"
+    );
+}

@@ -80,17 +80,7 @@ struct Image {
 fn trusted_sibling() -> io::Result<Image> {
     let running = std::env::current_exe()?;
     let helper = running.parent().ok_or_else(invalid)?.join("irlume");
-    let resolved = helper.canonicalize()?;
-    for path in helper.ancestors().chain(resolved.ancestors()) {
-        let m = path.metadata()?;
-        if m.uid() != 0 || m.mode() & 0o022 != 0 {
-            return Err(invalid());
-        }
-    }
-    let m = resolved.metadata()?;
-    if !m.is_file() || m.mode() & 0o111 == 0 || m.mode() & 0o6000 != 0 {
-        return Err(invalid());
-    }
+    let (resolved, m) = crate::trusted_root_file(&helper, true).map_err(|_| invalid())?;
     Ok(Image {
         path: resolved,
         dev: m.dev(),

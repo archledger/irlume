@@ -490,6 +490,20 @@ impl SecretVerification {
         Ok(())
     }
 
+    /// Release only the pending reservation from this attempt without clearing
+    /// prior settled failures, when an operation aborts due to contention or a
+    /// transient backend error rather than a wrong secret.
+    pub(crate) fn release_reservation(&self) -> Result<(), SettlementStage> {
+        let dir = self.store.lock().map_err(|_| SettlementStage::Lock)?;
+        let mut a = self.read(&dir).map_err(|_| SettlementStage::Read)?;
+        if a.pending {
+            a.pending = false;
+            a.failures = a.failures.saturating_sub(1);
+            self.commit_settlement(&dir, &a)?;
+        }
+        Ok(())
+    }
+
     /// Clear failures for this scope after cryptographic verification succeeds.
     pub(crate) fn record_success(&self) -> Result<(), SettlementStage> {
         let dir = self.store.lock().map_err(|_| SettlementStage::Lock)?;

@@ -168,6 +168,19 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden daemon and auth TPM/keyring handling: verify login passwords with
+  heap-allocated `crypt_r` (`131,232`-byte `struct crypt_data`) and strict
+  `ERANGE` handling instead of non-reentrant `crypt`, preserve retry-throttle
+  strike counts when `SealPassword` aborts on token delivery contention or TPM
+  errors, enforce root-owned ancestry and executable checks on
+  `pam_kwallet_init` and `gnome-keyring-daemon`, bound `Storage::load_snapshot`
+  and `load_snapshot_read_only` lock waits and child termination/reaping with
+  PID-reuse-safe `try_wait` checks and overflow-safe deadlines, drop stale
+  `SecretDelivery::Socket` bindings and close `kwalletd6` D-Bus readiness
+  races, preserve TPM unseal error reasons in `AuthEngine` and add
+  `IRLUME_DISABLE_TPM` support for diagnostics, and gate `IRLUME_KEY_DIR`
+  overrides to `#[cfg(test)]` only.
+
 - Harden PAM keyring session delivery, OSTree `/home -> var/home` wallet
   detection, and unprivileged helper credential checks: block remote sessions
   in `pam_irlume` `open_session` unconditionally (never issuing

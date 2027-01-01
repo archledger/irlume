@@ -4,10 +4,9 @@
 //! Connection-bound password verification. Never occupies the camera worker.
 
 use std::io::{Read, Write};
-use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use super::{operation_authorization::Subject, pregate, retry_throttle::recovery::Recovery, Peer};
@@ -18,29 +17,12 @@ const SERVICE: &str = "/etc/pam.d/irlume-retry-reset";
 const UNAVAILABLE: &str = "password-only retry recovery is unavailable; use your password for normal login or ask an administrator";
 const REFUSED: &str = "password verification failed or was cancelled; retry state unchanged";
 const BUDGET: Duration = Duration::from_secs(12);
-
-fn trusted(path: &Path, executable: bool) -> bool {
-    // Both the configured path and resolved target must stay inside root-owned,
-    // non-writable ancestry (Nix and distribution libexec symlinks are allowed).
-    let Ok(resolved) = path.canonicalize() else {
-        return false;
-    };
-    for item in path.ancestors().chain(resolved.ancestors()) {
-        let Ok(m) = item.metadata() else {
-            return false;
-        };
-        if m.uid() != 0 || m.mode() & 0o022 != 0 {
-            return false;
-        }
-    }
-    let Ok(m) = resolved.metadata() else {
-        return false;
-    };
-    m.is_file() && m.mode() & 0o6000 == 0 && (!executable || m.mode() & 0o111 != 0)
-}
+const REAP_BOUND: Duration = Duration::from_millis(200);
 
 fn available_at(helper: &Path, service: &Path) -> bool {
-    if !trusted(helper, true) || !trusted(service, false) {
+    if crate::trusted_root_file(helper, true).is_err()
+        || crate::trusted_root_file(service, false).is_err()
+    {
         return false;
     }
     let Ok(file) = std::fs::File::open(service) else {
@@ -117,14 +99,12 @@ fn run_helper(
         .ok_or(REFUSED)
         .and_then(|mut pipe| pipe.write_all(password).map_err(|_| REFUSED));
     if written.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
+        kill_and_reap_bounded(child);
         return Err(REFUSED);
     }
     loop {
         if !active() || Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_and_reap_bounded(child);
             return Err(REFUSED);
         }
         match child.try_wait() {
@@ -137,11 +117,47 @@ fn run_helper(
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_and_reap_bounded(child);
                 return Err(REFUSED);
             }
         }
+    }
+}
+
+fn kill_and_reap_bounded(mut child: Child) {
+    // Only send SIGKILL when the child is still running; an already-exited or
+    // reaped child must never be signalled after its PID could be recycled.
+    loop {
+        match child.try_wait() {
+            Ok(None) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(Some(_)) | Err(_) => return,
+        }
+    }
+    let _ = child.kill();
+    reap_bounded(child, REAP_BOUND);
+}
+
+fn reap_bounded(mut child: Child, bound: Duration) {
+    let deadline = Instant::now().checked_add(bound);
+    loop {
+        match child.try_wait() {
+            Ok(None) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(Some(_)) | Err(_) => return,
+        }
+        let sleep = match deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    irlume_common::process::enqueue_reap(child);
+                    return;
+                }
+                remaining.min(Duration::from_millis(10))
+            }
+            None => Duration::from_millis(10),
+        };
+        std::thread::sleep(sleep);
     }
 }
 

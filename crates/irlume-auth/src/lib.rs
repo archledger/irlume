@@ -4698,6 +4698,7 @@ struct PendingEnrollmentLoad<
     receiver: Option<std::sync::mpsc::Receiver<TimedEnrollmentLoad<T>>>,
     failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     stop_draining: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     diagnostics: Option<&'d dyn irlume_common::diagnostics::DiagnosticSink>,
 }
 
@@ -4735,6 +4736,8 @@ impl<T> PendingEnrollmentLoad<'_, T> {
 
 impl<T> Drop for PendingEnrollmentLoad<'_, T> {
     fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Release);
         if let Some(elapsed) = finish_loader(&mut self.receiver) {
             self.emit_timing(elapsed);
         }
@@ -4742,9 +4745,11 @@ impl<T> Drop for PendingEnrollmentLoad<'_, T> {
 }
 
 /// Wait out a still-running deferred enrollment load on an early exit, so the
-/// user-state flock and the TPM are free before this request returns. A receiver
-/// timeout/cancellation does not stop the producer. Keeping drain ownership
-/// prevents the next request from overlapping orphaned load/lock work.
+/// user-state flock and the TPM are free before this request returns. `Drop`
+/// signals the loader's cancellation flag first so a contended per-account
+/// state lock exits promptly rather than wedging the camera worker thread.
+/// Keeping drain ownership prevents the next request from overlapping orphaned
+/// load/lock work.
 fn finish_loader<T>(
     loader: &mut Option<std::sync::mpsc::Receiver<TimedEnrollmentLoad<T>>>,
 ) -> Option<std::time::Duration> {
@@ -27738,6 +27743,105 @@ mod engine_tests {
     }
 
     #[test]
+    fn contended_user_state_lock_fails_promptly_and_drop_does_not_wedge_worker() {
+        use std::os::fd::AsRawFd as _;
+        struct KeyDirEnvGuard {
+            prev: Option<std::ffi::OsString>,
+            dir: std::path::PathBuf,
+        }
+        impl Drop for KeyDirEnvGuard {
+            fn drop(&mut self) {
+                match &self.prev {
+                    Some(value) => std::env::set_var("IRLUME_TEMPLATE_KEY_DIR", value),
+                    None => std::env::remove_var("IRLUME_TEMPLATE_KEY_DIR"),
+                }
+                teardown_sandbox(&self.dir);
+            }
+        }
+        let _g = env_guard();
+        let s = shared();
+        let dir = state_sandbox("contended-user-state-lock");
+        let prev = std::env::var_os("IRLUME_TEMPLATE_KEY_DIR");
+        let key_dir = dir.join("template-keys");
+        std::env::set_var("IRLUME_TEMPLATE_KEY_DIR", &key_dir);
+        let _env_guard = KeyDirEnvGuard {
+            prev,
+            dir: dir.clone(),
+        };
+        let user = "irlume-test-contended-lock";
+        write_enrollment(&dir, &Enrollment::new(user));
+
+        let locks_dir = key_dir.join(".locks");
+        std::fs::create_dir_all(&locks_dir).unwrap();
+        let lock_path = locks_dir.join(format!(
+            "{}.lock",
+            irlume_common::sha256_hex(user.as_bytes())
+        ));
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        extern "C" {
+            fn flock(fd: std::ffi::c_int, operation: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        const LOCK_EX: std::ffi::c_int = 2;
+        const LOCK_NB: std::ffi::c_int = 4;
+        // SAFETY: `lock_file` is a valid open descriptor held exclusively by this test.
+        let rc = unsafe { flock(lock_file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        assert_eq!(rc, 0);
+
+        let started = std::time::Instant::now();
+        let err = s
+            .engine
+            .load_request_enrollment(user, AuthenticationWindow::new(80), false, None)
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            matches!(err, irlume_common::Error::DeadlineExpired),
+            "{err}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+        let started = std::time::Instant::now();
+        let err = s
+            .engine
+            .load_request_enrollment(user, AuthenticationWindow::new(80), true, None)
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            matches!(err, irlume_common::Error::DeadlineExpired),
+            "{err}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+        // Dropping an unjoined PendingEnrollmentLoad on an early exit must signal
+        // cancellation so Drop does not wedge behind a contended flock.
+        let pending = s
+            .engine
+            .spawn_request_enrollment_load(user, AuthenticationWindow::new(10_000), false, None)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let drop_started = std::time::Instant::now();
+        drop(pending);
+        assert!(
+            drop_started.elapsed() < std::time::Duration::from_secs(2),
+            "PendingEnrollmentLoad::drop must not block on a contended state lock"
+        );
+
+        drop(lock_file);
+
+        let loaded = s
+            .engine
+            .load_request_enrollment(user, AuthenticationWindow::new(5_000), false, None)
+            .unwrap()
+            .expect("enrollment loads after lock release");
+        assert_eq!(loaded.enrollment.user, user);
+    }
+
+    #[test]
     fn one_shot_assess_resolves_capture_mode_through_the_qualification_store() {
         // Ratchet for issue 719: the one-shot assess path (identify and the
         // legacy operationless authenticate fallback) used to run the hardcoded
@@ -34355,6 +34459,7 @@ mod engine_tests {
                     receiver: Some(loader),
                     failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     stop_draining: std::sync::Arc::default(),
+                    cancel: std::sync::Arc::default(),
                     diagnostics: None,
                 };
                 // Same ownership order as authentication setup. This models

@@ -3553,10 +3553,45 @@ fn apparmor_confinement() -> Option<String> {
     (!label.is_empty()).then(|| label.to_string())
 }
 
-// libxcrypt's one-way hash (glibc moved `crypt` out of libc into libcrypt).
+/// Verify that `path` and its canonical target live solely under root-owned,
+/// non-group/world-writable ancestry and resolve to a non-setuid/setgid regular
+/// file (and executable when `executable` is `true`).
+pub(crate) fn trusted_root_file(
+    path: &std::path::Path,
+    executable: bool,
+) -> std::io::Result<(std::path::PathBuf, std::fs::Metadata)> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    // Both the configured path and resolved target must stay inside root-owned,
+    // non-writable ancestry (Nix and distribution libexec symlinks are allowed).
+    let resolved = path.canonicalize()?;
+    let untrusted = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "untrusted root-owned file or ancestry",
+        )
+    };
+    for ancestor in path.ancestors().chain(resolved.ancestors()) {
+        let m = ancestor.metadata()?;
+        if m.uid() != 0 || m.mode() & 0o022 != 0 {
+            return Err(untrusted());
+        }
+    }
+    let m = resolved.metadata()?;
+    if !m.is_file() || m.mode() & 0o6000 != 0 || (executable && m.mode() & 0o111 == 0) {
+        return Err(untrusted());
+    }
+    Ok((resolved, m))
+}
+
+// libxcrypt's reentrant one-way hash (glibc moved `crypt_r` out of libc into libcrypt).
 #[link(name = "crypt")]
 extern "C" {
-    fn crypt(key: *const libc::c_char, salt: *const libc::c_char) -> *mut libc::c_char;
+    fn crypt_r(
+        key: *const libc::c_char,
+        salt: *const libc::c_char,
+        data: *mut libc::c_void,
+    ) -> *mut libc::c_char;
 }
 
 /// The refusal for a keyring seal request whose password holds a NUL byte. A
@@ -3671,6 +3706,15 @@ fn refuse_irreversible_seal(
     Some(Response::Error(refusal))
 }
 
+/// Constant-time byte-slice equality without early exit on byte mismatches.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff: usize = a.len() ^ b.len();
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= usize::from(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
+}
+
 /// Verify `password` against `user`'s `/etc/shadow` hash so `keyring arm` can
 /// reject a password that is not the current LOGIN password (the cause of the
 /// later "-9" wallet-key-derive failure: the face path jumps over pam_unix, so a
@@ -3683,39 +3727,69 @@ fn refuse_irreversible_seal(
 /// proof is not proof of a wrong password, except that a `SealPassword` over
 /// an armed GNOME keyring token is then refused. Root-only (`/etc/shadow`).
 fn password_matches_login(user: &str, password: &[u8]) -> Option<bool> {
-    // The whole shadow file (every user's hash), the target hash, and the
-    // plaintext password are wrapped in Zeroizing so they are scrubbed on drop
-    // rather than left in freed heap that could page to swap or a core dump.
-    // The rest of the daemon keeps this discipline via SecretBytes; this path
-    // (a raw /etc/shadow read + a crypt() call) is the one place that bypassed
-    // it.
+    // The whole shadow file (every user's hash), the target hash, the
+    // NUL-terminated setting/key copies, and the `crypt_r` scratch buffer are
+    // wrapped in Zeroizing so they are scrubbed on drop rather than left in
+    // freed heap that could page to swap or a core dump.
     let shadow = shadow_text()?;
     let stored = zeroize::Zeroizing::new(verifiable_shadow_hash(&shadow, user)?);
-    // An interior NUL can't be a shadow password; treat as unverifiable.
-    if password.contains(&0) {
+    // An interior NUL cannot be a shadow password or setting; treat as unverifiable.
+    if password.contains(&0) || stored.as_bytes().contains(&0) {
         return None;
     }
-    // A NUL-terminated, zeroizing copy of the password for crypt(): scrubbed on
-    // drop, unlike the CString this replaces.
+    // NUL-terminated, zeroizing copies of password and setting for `crypt_r`.
     let mut key = zeroize::Zeroizing::new(Vec::with_capacity(password.len() + 1));
     key.extend_from_slice(password);
     key.push(0);
-    let setting = std::ffi::CString::new(stored.as_str()).ok()?;
-    // SAFETY: `crypt` returns a pointer into a STATIC buffer, so concurrent calls
-    // would race. The daemon is NOT single-threaded, which an earlier version of
-    // this comment claimed: it runs up to 64 connection threads plus a watchdog
-    // and a penalty-box janitor. The invariant that actually holds is narrower
-    // and must be preserved: this is reached only from `dispatch`, and `dispatch`
-    // runs only on the one camera worker thread. Calling it from a connection
-    // thread would be a data race. The pointers are valid NUL-terminated C
-    // strings for the call's duration.
-    let out = unsafe { crypt(key.as_ptr() as *const libc::c_char, setting.as_ptr()) };
-    if out.is_null() {
-        return None; // unsupported hash format on this libcrypt
+    let mut setting = zeroize::Zeroizing::new(Vec::with_capacity(stored.len() + 1));
+    setting.extend_from_slice(stored.as_bytes());
+    setting.push(0);
+    // Heap-allocated zero-initialized scratch covering both libxcrypt's 32 KiB
+    // `struct crypt_data` and legacy glibc's 131,232-byte layout (`u128`
+    // alignment satisfies every field, and `initialized == 0` in all layouts).
+    // Scrubbed on drop via `Zeroizing`.
+    const CRYPT_DATA_WORDS: usize = 131_584 / std::mem::size_of::<u128>();
+    let mut data = zeroize::Zeroizing::new(vec![0u128; CRYPT_DATA_WORDS]);
+    // Clear thread-local errno before calling `crypt_r` so a stale ERANGE from
+    // an earlier syscall cannot misclassify an unsupported setting as a mismatch.
+    // SAFETY: `__errno_location()` returns a valid pointer to this thread's errno.
+    unsafe {
+        *libc::__errno_location() = 0;
     }
-    #[expect(clippy::undocumented_unsafe_blocks, reason = "doc backlog")]
-    let computed = unsafe { std::ffi::CStr::from_ptr(out) };
-    Some(computed.to_bytes() == stored.as_bytes())
+    // SAFETY: `key` and `setting` are valid NUL-terminated C strings for the
+    // duration of the call, `data` is a zero-initialized, 16-byte-aligned
+    // buffer larger than `struct crypt_data` with `initialized == 0`, and
+    // `crypt_r` is reentrant and writes only into `data`.
+    let out = unsafe {
+        crypt_r(
+            key.as_ptr().cast::<libc::c_char>(),
+            setting.as_ptr().cast::<libc::c_char>(),
+            data.as_mut_ptr().cast::<libc::c_void>(),
+        )
+    };
+    let crypt_errno = std::io::Error::last_os_error().raw_os_error();
+    let failed_output = if out.is_null() {
+        true
+    } else {
+        // SAFETY: on non-null return, `crypt_r` returns a NUL-terminated string
+        // inside `data`, which stays alive for the rest of this function.
+        let computed = unsafe { std::ffi::CStr::from_ptr(out) }.to_bytes();
+        // libxcrypt's `crypt_r` returns a failure token starting with `*` (such
+        // as `*0` or `*1`) when the hash format or passphrase is rejected.
+        if computed.starts_with(b"*") {
+            true
+        } else {
+            return Some(constant_time_eq(computed, stored.as_bytes()));
+        }
+    };
+    if failed_output && crypt_errno == Some(libc::ERANGE) && stored.len() < 384 {
+        // libxcrypt sets ERANGE when the candidate passphrase exceeds
+        // CRYPT_MAX_PASSPHRASE_SIZE (512 bytes including NUL). Because `stored`
+        // fits within CRYPT_OUTPUT_SIZE (384), the setting itself did not
+        // overflow, so an oversize candidate cannot match the stored hash.
+        return Some(false);
+    }
+    None
 }
 
 /// The whole of `/etc/shadow`, or `None` when it cannot be read. A test build
@@ -9025,12 +9099,24 @@ fn dispatch_status_with_diagnostics(
         // a non-root peer forcing a per-poll TPM unseal of another user's (e.g.
         // root's) enrollment through the framing guide.
         Request::HasSealedPassword { user } => {
-            match irlume_core::keyring::sealed_password_present(user) {
+            let resolve = if peer.uid == 0 {
+                irlume_core::account::resolve_fresh
+            } else {
+                irlume_core::account::resolve
+            };
+            match has_sealed_password_for_account(user, resolve) {
                 Ok(present) => Response::HasPassword(present),
                 Err(e) => Response::Error(e.to_string()),
             }
         }
-        Request::KeyringMetadata { user } => keyring_info(user, |_| None),
+        Request::KeyringMetadata { user } => {
+            let resolve = if peer.uid == 0 {
+                irlume_core::account::resolve_fresh
+            } else {
+                irlume_core::account::resolve
+            };
+            keyring_info_with(user, resolve, |_| None)
+        }
         Request::RecoveryStatus { user } => recovery_status(active_face_namespace(), user),
         Request::ListProfiles {
             user,
@@ -9259,26 +9345,76 @@ fn refresh_camera_group_flags_with(
     }
 }
 
+/// Whether a keyring envelope recording `recorded_uid` may be reported as
+/// armed for `user` (matching `irlume_core::account::Account::owner().usable()`).
+fn envelope_belongs_to_account(
+    user: &str,
+    recorded_uid: Option<u32>,
+    resolve: fn(&str) -> irlume_core::account::Resolution,
+) -> bool {
+    match recorded_uid {
+        None => true,
+        Some(recorded) => resolve(user) == irlume_core::account::Resolution::Uid(recorded),
+    }
+}
+
+fn has_sealed_password_for_account(
+    user: &str,
+    resolve: fn(&str) -> irlume_core::account::Resolution,
+) -> irlume_common::Result<bool> {
+    if !irlume_core::keyring::sealed_password_present(user)? {
+        return Ok(false);
+    }
+    match irlume_core::envelope::SealedEnvelope::load(&irlume_core::keyring::envelope_path(user)) {
+        Ok(env) => Ok(envelope_belongs_to_account(user, env.uid, resolve)),
+        Err(_) => Ok(true),
+    }
+}
+
 /// Read the envelope once. Only the worker's explicit diagnostic request supplies
 /// a TPM-backed observer; metadata status always supplies a no-op observer.
 fn keyring_info(
     user: &str,
     diagnose: impl FnOnce(&irlume_core::envelope::SealedEnvelope) -> Option<bool>,
 ) -> Response {
+    keyring_info_with(user, irlume_core::account::resolve, diagnose)
+}
+
+fn keyring_info_with(
+    user: &str,
+    resolve: fn(&str) -> irlume_core::account::Resolution,
+    diagnose: impl FnOnce(&irlume_core::envelope::SealedEnvelope) -> Option<bool>,
+) -> Response {
     let armed = match irlume_core::keyring::sealed_password_present(user) {
         Ok(present) => present,
         Err(error) => return Response::Error(error.to_string()),
     };
+    if !armed {
+        return Response::KeyringInfo {
+            armed: false,
+            policy: None,
+            pcrs: Vec::new(),
+            drifted: None,
+            kind: None,
+        };
+    }
     match irlume_core::envelope::SealedEnvelope::load(&irlume_core::keyring::envelope_path(user)) {
-        Ok(env) => Response::KeyringInfo {
-            armed,
+        Ok(env) if envelope_belongs_to_account(user, env.uid, resolve) => Response::KeyringInfo {
+            armed: true,
             policy: Some(env.policy.describe()),
             pcrs: env.pcrs.clone(),
             drifted: diagnose(&env),
             kind: Some(crate::users::core_to_wire_kind(env.secret)),
         },
+        Ok(_) => Response::KeyringInfo {
+            armed: false,
+            policy: None,
+            pcrs: Vec::new(),
+            drifted: None,
+            kind: None,
+        },
         Err(_) => Response::KeyringInfo {
-            armed,
+            armed: true,
             policy: None,
             pcrs: Vec::new(),
             drifted: None,
@@ -13536,8 +13672,17 @@ fn dispatch_after_authorization(
                     match token_delivery::acquire_cancellable(&user, &|| engine.stop_requested()) {
                         Ok(guard) => guard,
                         Err(reason) => {
-                            if verified.is_none() || already_token {
-                                if let Some(gate) = secret_throttle.take() {
+                            if let Some(gate) = secret_throttle.take() {
+                                if verified == Some(true) {
+                                    if let Err(stage) = gate.release_reservation() {
+                                        retry_throttle::recovery::warn_settlement_failure(
+                                            "SealPassword",
+                                            "release-reservation",
+                                            retry_throttle::recovery::SecretScope::Seal,
+                                            stage,
+                                        );
+                                    }
+                                } else if verified.is_none() {
                                     if let Err(stage) = gate.record_failure() {
                                         retry_throttle::recovery::warn_settlement_failure(
                                             "SealPassword",
@@ -13552,8 +13697,17 @@ fn dispatch_after_authorization(
                         }
                     };
                 if let Some(refusal) = refuse_moved_account("SealPassword", &user) {
-                    if verified.is_none() || already_token {
-                        if let Some(gate) = secret_throttle.take() {
+                    if let Some(gate) = secret_throttle.take() {
+                        if verified == Some(true) {
+                            if let Err(stage) = gate.release_reservation() {
+                                retry_throttle::recovery::warn_settlement_failure(
+                                    "SealPassword",
+                                    "release-reservation",
+                                    retry_throttle::recovery::SecretScope::Seal,
+                                    stage,
+                                );
+                            }
+                        } else if verified.is_none() {
                             if let Err(stage) = gate.record_failure() {
                                 retry_throttle::recovery::warn_settlement_failure(
                                     "SealPassword",
@@ -13614,7 +13768,13 @@ fn dispatch_after_authorization(
                     }
                     Err(e) => {
                         if let Some(gate) = secret_throttle.take() {
-                            if already_token {
+                            let wrong_wrap_password = already_token
+                                && matches!(
+                                    &e,
+                                    irlume_common::Error::Policy(msg)
+                                        if msg.contains("does not open the recovery wrap")
+                                );
+                            if wrong_wrap_password {
                                 if let Err(stage) = gate.record_failure() {
                                     retry_throttle::recovery::warn_settlement_failure(
                                         "SealPassword",
@@ -13624,6 +13784,15 @@ fn dispatch_after_authorization(
                                     );
                                 }
                                 record_refusal(peer.uid);
+                            } else if verified == Some(true) {
+                                if let Err(stage) = gate.release_reservation() {
+                                    retry_throttle::recovery::warn_settlement_failure(
+                                        "SealPassword",
+                                        "release-reservation",
+                                        retry_throttle::recovery::SecretScope::Seal,
+                                        stage,
+                                    );
+                                }
                             } else if verified.is_none() {
                                 if let Err(stage) = gate.record_failure() {
                                     retry_throttle::recovery::warn_settlement_failure(
@@ -16362,6 +16531,83 @@ mod tests {
         }
     }
 
+    #[test]
+    fn password_matches_login_verifies_matching_mismatching_and_wrong_length_hashes() {
+        assert!(constant_time_eq(b"same-hash", b"same-hash"));
+        assert!(!constant_time_eq(b"same-hash", b"Same-hash"));
+        assert!(!constant_time_eq(b"same-hash", b"same-hasH"));
+        assert!(!constant_time_eq(b"short", b"short-longer"));
+        assert!(!constant_time_eq(&[], &[0u8; 256]));
+
+        {
+            let _shadow = ShadowStandIn::hash_for("alice");
+            assert_eq!(password_matches_login("alice", SHADOW_PASSWORD), Some(true));
+            assert_eq!(
+                password_matches_login("alice", b"wrong-password"),
+                Some(false)
+            );
+            assert_eq!(
+                password_matches_login("alice", b"login-password-1\0extra"),
+                None
+            );
+            assert_eq!(
+                password_matches_login("alice", &[b'a'; 512]),
+                Some(false),
+                "oversize candidate password hitting libxcrypt ERANGE must return Some(false)"
+            );
+        }
+        {
+            let _short =
+                ShadowStandIn::text("alice:$6$irlumeseal$short:19000:0:99999:7:::\n".into());
+            assert_eq!(
+                password_matches_login("alice", SHADOW_PASSWORD),
+                Some(false),
+                "truncated stored hash with valid salt must fail length comparison"
+            );
+        }
+        {
+            let _unsupported =
+                ShadowStandIn::text("alice:$99$unsupported$hash:19000:0:99999:7:::\n".into());
+            assert_eq!(
+                password_matches_login("alice", SHADOW_PASSWORD),
+                None,
+                "unsupported crypt format must report unverifiable rather than false"
+            );
+        }
+        // Reentrancy check: concurrent `crypt_r` calls across sibling threads.
+        std::thread::scope(|scope| {
+            let t1 = scope.spawn(|| {
+                let _s = ShadowStandIn::hash_for("alice");
+                assert_eq!(password_matches_login("alice", SHADOW_PASSWORD), Some(true));
+                assert_eq!(password_matches_login("alice", b"wrong"), Some(false));
+            });
+            let t2 = scope.spawn(|| {
+                let _s = ShadowStandIn::hash_for("bob");
+                assert_eq!(password_matches_login("bob", b"wrong"), Some(false));
+                assert_eq!(password_matches_login("bob", SHADOW_PASSWORD), Some(true));
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn trusted_root_file_validates_root_ancestry_and_executable_bit() {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert!(trusted_root_file(std::path::Path::new("/bin/sh"), true).is_ok());
+        assert!(trusted_root_file(std::path::Path::new("/bin/sh"), false).is_ok());
+        assert!(trusted_root_file(std::path::Path::new("/etc/hosts"), false).is_ok());
+        assert!(trusted_root_file(std::path::Path::new("/etc/hosts"), true).is_err());
+        assert!(trusted_root_file(std::path::Path::new("/usr"), false).is_err());
+        assert!(trusted_root_file(std::path::Path::new("bin/sh"), true).is_err());
+
+        let tmp = std::env::temp_dir().join(format!("irlume-trusted-root-{}", std::process::id()));
+        std::fs::write(&tmp, b"test").unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(trusted_root_file(&tmp, false).is_err());
+        let _ = std::fs::remove_file(&tmp);
+    }
+
     /// Only a token arm leaves out `keyring arm`, which refuses over a token
     /// wherever it cannot check the password or would pick another kind.
     #[test]
@@ -18984,6 +19230,9 @@ mod tests {
             // peer.
             "account::resolve(",
             "account::resolve_fresh(",
+            "keyring_info(",
+            "keyring_info_with(",
+            "has_sealed_password_for_account(",
             "arrival_uid(",
             "record_on_arrival(",
             "summary_owner(",
@@ -34633,6 +34882,145 @@ mod tests {
     }
 
     #[test]
+    fn keyring_status_and_info_ignore_envelopes_bound_to_another_uid() {
+        let _g = env_lock();
+        let mut e = engine();
+        let _sb = sandbox("kr-recycled-uid");
+        let _tpm = NoTpm::install();
+        let envelope = irlume_core::envelope::SealedEnvelope {
+            version: 1,
+            policy: irlume_core::envelope::PolicyKind::PcrLiteral,
+            secret: irlume_core::envelope::SecretKind::LoginPassword,
+            pcrs: vec![7],
+            public: Vec::new(),
+            private: Vec::new(),
+            pcr_values: vec![irlume_core::envelope::PcrValue {
+                pcr: 7,
+                value: vec![0; 32],
+            }],
+            password_wrap: None,
+            uid: Some(4100),
+            parent: None,
+        };
+        let path = irlume_core::keyring::envelope_path("carol");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+
+        {
+            let _same = irlume_core::account::remember("carol", 4100);
+            assert!(matches!(
+                dispatch_status(
+                    &Request::HasSealedPassword {
+                        user: "carol".into(),
+                    },
+                    &peer(0),
+                ),
+                Some(Response::HasPassword(true))
+            ));
+            assert!(matches!(
+                dispatch_status(
+                    &Request::KeyringMetadata {
+                        user: "carol".into(),
+                    },
+                    &peer(0),
+                ),
+                Some(Response::KeyringInfo {
+                    armed: true,
+                    policy: Some(_),
+                    drifted: None,
+                    kind: Some(_),
+                    ref pcrs,
+                }) if pcrs == &[7]
+            ));
+            assert!(matches!(
+                keyring_info("carol", |_| Some(false)),
+                Response::KeyringInfo {
+                    armed: true,
+                    drifted: Some(false),
+                    ..
+                }
+            ));
+        }
+
+        {
+            let _recycled = irlume_core::account::remember("carol", 4200);
+            assert!(matches!(
+                dispatch_status(
+                    &Request::HasSealedPassword {
+                        user: "carol".into(),
+                    },
+                    &peer(0),
+                ),
+                Some(Response::HasPassword(false))
+            ));
+            assert!(matches!(
+                dispatch_status(
+                    &Request::KeyringMetadata {
+                        user: "carol".into(),
+                    },
+                    &peer(0),
+                ),
+                Some(Response::KeyringInfo {
+                    armed: false,
+                    policy: None,
+                    drifted: None,
+                    kind: None,
+                    ref pcrs,
+                }) if pcrs.is_empty()
+            ));
+            assert!(matches!(
+                keyring_info("carol", |_| panic!(
+                    "recycled username envelope must skip diagnose_pcrs"
+                )),
+                Response::KeyringInfo {
+                    armed: false,
+                    policy: None,
+                    drifted: None,
+                    kind: None,
+                    ref pcrs,
+                } if pcrs.is_empty()
+            ));
+            assert!(matches!(
+                dispatch(
+                    Request::KeyringInfo {
+                        user: "carol".into(),
+                    },
+                    &peer(0),
+                    &mut e,
+                ),
+                Response::KeyringInfo {
+                    armed: false,
+                    policy: None,
+                    drifted: None,
+                    kind: None,
+                    ref pcrs,
+                } if pcrs.is_empty()
+            ));
+        }
+
+        // Absent account also refuses a UID-bound envelope without diagnosing.
+        assert!(matches!(
+            dispatch_status(
+                &Request::HasSealedPassword {
+                    user: "carol".into(),
+                },
+                &peer(0),
+            ),
+            Some(Response::HasPassword(false))
+        ));
+        assert!(matches!(
+            keyring_info("carol", |_| panic!("missing account must skip diagnose_pcrs")),
+            Response::KeyringInfo {
+                armed: false,
+                policy: None,
+                drifted: None,
+                kind: None,
+                ref pcrs,
+            } if pcrs.is_empty()
+        ));
+    }
+
+    #[test]
     fn reseal_password_reports_not_armed_and_refuses_an_empty_password() {
         let _g = env_lock();
         let mut e = engine();
@@ -34671,6 +35059,70 @@ mod tests {
                 )
             }
             other => panic!("empty reseal must be refused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reseal_password_wallet_salt_checked_false_refuses_only_kde_wallet_envelopes() {
+        let _g = env_lock();
+        let mut e = engine();
+        let _sb = sandbox("reseal-salt-gate");
+        let _tpm = NoTpm::install();
+        let _shadow = ShadowStandIn::hash_for("carol");
+        let unchecked = || Request::ResealPassword {
+            user: "carol".into(),
+            password: irlume_common::SecretBytes::new(SHADOW_PASSWORD.to_vec()),
+            wallet_salt: None,
+            wallet_salt_checked: false,
+        };
+
+        // Unarmed account: not a KDE wallet envelope, reports NotArmed.
+        assert!(matches!(
+            dispatch(unchecked(), &peer(0), &mut e),
+            Response::PasswordResealed {
+                armed: false,
+                changed: false
+            }
+        ));
+
+        // KDE wallet envelope: must refuse when client omitted wallet salt lookup.
+        plant_passwordless_envelope("carol", "KdeWalletKey");
+        match dispatch(unchecked(), &peer(0), &mut e) {
+            Response::Error(msg) => assert!(
+                msg.contains("account-scoped wallet lookup") && msg.contains("upgrade"),
+                "KDE envelope must refuse unchecked reseal, got {msg}"
+            ),
+            other => panic!("KDE envelope must refuse unchecked reseal, got {other:?}"),
+        }
+
+        // LoginPassword envelope: passes the wallet salt gate and reaches TPM reseal.
+        plant_passwordless_envelope("carol", "LoginPassword");
+        match dispatch(unchecked(), &peer(0), &mut e) {
+            Response::Error(msg) => assert!(
+                msg.starts_with("tpm:"),
+                "LoginPassword envelope must pass wallet salt gate, got {msg}"
+            ),
+            other => panic!("expected TPM failure on NoTpm host, got {other:?}"),
+        }
+
+        // GnomeKeyringToken envelope: passes the wallet salt gate and reaches TPM reseal.
+        plant_token_envelope("carol", SHADOW_PASSWORD);
+        match dispatch(unchecked(), &peer(0), &mut e) {
+            Response::Error(msg) => assert!(
+                msg.starts_with("tpm:"),
+                "GnomeKeyringToken envelope must pass wallet salt gate, got {msg}"
+            ),
+            other => panic!("expected TPM failure on NoTpm host, got {other:?}"),
+        }
+
+        // Unreadable envelope: fails closed without proceeding.
+        plant_fake_envelope("carol");
+        match dispatch(unchecked(), &peer(0), &mut e) {
+            Response::Error(msg) => assert!(
+                msg.contains("cannot be read"),
+                "unreadable envelope must fail closed, got {msg}"
+            ),
+            other => panic!("expected unreadable refusal, got {other:?}"),
         }
     }
 
@@ -34902,6 +35354,86 @@ mod tests {
                 assert_eq!(envelope_bytes(&me), before);
             }
         }
+    }
+
+    #[test]
+    fn seal_password_does_not_penalize_throttle_on_delivery_contention_or_tpm_error() {
+        if owner_is_root() {
+            return;
+        }
+        let _g = env_lock();
+        let mut e = engine();
+        let sb = sandbox("seal-throttle-transient");
+        let _tpm = NoTpm::install();
+        let (me, owner) = own_account();
+        let _shadow = ShadowStandIn::hash_for(&me);
+        let _home = GnomeHome::plant(&me, &sb);
+        refusal_state().lock().unwrap().clear();
+
+        // 1. Repeated token-delivery contention/helper failure after /etc/shadow
+        // verified the password must never trip the brute-force throttle or refusal bucket.
+        plant_token_envelope(&me, SHADOW_PASSWORD);
+        let saved_helper = token_delivery::tests::HELPER_PATH.with(|p| p.borrow_mut().take());
+        for i in 0..6 {
+            let resp = dispatch(seal_request(&me, SHADOW_PASSWORD), &owner, &mut e);
+            assert!(
+                matches!(&resp, Response::Error(m) if m.contains("holding the PAM lock")),
+                "delivery contention attempt {i} must not throttle: {resp:?}"
+            );
+        }
+        assert!(
+            !refusal_state().lock().unwrap().contains_key(&owner.uid),
+            "delivery contention after verified password must not charge refusal bucket"
+        );
+        token_delivery::tests::HELPER_PATH.with(|p| *p.borrow_mut() = saved_helper);
+
+        // 2. Repeated transient TPM errors in rearm_gnome_token (after recovery::unwrap
+        // succeeds with the verified password) must never trip the throttle or refusal bucket.
+        for i in 0..6 {
+            let resp = dispatch(seal_request(&me, SHADOW_PASSWORD), &owner, &mut e);
+            assert!(
+                matches!(&resp, Response::Error(m) if m.starts_with("tpm:")),
+                "transient TPM attempt {i} must not throttle: {resp:?}"
+            );
+        }
+        assert!(
+            !refusal_state().lock().unwrap().contains_key(&owner.uid),
+            "transient TPM failure in rearm_gnome_token must not charge refusal bucket"
+        );
+
+        // 3. A failed recovery::unwrap (password does not open the wrap) MUST still
+        // record failures, and an intervening delivery contention after 4 wrong-wrap
+        // attempts must NOT clear those 4 strikes before the 5th wrong-wrap attempt.
+        plant_token_envelope(&me, b"older-wrap-password");
+        for i in 0..4 {
+            let resp = dispatch(seal_request(&me, SHADOW_PASSWORD), &owner, &mut e);
+            assert!(
+                matches!(&resp, Response::Error(m) if m.contains("does not open the recovery wrap")),
+                "wrong-wrap attempt {i}: {resp:?}"
+            );
+        }
+        let saved_helper = token_delivery::tests::HELPER_PATH.with(|p| p.borrow_mut().take());
+        let contended = dispatch(seal_request(&me, SHADOW_PASSWORD), &owner, &mut e);
+        assert!(
+            matches!(&contended, Response::Error(m) if m.contains("holding the PAM lock")),
+            "intervening delivery contention must fail cleanly without throttling: {contended:?}"
+        );
+        token_delivery::tests::HELPER_PATH.with(|p| *p.borrow_mut() = saved_helper);
+        let fifth = dispatch(seal_request(&me, SHADOW_PASSWORD), &owner, &mut e);
+        assert!(
+            matches!(&fifth, Response::Error(m) if m.contains("does not open the recovery wrap")),
+            "5th wrong-wrap attempt after contention: {fifth:?}"
+        );
+        let blocked = dispatch(seal_request(&me, SHADOW_PASSWORD), &owner, &mut e);
+        assert!(
+            matches!(&blocked, Response::Error(m) if m.contains("too many recent password")),
+            "6th attempt after 4 wrong-wrap + 1 contention + 1 wrong-wrap must be rate limited, got {blocked:?}"
+        );
+        assert!(
+            refusal_state().lock().unwrap().contains_key(&owner.uid),
+            "wrong recovery wrap password must charge refusal bucket"
+        );
+        refusal_state().lock().unwrap().clear();
     }
 
     /// The `reseal` session line is the only sender of `ResealPassword`, and

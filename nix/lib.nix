@@ -600,6 +600,12 @@ in
       lockResult =
         let
           j = anyJump { inherit innerOf; seen = [ ]; rules = others; };
+          up =
+            if lockAnchor == null then
+              [ ]
+            else
+              lib.filter (r: r.order < lockAnchor.order) others;
+          fatalResult = fatalAbove { inherit innerOf; seen = [ ]; rules = up; };
           before =
             if lockAnchor == null then
               { slot = 11000; }
@@ -610,6 +616,10 @@ in
           reject "the chain already contains a numeric jump on '${j.jump.name}' (${j.jump.control}) whose destination an insertion could change"
         else if j ? unproven then
           reject "the chain cannot be inspected: ${j.unproven}"
+        else if fatalResult ? fatal then
+          reject "the ${norm fatalResult.fatal.control} rule '${fatalResult.fatal.name}' runs before '${lockAnchor.name}', so a sufficient face grant cannot succeed"
+        else if fatalResult ? unproven then
+          reject "a delegation above '${lockAnchor.name}' cannot be inspected: ${fatalResult.unproven}"
         else if before ? bad then
           reject before.bad
         else

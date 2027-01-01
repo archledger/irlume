@@ -612,6 +612,20 @@
             lockWithRequiredFprint = [
               (plain "fprintd" "required" "/lib/security/pam_fprintd.so" 11400)
             ] ++ flatShape;
+            lockDelegatedBeforeUnix = [
+              (sub "lock-auth" 12000)
+              (plain "unix" "sufficient" "/lib/security/pam_unix.so" 12900)
+            ];
+            lockFatalInner = sn:
+              if sn == "lock-auth" then
+                [ (plain "unix" "required" "/lib/security/pam_unix.so" 11000) ]
+              else
+                defaultInner sn;
+            lockSafeInner = sn:
+              if sn == "lock-auth" then
+                [ (plain "policy-env" "optional" "/lib/security/pam_env.so" 10000) ]
+              else
+                defaultInner sn;
             genText = ''
               # Authentication management.
               auth optional /lib/security/pam_env.so # policy-env (order 10100)
@@ -733,6 +747,9 @@
           assert (r "lock" lockWithFprint).ok && (r "lock" lockWithFprint).unsealOrder == 11350 && !(r "lock" lockWithFprint).landingEnable;
           assert (r "lock" lockWithUsshAndFprint).ok && (r "lock" lockWithUsshAndFprint).unsealOrder == 11399 && !(r "lock" lockWithUsshAndFprint).landingEnable;
           assert (r "lock" lockWithRequiredFprint).ok && (r "lock" lockWithRequiredFprint).unsealOrder == 11699 && !(r "lock" lockWithRequiredFprint).landingEnable;
+          assert !(placement.computePlacement { profile = "lock"; others = lockDelegatedBeforeUnix; innerOf = lockFatalInner; }).ok;
+          assert (placement.computePlacement { profile = "lock"; others = lockDelegatedBeforeUnix; innerOf = lockSafeInner; }).ok
+            && (placement.computePlacement { profile = "lock"; others = lockDelegatedBeforeUnix; innerOf = lockSafeInner; }).unsealOrder == 12899;
           assert (r "lock" sddmShape).ok && (r "lock" sddmShape).unsealOrder == 10050 && !(r "lock" sddmShape).landingEnable;
           # `pam_fprintd.so` (sufficient) and `pam_oo7.so` (optional) in a
           # skipped login stack succeed, while `required` still refuses via gate.

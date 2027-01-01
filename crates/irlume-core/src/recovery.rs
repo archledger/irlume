@@ -119,6 +119,15 @@ pub struct RecoveryEnvelope {
     pub uid: Option<u32>,
 }
 
+fn allocate_argon2_blocks(block_count: usize) -> Result<Zeroizing<Vec<Block>>> {
+    let mut blocks = Zeroizing::new(Vec::<Block>::new());
+    blocks
+        .try_reserve_exact(block_count)
+        .map_err(|e| Error::Policy(format!("argon2 derive: out of memory ({e})")))?;
+    blocks.resize(block_count, Block::new());
+    Ok(blocks)
+}
+
 fn derive_key(
     passphrase: &[u8],
     salt: &[u8],
@@ -134,9 +143,9 @@ fn derive_key(
     let mut out = Zeroizing::new(vec![0u8; crypto::KEY_LEN]);
     // Protect the output allocation before Argon2 writes the derived key into it.
     irlume_common::memlock::lock_slice(&out);
-    // Supply a Zeroizing working matrix so Argon2's 19 MiB state is scrubbed on
-    // drop instead of returned unzeroized to the allocator.
-    let mut blocks = Zeroizing::new(vec![Block::new(); block_count]);
+    // Supply a fallibly allocated Zeroizing working matrix so Argon2's 19 MiB
+    // state is scrubbed on drop without aborting the process on allocation failure.
+    let mut blocks = allocate_argon2_blocks(block_count)?;
     a2.hash_password_into_with_memory(passphrase, salt, &mut out, blocks.as_mut_slice())
         .map_err(|e| Error::Policy(format!("argon2 derive: {e}")))?;
     Ok(out)
@@ -357,5 +366,10 @@ mod tests {
         assert!(block.as_ref().iter().all(|&w| w != 0));
         block.zeroize();
         assert!(block.as_ref().iter().all(|&w| w == 0));
+
+        assert!(matches!(
+            allocate_argon2_blocks(usize::MAX),
+            Err(Error::Policy(msg)) if msg.contains("out of memory")
+        ));
     }
 }

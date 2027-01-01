@@ -119,8 +119,8 @@ window.IRLUME_SEARCH_INDEX = [
     url: "/releases/",
     title: "Releases and changelog",
     category: "Reference",
-    summary: "Tagged release highlights from v0.21.0 back to v0.16.0, Atom feed subscription, release verification steps, and links to GitHub Releases and full CHANGELOG.md.",
-    keywords: "releases changelog versions v0.21.0 v0.20.0 v0.19.1 v0.19.0 v0.18.0 v0.17.1 v0.17.0 v0.16.0 updates atom rss feed"
+    summary: "Tagged release highlights from v0.22.0 back to v0.16.0, Atom feed subscription, release verification steps, and links to GitHub Releases and full CHANGELOG.md.",
+    keywords: "releases changelog versions v0.22.0 v0.21.0 v0.20.0 v0.19.1 v0.19.0 v0.18.0 v0.17.1 v0.17.0 v0.16.0 updates atom rss feed"
   },
   {
     url: "/research/",

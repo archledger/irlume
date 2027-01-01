@@ -3,7 +3,7 @@
 %global repo_url https://github.com/archledger/irlume
 
 Name:           irlume
-Version:        0.21.0
+Version:        0.22.0
 Release:        1%{?dist}
 Summary:        Face authentication for Linux
 ExclusiveArch:  x86_64

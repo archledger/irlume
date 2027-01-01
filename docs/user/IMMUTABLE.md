@@ -219,7 +219,8 @@ sudo install -Dm0644 packaging/pam/irlume-retry-reset /etc/pam.d/irlume-retry-re
 # 2. Place the verified extension image under /var/lib/extensions/
 sudo install -Dm0644 ./dist/irlume.raw /var/lib/extensions/irlume.raw
 
-# 3. Merge the extension, apply tmpfiles, and start irlumed
+# 3. Enable systemd-sysext across reboots, merge the extension, apply tmpfiles, and start irlumed
+sudo systemctl enable systemd-sysext.service
 sudo systemd-sysext refresh
 sudo systemd-tmpfiles --create irlume.conf
 sudo systemctl daemon-reload

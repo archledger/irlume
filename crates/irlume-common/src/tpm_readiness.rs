@@ -275,6 +275,13 @@ pub struct DaExemptKey {
     /// key only while one is, so until then new seals go under it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub any_envelope: bool,
+    /// Whether live sealing authorization (`TPM2_Create`) under the recorded
+    /// DA-exempt storage key was verified in this status poll (`Some(false)`
+    /// for read-only `ReadPublic` polls; `None` from older daemons that did
+    /// not report this separately or when no matching DA-exempt key is
+    /// present).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub da_exempt_auth_checked: Option<bool>,
 }
 
 /// The `storage_keys` part of a `TpmReadiness` reply from an irlumed that
@@ -573,6 +580,7 @@ mod tests {
                 detail: "no room".into(),
             }),
             any_envelope: true,
+            da_exempt_auth_checked: Some(false),
             ..DaExemptKey::default()
         };
         let json = serde_json::to_string(&replacing).unwrap();
@@ -583,6 +591,7 @@ mod tests {
         let older: DaExemptKey = serde_json::from_str("{}").unwrap();
         assert!(!older.derivation_weak && !older.any_envelope);
         assert_eq!(older.replacement_refused, None);
+        assert_eq!(older.da_exempt_auth_checked, None);
     }
 
     #[test]

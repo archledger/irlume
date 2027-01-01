@@ -696,6 +696,7 @@ fn report_with(
             detail: irlume_common::single_line(&refused.detail, MAX_DETAIL_CHARS),
         }),
         any_envelope,
+        da_exempt_auth_checked: handle.map(|_| false),
     })
 }
 
@@ -4945,6 +4946,30 @@ mod tests {
         );
         assert_eq!(
             other_shape.holds_calls, 0,
+            "status poll must not invoke TPM2_Create"
+        );
+        // A key with the recorded name and DA-exempt shape can still reject
+        // empty authorization; read-only status polls never run TPM2_Create,
+        // so they report `da_exempt_auth_checked: Some(false)` alongside
+        // NextStart while `retire_with` still enforces the live check.
+        let mut other_auth = retiring_tpm();
+        other_auth.other_auth.push(DA_EXEMPT);
+        let empty = EnvelopeInventory {
+            entries: Vec::new(),
+        };
+        let other_auth_report = report_with(
+            Some(&mut other_auth),
+            record.clone(),
+            &empty,
+            Some(ORIGINAL),
+            now,
+        )
+        .expect("read");
+        assert_eq!(other_auth_report.handle, Some(DA_EXEMPT));
+        assert_eq!(other_auth_report.da_exempt_auth_checked, Some(false));
+        assert_eq!(other_auth_report.original_key, Some(waiting(NextStart)));
+        assert_eq!(
+            other_auth.holds_calls, 0,
             "status poll must not invoke TPM2_Create"
         );
         let mut out_of_range = retiring_tpm();

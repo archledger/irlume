@@ -270,6 +270,10 @@ enum PasswordKeyringAction {
     Skip,
     /// Refuse explicitly (foreground mode on `oo7`).
     RefuseOo7,
+    /// Refuse explicitly when the keyring path fails ownership or symlink
+    /// verification (`HomeKeyringProbe::Rejected`) instead of following
+    /// symlinks at `keyring.exists()`.
+    RefuseRejected,
 }
 
 fn classify_password_keyring_probe(
@@ -282,10 +286,10 @@ fn classify_password_keyring_probe(
             PasswordKeyringAction::Skip
         }
         (Mode::Foreground, HomeKeyringProbe::Oo7) => PasswordKeyringAction::RefuseOo7,
-        (
-            Mode::Pam | Mode::Foreground,
-            HomeKeyringProbe::LegacyGnome | HomeKeyringProbe::Rejected,
-        )
+        (Mode::Pam | Mode::Foreground, HomeKeyringProbe::Rejected) => {
+            PasswordKeyringAction::RefuseRejected
+        }
+        (Mode::Pam | Mode::Foreground, HomeKeyringProbe::LegacyGnome)
         | (Mode::Foreground, HomeKeyringProbe::Absent) => PasswordKeyringAction::Unlock,
     }
 }
@@ -322,6 +326,13 @@ fn prepare(user: &str, mode: Mode, input_mode: InputMode) -> Result<Prepared, St
             PasswordKeyringAction::RefuseOo7 => {
                 return Err(format!(
                     "oo7 manages keyrings under {}; refusing to unlock legacy {}",
+                    home.display(),
+                    keyring.display()
+                ));
+            }
+            PasswordKeyringAction::RefuseRejected => {
+                return Err(format!(
+                    "keyring tree under {} failed ownership or symlink verification; refusing to unlock {}",
                     home.display(),
                     keyring.display()
                 ));
@@ -1244,7 +1255,7 @@ mod tests {
         );
         assert_eq!(
             classify_password_keyring_probe(Mode::Pam, HomeKeyringProbe::Rejected),
-            PasswordKeyringAction::Unlock
+            PasswordKeyringAction::RefuseRejected
         );
         assert_eq!(
             classify_password_keyring_probe(Mode::Foreground, HomeKeyringProbe::Oo7),
@@ -1260,7 +1271,7 @@ mod tests {
         );
         assert_eq!(
             classify_password_keyring_probe(Mode::Foreground, HomeKeyringProbe::Rejected),
-            PasswordKeyringAction::Unlock
+            PasswordKeyringAction::RefuseRejected
         );
     }
 

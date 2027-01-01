@@ -321,4 +321,39 @@ fn pam_password_mode_skips_oo7_and_absent_cleanly_while_foreground_and_token_ref
         "token mode must refuse absent login.keyring: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+
+    // 4. Symlinked keyrings directory (`HomeKeyringProbe::Rejected`) fails
+    //    closed in both PAM `--password` and `--foreground --password` modes
+    //    rather than falling through to `keyring.exists()`.
+    let symlink_target = base.join("symlink-target-keyrings");
+    std::fs::create_dir_all(&symlink_target).unwrap();
+    std::fs::write(symlink_target.join("login.keyring"), b"dummy").unwrap();
+    let symlink_home = base.join("symlink-home");
+    std::fs::create_dir_all(symlink_home.join(".local/share")).unwrap();
+    std::os::unix::fs::symlink(&symlink_target, symlink_home.join(".local/share/keyrings"))
+        .unwrap();
+    for args in [
+        vec!["--password", user.as_str()],
+        vec!["--foreground", "--password", user.as_str()],
+    ] {
+        let out = helper_with_env(
+            &args,
+            b"synthetic-login-password",
+            &[
+                ("IRLUME_GKR_HOME", symlink_home.as_path()),
+                ("IRLUME_GKR_RUNTIME_DIR", present_runtime.as_path()),
+            ],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "rejected keyring tree must fail closed for {args:?}: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("failed ownership or symlink verification"),
+            "expected verification refusal for {args:?}, got: {stderr}"
+        );
+    }
 }

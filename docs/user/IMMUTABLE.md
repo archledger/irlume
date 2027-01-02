@@ -59,9 +59,9 @@ irlume tui
 
 #### Copr outages, `IRLUME_UPDATE=1`, and local-RPM migration
 
-Fedora Atomic releases ship through Copr (GitHub Releases have not shipped standalone `.rpm` files since `v0.11.1`). If Copr is temporarily unreachable, `scripts/install.sh` reports the Copr error directly instead of attempting a missing GitHub release RPM download. Under `IRLUME_UPDATE=1`, it directs Copr-layered hosts to `sudo rpm-ostree upgrade`, directs local-RPM layers to migrate to Copr using the `IRLUME_FORCE=1` command below before upgrading (since `rpm-ostree upgrade` leaves a local RPM pinned), and continues refusing to layer over baked `bootc` or `ostree` base images.
+Fedora Atomic releases ship through Copr (GitHub Releases have not shipped standalone `.rpm` files since `v0.11.1`). In installer releases newer than `v0.22.0`, if Copr is temporarily unreachable, `scripts/install.sh` reports the Copr error directly instead of attempting a missing GitHub release RPM download; under `IRLUME_UPDATE=1`, it directs Copr-layered hosts to `sudo rpm-ostree upgrade`, directs local-RPM layers to migrate to Copr using the `IRLUME_FORCE=1` command below before upgrading (since `rpm-ostree upgrade` leaves a local RPM pinned), and continues refusing to layer over baked `bootc` or `ostree` base images.
 
-To migrate a booted or staged local RPM install (including `--force-replacefiles` local layers) to Copr, run `IRLUME_FORCE=1 sh install.sh` (plain `sh install.sh` hits the already-installed guard and exits `0` without touching `rpm-ostree`), which runs `rpm-ostree install --idempotent --unchanged-exit-77 --uninstall <local-spec> irlume` atomically.
+To migrate a booted local RPM install to Copr (or, in installer releases newer than `v0.22.0`, a pending/staged local RPM or `--force-replacefiles` local layer), run `IRLUME_FORCE=1 sh install.sh` (plain `sh install.sh` hits the already-installed guard and exits `0` without touching `rpm-ostree`), which runs `rpm-ostree install --idempotent --unchanged-exit-77 --uninstall <local-spec> irlume` atomically.
 
 #### SELinux enforcing notes
 

@@ -6,21 +6,21 @@
 #   curl -fsSL https://raw.githubusercontent.com/archledger/irlume/main/scripts/install.sh | sh
 #
 # What it does, by distro:
-#   Fedora / RHEL family : enable the signed Copr repo, then dnf install irlume.
-#                           Copr is the primary Fedora lane. The release-RPM
-#                           fallback exists for a Copr outage and installs
-#                           only when the release carries RPMs; the last
-#                           release RPMs were v0.11.1's fc43/fc44 x86_64
-#                           builds.
+#   Fedora                : enable the signed Copr repo, then dnf install irlume.
+#                           Fedora releases ship through Copr (not GitHub
+#                           release RPMs). RHEL/CentOS/Rocky/AlmaLinux are
+#                           refused upfront because Copr builds Fedora chroots
+#                           only.
 #   Fedora Atomic / UBlue : validate and install the signed Copr .repo into
-#                           /etc/yum.repos.d/, then rpm-ostree install
-#                           --idempotent irlume (or verified release RPM on
-#                           Copr outage, no-downgrade). Refuses layering over
-#                           a bootc/ostree base image that already bakes irlume.
+#                           /etc/yum.repos.d/ (supporting stable releases,
+#                           CoreOS dotted VERSION_IDs, and Rawhide), then
+#                           rpm-ostree install --idempotent irlume. Refuses
+#                           layering over a bootc/ostree base image that
+#                           already bakes irlume.
 #   NixOS                 : prints declarative nixosModules.irlume flake
 #                           instructions without mutating the system.
-#   SteamOS / openSUSE    : detected upfront before mutable package managers;
-#     Atomic / Vanilla OS   refuses destructive /usr writes and prints
+#   SteamOS / openSUSE    : detected upfront before sudo and mutable package
+#     Atomic / Vanilla OS   managers; refuses destructive /usr writes and prints
 #     / read-only /usr      systemd-sysext / transactional-update / abroot
 #                           guidance instead.
 #   Ubuntu                : where the PPA serves this release (the current LTS),
@@ -28,17 +28,22 @@
 #                           it is down, the verified universal .deb.
 #   Debian / Ubuntu deriv : download the universal .deb from the latest GitHub
 #                           release, verify it, then install.
-#   Arch                  : install from the AUR (yay/paru when present;
-#                           otherwise prints the makepkg steps and stops).
-#                           IRLUME_RELEASE_PKG=1 opts into the verified release
-#                           .pkg.tar.zst instead (pacman -U, no-downgrade).
+#   Arch                  : imports the pinned signing key for makepkg tag
+#                           verification, then installs from the AUR (yay/paru
+#                           when present; otherwise prints the gpg + makepkg
+#                           steps and stops). IRLUME_RELEASE_PKG=1 opts into
+#                           the verified release .pkg.tar.zst instead
+#                           (pacman -U, no-downgrade).
 #
 # Channel fallbacks never DOWNGRADE: a release package is installed only when
-# it is strictly newer than what is installed (dnf upgrade / apt / vercmp
-# semantics), so a distro lane coming back online never flip-flops with the
-# release lane. Already installed and the lane is down for a security update?
+# it is strictly newer than what is installed (apt / vercmp semantics), so a
+# distro lane coming back online never flip-flops with the release lane.
+# Already installed on Debian, Ubuntu, or Arch and the distro lane is down for
+# a security update?
 #   IRLUME_UPDATE=1 sh scripts/install.sh   (below) pulls the newest verified
 #   release package for your distro, or reports "already current".
+#   (Fedora updates ship through Copr: run `sudo dnf upgrade irlume` or
+#   `sudo rpm-ostree upgrade`.)
 #
 # Integrity:
 #   - The repo paths (Fedora Copr, Ubuntu PPA) are cryptographically verified by
@@ -63,6 +68,8 @@ set -eu
 
 REPO="archledger/irlume"
 RELEASE_BASE="https://github.com/${REPO}/releases/latest/download"
+OS_RELEASE_ETC="/etc/os-release"
+OS_RELEASE_USR="/usr/lib/os-release"
 OSTREE_BOOTED="/run/ostree-booted"
 YUM_REPOS_DIR="/etc/yum.repos.d"
 MOUNTINFO_PATH="/proc/self/mountinfo"
@@ -75,9 +82,10 @@ COPR_REPO_ID="copr:copr.fedorainfracloud.org:archledger:irlume"
 COPR_REPO_FILE="_copr:copr.fedorainfracloud.org:archledger:irlume.repo"
 # The irlume release signing key (also signs the git tags). Pinned here, full
 # key included, so a compromised release cannot swap the checksums without also
-# forging a signature from this exact key. Embedding the key (instead of a
-# keyserver fetch) keeps verification working offline-of-keyservers and never
-# touches the user's own keyring: it is imported into a throwaway GNUPGHOME.
+# forging a signature from this exact key. Embedding the key keeps verification
+# working offline-of-keyservers: release-asset verification imports it into a
+# throwaway GNUPGHOME (never touching the user's keyring), and Arch AUR builds
+# import it into the user's gpg keyring so makepkg can verify the signed tag.
 KEY_FP="F35053398E3C80FE20891B82C10B8492BD7F30C6"
 KEY_ASC='-----BEGIN PGP PUBLIC KEY BLOCK-----
 
@@ -217,6 +225,7 @@ on_exit() {
   fi
   if [ -n "${job_report:-}" ]; then rm -f "$job_report" || true; fi
   if [ -n "${ppa_index:-}" ]; then rm -f "$ppa_index" || true; ppa_index=""; fi
+  if [ -n "${arch_query_err:-}" ]; then rm -f "$arch_query_err" || true; arch_query_err=""; fi
   if [ -n "${copr_stage:-}" ]; then
     if [ -n "${SUDO:-}" ]; then
       "$SUDO" -n rm -f "$copr_stage" >/dev/null 2>&1 || rm -f "$copr_stage" >/dev/null 2>&1 || true
@@ -231,6 +240,62 @@ on_exit() {
 }
 
 need() { command -v "$1" >/dev/null 2>&1 || die "this installer needs '$1' but it is not on PATH."; }
+
+# Resolve os-release per os-release(5): prefer /etc/os-release, fall back to
+# /usr/lib/os-release on stateless/image-based hosts.
+os_release_path() {
+  if [ -r "$OS_RELEASE_ETC" ]; then
+    printf '%s\n' "$OS_RELEASE_ETC"
+  elif [ -r "$OS_RELEASE_USR" ]; then
+    printf '%s\n' "$OS_RELEASE_USR"
+  else
+    return 1
+  fi
+}
+
+# Match Fedora and Fedora-based derivatives (Silverblue, Kinoite, Universal
+# Blue, Nobara, etc.) while excluding RHEL, CentOS, Rocky, and AlmaLinux (even
+# when their ID_LIKE mentions fedora), because Copr builds Fedora chroots only.
+is_fedora_family() {
+  case " ${ID:-} ${ID_LIKE:-} " in
+    *" rhel "*|*" centos "*|*" rocky "*|*" almalinux "*) return 1 ;;
+    *" fedora "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_el_family() {
+  case " ${ID:-} ${ID_LIKE:-} " in
+    *" rhel "*|*" centos "*|*" rocky "*|*" almalinux "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Validate sudo credentials once before entering privileged package-manager
+# branches so a cancelled or failed password prompt stops immediately instead
+# of being mistaken for a PPA/Copr outage.
+ensure_sudo() {
+  [ -n "${SUDO:-}" ] || return 0
+  "$SUDO" -v || die "sudo authentication failed; refusing to continue."
+}
+
+# Create a private temporary directory and resolve it to an absolute path
+# (protecting against a relative TMPDIR or exported CDPATH). Removes the
+# directory if path resolution fails.
+mktemp_abs_dir() {
+  abs_dir="$(mktemp -d)" || return 1
+  case "$abs_dir" in
+    /*) printf '%s\n' "$abs_dir" ;;
+    *)
+      if resolved_dir="$(CDPATH='' cd -- "$abs_dir" >/dev/null && pwd)"; then
+        printf '%s\n' "$resolved_dir"
+      else
+        rm -rf -- "$abs_dir" 2>/dev/null || true
+        return 2
+      fi
+      ;;
+  esac
+}
 
 # Name the channel an existing irlume was installed through, for the guard
 # message. $1 is the resolved binary path.
@@ -344,53 +409,108 @@ fedora_ostree_major_version() {
   printf '%s\n' "${1%%.*}"
 }
 
-# Inspect the booted deployment in `rpm-ostree status --json` for irlume specs.
-# Mode $1:
-#   state       -> prints layered, baked_bootc, baked_ostree, or unknown
-#   specs       -> prints booted irlume spec(s) from requested-packages and
-#                  requested-local-packages (one per line, ignoring subpackages)
-#   local_specs -> prints booted irlume spec(s) from requested-local-packages only
-ostree_booted_irlume_info() {
-  query_mode="$1"
+# Resolve the Fedora Copr chroot suffix (numeric major version or "rawhide").
+# Fedora Rawhide sets VERSION_ID to the upcoming release number (e.g. 46) while
+# Copr publishes under fedora-rawhide (indicated by REDHAT_SUPPORT_PRODUCT_VERSION
+# or VERSION_ID=rawhide).
+fedora_ostree_copr_chroot() {
+  case "${1:-}" in
+    rawhide|Rawhide|RAWHIDE)
+      printf 'rawhide\n'
+      return 0
+      ;;
+  esac
+  case "${REDHAT_SUPPORT_PRODUCT_VERSION:-}" in
+    rawhide|Rawhide|RAWHIDE)
+      printf 'rawhide\n'
+      return 0
+      ;;
+  esac
+  fedora_ostree_major_version "${1:-}"
+}
+
+# Inspect `rpm-ostree status --json` once per run and cache both the booted
+# deployment's irlume state and the target deployment's local irlume specs.
+# Rules match crates/irlume-cli/src/immutable.rs:
+#   - requested-local-packages and requested-local-fileoverride-packages are
+#     always active layered specs (rpm-ostree leaves "packages": [] for local
+#     RPM layers).
+#   - requested-packages entries are filtered against "packages" when "packages"
+#     is explicitly present as an array, so an inactive request after rebasing
+#     onto a baked bootc image never misclassifies the host as layered.
+#   - container-image-reference or an ostree-image-*/ostree-unverified-* origin
+#     marks a bootc container image.
+#   - target local specs for --uninstall come from the pending/staged deployment
+#     when present (deployment 0 if booted is later, else the first non-booted
+#     staged deployment), otherwise from the booted deployment.
+load_ostree_irlume_info() {
+  [ "${ostree_info_loaded:-0}" -eq 0 ] || return 0
+  ostree_cached_state="unknown"
+  ostree_cached_local_specs=""
+  ostree_info_loaded=1
   if ! command -v rpm-ostree >/dev/null 2>&1; then
-    if [ "$query_mode" = "state" ]; then
-      if command -v bootc >/dev/null 2>&1; then
-        printf 'baked_bootc\n'
-      else
-        printf 'baked_ostree\n'
-      fi
+    if command -v bootc >/dev/null 2>&1; then
+      ostree_cached_state="baked_bootc"
+    else
+      ostree_cached_state="baked_ostree"
     fi
     return 0
   fi
-  ostree_json="$(rpm-ostree status --json 2>/dev/null)" || {
-    [ "$query_mode" != "state" ] || printf 'unknown\n'
-    return 0
-  }
-  printf '%s\n' "$ostree_json" | OSTREE_QUERY_MODE="$query_mode" awk '
+  ostree_json="$(rpm-ostree status --json 2>/dev/null)" || return 0
+  ostree_parsed="$(printf '%s\n' "$ostree_json" | awk '
     BEGIN {
-      buf = ""
-      mode = ENVIRON["OSTREE_QUERY_MODE"]
+      chunk = ""
+      chunk_lines = 0
+      n_chunks = 0
     }
     function is_irlume_spec(v) {
       return (v == "irlume" || v == "irlume.x86_64" || v ~ /^irlume-[0-9][A-Za-z0-9._:+~^-]*$/)
     }
-    { buf = buf $0 "\n" }
+    function is_container_origin(v) {
+      return (index(v, "ostree-image-") == 1 || index(v, "ostree-unverified-") == 1)
+    }
+    function is_watched_array(k) {
+      return (k == "packages" || k == "requested-packages" || k == "requested-local-packages" || k == "requested-local-fileoverride-packages")
+    }
+    {
+      chunk = chunk $0 "\n"
+      if (++chunk_lines >= 64) {
+        chunks[++n_chunks] = chunk
+        chunk = ""
+        chunk_lines = 0
+      }
+    }
     END {
+      if (chunk_lines > 0) chunks[++n_chunks] = chunk
+      while (n_chunks > 1) {
+        new_n = 0
+        for (k = 1; k <= n_chunks; k += 2) {
+          if (k + 1 <= n_chunks) chunks[++new_n] = chunks[k] chunks[k + 1]
+          else chunks[++new_n] = chunks[k]
+        }
+        n_chunks = new_n
+      }
+      buf = (n_chunks == 1) ? chunks[1] : ""
       n = length(buf)
       i = 1
       depth = 0
       in_deployments = 0
       in_dep = 0
+      dep_idx = 0
       dep_booted = 0
-      dep_layered = 0
+      dep_staged = 0
       dep_container = 0
-      dep_n_specs = 0
+      dep_has_packages = 0
+      dep_n_req = 0
       dep_n_local = 0
       found_booted = 0
+      booted_idx = 0
       booted_layered = 0
       booted_container = 0
-      booted_n_specs = 0
       booted_n_local = 0
+      first_n_local = 0
+      found_staged = 0
+      staged_n_local = 0
       parse_err = 0
 
       while (i <= n) {
@@ -401,22 +521,25 @@ ostree_booted_irlume_info() {
         }
         if (c == "\"") {
           i++
+          need_val = (depth == 1 || (depth == 3 && in_dep) || (depth == 4 && in_dep && stack[4] == "[" && is_watched_array(cur_key[3])))
           val = ""
           closed = 0
+          seg_start = i
           while (i <= n) {
             ch = substr(buf, i, 1)
             if (ch == "\\") {
+              if (need_val && i > seg_start) val = val substr(buf, seg_start, i - seg_start)
               i++
               if (i > n) { parse_err = 1; break }
-              esc = substr(buf, i, 1)
-              val = val esc
+              if (need_val) val = val substr(buf, i, 1)
               i++
+              seg_start = i
             } else if (ch == "\"") {
+              if (need_val && i > seg_start) val = val substr(buf, seg_start, i - seg_start)
               closed = 1
               i++
               break
             } else {
-              val = val ch
               i++
             }
           }
@@ -431,23 +554,19 @@ ostree_booted_irlume_info() {
             cur_key[depth] = val
             i = j + 1
           } else {
-            if (depth == 3 && in_dep && stack[3] == "{" && cur_key[3] == "container-image-reference" && val != "") {
-              dep_container = 1
+            if (depth == 3 && in_dep && stack[3] == "{") {
+              if (cur_key[3] == "container-image-reference" && val != "") {
+                dep_container = 1
+              } else if (cur_key[3] == "origin" && is_container_origin(val)) {
+                dep_container = 1
+              }
             }
             if (depth == 4 && in_dep && stack[4] == "[") {
-              if (cur_key[3] == "requested-packages" && is_irlume_spec(val)) {
-                dep_layered = 1
-                if (!(val in dep_seen_all)) {
-                  dep_seen_all[val] = 1
-                  dep_specs[++dep_n_specs] = val
-                }
-              }
-              if (cur_key[3] == "requested-local-packages" && is_irlume_spec(val)) {
-                dep_layered = 1
-                if (!(val in dep_seen_all)) {
-                  dep_seen_all[val] = 1
-                  dep_specs[++dep_n_specs] = val
-                }
+              if (cur_key[3] == "packages" && val != "") {
+                dep_active_pkgs[val] = 1
+              } else if (cur_key[3] == "requested-packages" && is_irlume_spec(val)) {
+                dep_req_irlume[++dep_n_req] = val
+              } else if ((cur_key[3] == "requested-local-packages" || cur_key[3] == "requested-local-fileoverride-packages") && is_irlume_spec(val)) {
                 if (!(val in dep_seen_local)) {
                   dep_seen_local[val] = 1
                   dep_local[++dep_n_local] = val
@@ -462,13 +581,17 @@ ostree_booted_irlume_info() {
           cur_key[depth] = ""
           if (depth == 3 && in_deployments && stack[2] == "[") {
             in_dep = 1
+            dep_idx++
             dep_booted = 0
-            dep_layered = 0
+            dep_staged = 0
             dep_container = 0
-            dep_n_specs = 0
+            dep_has_packages = 0
+            dep_n_req = 0
             dep_n_local = 0
-            delete dep_seen_all
+            delete dep_active_pkgs
+            delete dep_req_irlume
             delete dep_seen_local
+            delete dep_local
           }
           i++
         } else if (c == "[") {
@@ -478,6 +601,9 @@ ostree_booted_irlume_info() {
           if (depth == 2 && stack[1] == "{" && cur_key[1] == "deployments") {
             in_deployments = 1
           }
+          if (depth == 4 && in_dep && stack[3] == "{" && cur_key[3] == "packages") {
+            dep_has_packages = 1
+          }
           i++
         } else if (c == "}" || c == "]") {
           if (depth <= 0) { parse_err = 1; break }
@@ -486,14 +612,31 @@ ostree_booted_irlume_info() {
             break
           }
           if (depth == 3 && in_dep) {
-            if (dep_booted) {
+            dep_layered = (dep_n_local > 0) ? 1 : 0
+            if (!dep_layered) {
+              for (k = 1; k <= dep_n_req; k++) {
+                req = dep_req_irlume[k]
+                if (!dep_has_packages || (req in dep_active_pkgs) || ("irlume" in dep_active_pkgs)) {
+                  dep_layered = 1
+                  break
+                }
+              }
+            }
+            if (dep_idx == 1) {
+              first_n_local = dep_n_local
+              for (k = 1; k <= dep_n_local; k++) first_local[k] = dep_local[k]
+            }
+            if (dep_booted && !found_booted) {
               found_booted = 1
+              booted_idx = dep_idx
               booted_layered = dep_layered
               booted_container = dep_container
-              booted_n_specs = dep_n_specs
-              for (k = 1; k <= dep_n_specs; k++) booted_specs[k] = dep_specs[k]
               booted_n_local = dep_n_local
               for (k = 1; k <= dep_n_local; k++) booted_local[k] = dep_local[k]
+            } else if (!dep_booted && dep_staged && !found_staged) {
+              found_staged = 1
+              staged_n_local = dep_n_local
+              for (k = 1; k <= dep_n_local; k++) staged_local[k] = dep_local[k]
             }
             in_dep = 0
           }
@@ -519,43 +662,41 @@ ostree_booted_irlume_info() {
             }
           }
           if (tok == "") { parse_err = 1; break }
-          if (depth == 3 && in_dep && stack[3] == "{" && cur_key[3] == "booted" && tok == "true") {
-            dep_booted = 1
+          if (depth == 3 && in_dep && stack[3] == "{") {
+            if (cur_key[3] == "booted" && tok == "true") dep_booted = 1
+            else if (cur_key[3] == "staged" && tok == "true") dep_staged = 1
           }
           if (depth > 0 && stack[depth] == "{") cur_key[depth] = ""
         }
       }
-      if (mode == "state") {
-        if (parse_err || depth != 0 || !found_booted) {
-          print "unknown"
-        } else if (booted_layered) {
-          print "layered"
+      if (parse_err || depth != 0 || !found_booted) {
+        print "STATE unknown"
+      } else {
+        if (booted_layered) {
+          print "STATE layered"
         } else if (booted_container) {
-          print "baked_bootc"
+          print "STATE baked_bootc"
         } else {
-          print "baked_ostree"
+          print "STATE baked_ostree"
         }
-      } else if (!parse_err && depth == 0 && found_booted) {
-        if (mode == "specs") {
-          for (k = 1; k <= booted_n_specs; k++) print booted_specs[k]
-        } else if (mode == "local_specs") {
-          for (k = 1; k <= booted_n_local; k++) print booted_local[k]
+        if (booted_idx > 1) {
+          for (k = 1; k <= first_n_local; k++) print "LOCAL " first_local[k]
+        } else if (found_staged) {
+          for (k = 1; k <= staged_n_local; k++) print "LOCAL " staged_local[k]
+        } else {
+          for (k = 1; k <= booted_n_local; k++) print "LOCAL " booted_local[k]
         }
       }
     }
-  '
+  ')" || return 0
+  ostree_cached_state="$(printf '%s\n' "$ostree_parsed" | sed -n '1s/^STATE //p')"
+  [ -n "$ostree_cached_state" ] || ostree_cached_state="unknown"
+  ostree_cached_local_specs="$(printf '%s\n' "$ostree_parsed" | sed -n 's/^LOCAL //p')"
 }
 
 ostree_irlume_state() {
-  ostree_booted_irlume_info state
-}
-
-ostree_irlume_requested_specs() {
-  ostree_booted_irlume_info specs
-}
-
-ostree_irlume_local_specs() {
-  ostree_booted_irlume_info local_specs
+  load_ostree_irlume_info
+  printf '%s\n' "$ostree_cached_state"
 }
 
 # Validate a downloaded Copr .repo file before installing it into
@@ -580,7 +721,11 @@ validate_copr_repo_file() {
     }
     NR > 64 { invalid = 1; exit }
     /^[[:space:]]*$/ || /^[[:space:]]*#/ { next }
-    /^[[:space:]]*\[.*\][[:space:]]*$/ {
+    # Reject INI continuation lines: libdnf/rpm-ostree ConfigParser joins any
+    # non-blank, non-comment line starting with whitespace onto the previous
+    # option (such as gpgkey or baseurl), even if it contains "=".
+    /^[[:space:]]/ { invalid = 1; exit }
+    /^\[.*\]$/ {
       sec = $0
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", sec)
       if (sec != want_sec || sections > 0) {
@@ -641,21 +786,22 @@ validate_copr_repo_file() {
 }
 
 # Fetch, strictly validate, and atomically install the signed Copr .repo file
-# on Fedora Atomic / Universal Blue hosts. Returns 0 on install, 2 on network
-# or version unavailability (allowing verified release-RPM fallback), and exits
-# via die on tampered/invalid repo content or unsafe destination paths.
+# on Fedora Atomic / Universal Blue hosts. Exits via die on malformed
+# VERSION_ID, network unavailability, tampered/invalid repo content, or unsafe
+# destination paths.
 install_copr_repo_ostree() {
-  ver="$(fedora_ostree_major_version "${VERSION_ID:-}")" || return 2
+  ver="$(fedora_ostree_copr_chroot "${VERSION_ID:-}")" \
+    || die "Fedora Atomic family with a VERSION_ID that is not a Fedora release number; cannot pick a Copr repository."
   need tr
   need wc
   need install
-  copr_tmp="$(mktemp -d)" || die "could not create a temporary directory for the Copr repo file."
+  copr_tmp="$(mktemp_abs_dir)" || die "could not create a temporary directory for the Copr repo file."
   copr_tmp_file="${copr_tmp}/irlume.repo"
   copr_url="https://copr.fedorainfracloud.org/coprs/${REPO}/repo/fedora-${ver}/archledger-irlume-fedora-${ver}.repo"
-  if ! curl -fsSL --max-time 30 "$copr_url" -o "$copr_tmp_file" 2>/dev/null; then
+  if ! curl -fsSL --connect-timeout 15 --max-time 30 "$copr_url" -o "$copr_tmp_file" 2>/dev/null; then
     rm -rf "$copr_tmp"
     copr_tmp=""
-    return 2
+    die "could not fetch the signed Copr .repo file for fedora-${ver} (Copr outage or unsupported Fedora release). Fedora Atomic releases ship through Copr (https://copr.fedorainfracloud.org/coprs/${REPO}/); retry once Copr is back."
   fi
   if ! validate_copr_repo_file "$copr_tmp_file"; then
     die "downloaded Copr repository file failed validation (expected canonical section [${COPR_REPO_ID}], gpgcheck=1, and HTTPS download.copr.fedorainfracloud.org URLs); refusing to install into ${YUM_REPOS_DIR}."
@@ -738,8 +884,10 @@ handle_non_ostree_immutable() {
 # box with no gpg where the user accepts HTTPS+SHA256 only.
 fetch_sums() {
   d="$1"
-  fetch_run curl -fsSL "${RELEASE_BASE}/SHA256SUMS" -o "${d}/SHA256SUMS" \
+  fetch_partial="${d}/SHA256SUMS"
+  fetch_run curl -fsSL --connect-timeout 15 --max-time 60 "${RELEASE_BASE}/SHA256SUMS" -o "${d}/SHA256SUMS" \
     || die "could not fetch SHA256SUMS from the latest release."
+  fetch_partial=""
 
   if [ "${IRLUME_INSECURE_NO_SIG:-}" = "1" ]; then
     warn "IRLUME_INSECURE_NO_SIG=1 set: skipping GPG signature verification (HTTPS + SHA256 only)."
@@ -748,8 +896,10 @@ fetch_sums() {
 
   command -v gpg >/dev/null 2>&1 \
     || die "gpg is required to verify the release signature. Install gnupg, or (not recommended) set IRLUME_INSECURE_NO_SIG=1 to trust HTTPS + SHA256 only."
-  fetch_run curl -fsSL "${RELEASE_BASE}/SHA256SUMS.asc" -o "${d}/SHA256SUMS.asc" 2>/dev/null \
+  fetch_partial="${d}/SHA256SUMS.asc"
+  fetch_run curl -fsSL --connect-timeout 15 --max-time 60 "${RELEASE_BASE}/SHA256SUMS.asc" -o "${d}/SHA256SUMS.asc" 2>/dev/null \
     || die_verify "SHA256SUMS.asc not found for this release. Every irlume release is signed; a missing signature may mean the download was tampered with. Refusing to install."
+  fetch_partial=""
 
   # Throwaway keyring holding only the pinned key: nothing else can sign,
   # and the user's own keyring is never read or written.
@@ -774,6 +924,12 @@ fetch_sums() {
 fetch_publish() {
   rc="$1"
   trap - EXIT
+  # On a confirmed-stopped failed download (e.g. ENOSPC on /tmp), remove the
+  # partial downloaded file before writing the tiny completion record so a full
+  # filesystem cannot prevent publication and leak the download directory.
+  if [ "$rc" -ne 0 ] && [ "${fetch_keep:-}" != keep ] && [ -n "${fetch_partial:-}" ]; then
+    rm -f "$fetch_partial" 2>/dev/null || true
+  fi
   printf '%s %s\n' "$rc" "${fetch_keep:--}" > "$fetch_completion.part"
   mv "$fetch_completion.part" "$fetch_completion"
   if [ "${auto_tmp:-0}" -eq 1 ]; then
@@ -821,23 +977,19 @@ fetch_cancel() {
   esac
 }
 
-# Wait for publication before the first normal reap. The initial state is
-# finished so an already-published worker can be reaped without jobs being
-# queried. A terminal jobs report may consume Dash's saved status, and a
-# missing completion is therefore unknown, not success. Once read, the record
-# is the status authority: wait is reap-only and cannot turn it into 127.
+# Wait for publication by blocking directly on the background worker PID (no
+# busy-wait polling). In POSIX sh (both dash and bash), wait is immediately
+# interrupted by trapped HUP/INT/TERM signals so cancellation traps run without
+# delay. Once read, the published record is the sole status authority.
 fetch_wait() {
   fetch_wait_rc=0
   fetch_keep=""
   fetch_state=finished
-  while [ ! -f "$1" ]; do
-    fetch_job_state "$2"
-    case "$fetch_state" in
-      running) sleep 0.1 ;;
-      finished) break ;;
-      unknown) fetch_keep="keep"; return 1 ;;
-    esac
-  done
+  waited=0
+  if [ ! -f "$1" ] && [ -n "${!-}" ]; then
+    wait "${!-}" 2>/dev/null || true
+    waited=1
+  fi
   if [ ! -f "$1" ]; then
     fetch_keep="keep"
     return 1
@@ -846,12 +998,20 @@ fetch_wait() {
     fetch_wait_rc=1
     fetch_keep="keep"
   }
+  case "$fetch_wait_rc" in
+    ''|*[!0-9]*)
+      fetch_wait_rc=1
+      fetch_keep="keep"
+      ;;
+  esac
   case "$fetch_keep" in
     keep) [ "$fetch_wait_rc" -ne 0 ] || fetch_wait_rc=1 ;;
     -) ;;
     *) fetch_keep="keep"; fetch_wait_rc=1 ;;
   esac
-  wait "${!-}" 2>/dev/null || true
+  if [ "$waited" -eq 0 ] && [ -n "${!-}" ]; then
+    wait "${!-}" 2>/dev/null || true
+  fi
   return "$fetch_wait_rc"
 }
 
@@ -907,8 +1067,10 @@ fetch_run() {
   ) &
   command_rc=0
   fetch_wait "$fetch_command_done" "$fetch_command_report" || command_rc=$?
-  rm -f "$fetch_command_done" "$fetch_command_done.part" "$fetch_command_report" \
-    "$fetch_command_child_report"
+  if [ "$fetch_keep" != keep ]; then
+    rm -f "$fetch_command_done" "$fetch_command_done.part" "$fetch_command_report" \
+      "$fetch_command_child_report"
+  fi
   if [ "$command_rc" -gt 128 ]; then
     fetch_abort "$command_rc"
   fi
@@ -948,6 +1110,7 @@ fetch_verified() {
   tmp="${2:-}"
   auto_tmp=0
   fetch_keep=""
+  fetch_partial=""
   fetch_command_done=""
   fetch_command_report=""
   trap fetch_cleanup EXIT
@@ -956,24 +1119,21 @@ fetch_verified() {
   trap 'fetch_abort 143' TERM
   if [ -z "$tmp" ]; then
     auto_tmp=1
-    tmp="$(mktemp -d)" || die "could not create a temporary directory for the download."
-    case "$tmp" in
-      /*) ;;
-      *)
-        tmp="$(cd -- "$tmp" && pwd)" \
-          || die "could not resolve the temporary download directory."
-        ;;
-    esac
+    mk_rc=0
+    tmp="$(mktemp_abs_dir)" || mk_rc=$?
+    if [ "$mk_rc" -eq 2 ]; then
+      die "could not resolve the temporary download directory."
+    elif [ "$mk_rc" -ne 0 ]; then
+      die "could not create a temporary directory for the download."
+    fi
   fi
   fetch_sums "$tmp"
   # Anchored patterns: a future .sig/.sha256 sibling must never be selected
   # as "the package", and multiple matches are an error, not first-wins.
   # Anchored, asset-name-accurate patterns (must match the actual lane names:
-  # irlume_0.10.0_amd64.deb, irlume-0.10.0-1.fc44.x86_64.rpm,
-  # irlume-0.10.0-1-x86_64.pkg.tar.zst). The selinux noarch RPM must NOT match.
+  # irlume_0.10.0_amd64.deb, irlume-0.10.0-1-x86_64.pkg.tar.zst).
   case "$match" in
     '_amd64.deb')          re='^[0-9a-f]{64}[[:space:]]+irlume_[^/]*_amd64\.deb$' ;;
-    *'.x86_64.rpm')        re='^[0-9a-f]{64}[[:space:]]+irlume-[0-9][^/]*'"$(printf '%s' "$match" | sed 's/[.[\*^$]/\\&/g')"'$' ;;
     '_x86_64.pkg.tar.zst') re='^[0-9a-f]{64}[[:space:]]+irlume-[0-9][^/]*-x86_64\.pkg\.tar\.zst$' ;;
     *) re='^[0-9a-f]{64}[[:space:]]+[^/]*'"$(printf '%s' "$match" | sed 's/[.[\*^$]/\\&/g')"'$' ;;
   esac
@@ -989,8 +1149,10 @@ fetch_verified() {
     ''|.|..|*/*) die "the SHA256SUMS entry for '${match}' is not a plain file name; refusing to download it." ;;
   esac
   say "downloading ${name} ..."
-  fetch_run curl -fSL --progress-bar "${RELEASE_BASE}/${name}" -o "${tmp}/${name}" \
+  fetch_partial="${tmp}/${name}"
+  fetch_run curl -fSL --connect-timeout 15 --speed-limit 1024 --speed-time 60 --progress-bar "${RELEASE_BASE}/${name}" -o "${tmp}/${name}" \
     || die "download of ${name} failed."
+  fetch_partial=""
   say "verifying checksum ..."
   ( cd "$tmp" && printf '%s\n' "$line" | sha256sum -c - >/dev/null 2>&1 ) \
     || die_verify "CHECKSUM MISMATCH on ${name}; refusing to install."
@@ -1005,22 +1167,17 @@ fetch_verified() {
 # command substitution. download_dir remains owned on every failure path.
 fetch_release() {
   fetch_keep=""
-  download_dir="$(mktemp -d)" || {
+  mk_rc=0
+  download_dir="$(mktemp_abs_dir)" || mk_rc=$?
+  if [ "$mk_rc" -eq 2 ]; then
+    download_dir=""
+    printf '\033[1;31m[irlume]\033[0m %s\n' "could not resolve the temporary download directory." >&2
+    return 1
+  elif [ "$mk_rc" -ne 0 ]; then
+    download_dir=""
     printf '\033[1;31m[irlume]\033[0m %s\n' "could not create a temporary directory for the download." >&2
     return 1
-  }
-  case "$download_dir" in
-    /*) ;;
-    *)
-      if ! abs_download_dir="$(cd -- "$download_dir" && pwd)"; then
-        rm -rf -- "$download_dir" 2>/dev/null || true
-        download_dir=""
-        printf '\033[1;31m[irlume]\033[0m %s\n' "could not resolve the temporary download directory." >&2
-        return 1
-      fi
-      download_dir="$abs_download_dir"
-      ;;
-  esac
+  fi
   fetch_done="${download_dir}/.fetch-complete"
   fetch_job_report="${download_dir}/.fetch-jobs"
   fetch_rc=0
@@ -1071,44 +1228,6 @@ rpm_installed_evr() {
   rpm_evr_from_query "$rpm_evr_raw"
 }
 
-# Validate an RPM Epoch:Version-Release string strictly before passing its
-# components to rpm --eval so no macro or Lua metacharacters can enter.
-rpm_evr_valid() {
-  case "$1" in
-    ''|*[!0-9A-Za-z.:+~^_-]*) return 1 ;;
-  esac
-  rpm_e="${1%%:*}"
-  rpm_vr="${1#*:}"
-  [ "$rpm_e" != "$1" ] || return 1
-  rpm_v="${rpm_vr%%-*}"
-  rpm_r="${rpm_vr#*-}"
-  [ "$rpm_v" != "$rpm_vr" ] || return 1
-  case "$rpm_e" in ''|*[!0-9]*) return 1 ;; esac
-  case "$rpm_v" in ''|*:*|*-*) return 1 ;; esac
-  case "$rpm_r" in ''|*:*|*-*) return 1 ;; esac
-  return 0
-}
-
-# Compare two RPM Epoch:Version-Release strings using numeric epoch order
-# followed by rpm's built-in rpm.vercmp on version then release.
-# Prints -1 (cand < have), 0 (equal), or 1 (cand > have).
-rpm_compare_evr() {
-  rpm_evr_valid "$1" || die "could not parse RPM version '${1}'."
-  rpm_evr_valid "$2" || die "could not parse RPM version '${2}'."
-  if [ "$1" = "$2" ]; then
-    printf '0\n'
-    return 0
-  fi
-  rpm_ce="${1%%:*}"; rpm_cvr="${1#*:}"; rpm_cv="${rpm_cvr%%-*}"; rpm_cr="${rpm_cvr#*-}"
-  rpm_he="${2%%:*}"; rpm_hvr="${2#*:}"; rpm_hv="${rpm_hvr%%-*}"; rpm_hr="${rpm_hvr#*-}"
-  rpm_ecmp="$(awk -v a="$rpm_ce" -v b="$rpm_he" 'BEGIN { if (a + 0 < b + 0) print -1; else if (a + 0 > b + 0) print 1; else print 0 }')"
-  if [ "$rpm_ecmp" != "0" ]; then
-    printf '%s\n' "$rpm_ecmp"
-    return 0
-  fi
-  rpm --eval "%{lua: local c = rpm.vercmp('${rpm_cv}', '${rpm_hv}'); if c == 0 then c = rpm.vercmp('${rpm_cr}', '${rpm_hr}') end; print(c)}"
-}
-
 apt_install_ppa() {
   if force_reinstall; then
     $SUDO apt-get install -y --reinstall "$@"
@@ -1117,20 +1236,33 @@ apt_install_ppa() {
   fi
 }
 
-# On Fedora/RHEL, `dnf reinstall` requires the exact currently installed NEVR
-# and fails when Copr carries a newer build. Under IRLUME_FORCE=1 on an
-# existing RPM, run `dnf upgrade` first and only run `dnf reinstall` if the
-# installed EVR did not change.
+# On Fedora, `dnf reinstall` requires the exact currently installed NEVR and
+# fails when Copr carries a newer build or lacks a newer local/test build.
+# Under IRLUME_FORCE=1 on an existing RPM, run `dnf upgrade` first; if the
+# installed EVR did not change, verify Copr actually carries that EVR before
+# calling `dnf reinstall` so a newer local build is never misreported as a
+# Copr outage.
 dnf_install_copr() {
   if force_reinstall && rpm_installed; then
+    was_installed=1
     rpm_before="$(rpm_installed_evr || true)"
     $SUDO dnf -y upgrade "$@" || return $?
     rpm_after="$(rpm_installed_evr || true)"
     if [ -n "$rpm_before" ] && [ "$rpm_after" = "$rpm_before" ]; then
-      $SUDO dnf -y reinstall "$@"
+      avail_evrs="$($SUDO dnf -q repoquery --available --queryformat '%{epoch}:%{version}-%{release}\n' "$@" 2>/dev/null || true)"
+      if [ -n "$avail_evrs" ] && ! printf '%s\n' "$avail_evrs" | grep -qxF -- "$rpm_before"; then
+        say "installed RPM ${rpm_before} is not available in Copr (newer local or test build?); refusing to downgrade."
+        return 0
+      fi
+      $SUDO dnf -y reinstall "$@" || return $?
     fi
+    did_install=1
   else
-    $SUDO dnf -y install "$@"
+    if rpm_installed; then
+      was_installed=1
+    fi
+    $SUDO dnf -y install "$@" || return $?
+    did_install=1
   fi
 }
 
@@ -1142,6 +1274,27 @@ deb_status_from_query() {
 deb_version_from_query() {
   printf '%s\n' "$1" \
     | awk -F '\t' 'NR == 1 && NF == 2 && ($1 == "install ok installed" || $1 == "hold ok installed") && $2 != "" { v = $2 } END { if (NR == 1 && v != "") print v }'
+}
+
+deb_any_version_from_query() {
+  printf '%s\n' "$1" \
+    | awk -F '\t' 'NR == 1 && NF == 2 && $2 != "" { v = $2 } END { if (NR == 1 && v != "") print v }'
+}
+
+deb_is_broken_state() {
+  case "${1:-}" in
+    *" half-installed"|*" half-configured"|*" unpacked"|*" triggers-awaited"|*" triggers-pending")
+      return 0
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+deb_is_held_state() {
+  case "${1:-}" in
+    "hold "*) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 deb_version_installed() {
@@ -1235,115 +1388,62 @@ install_deb_release() {
       die "could not query installed Debian package state via dpkg-query (exit ${deb_query_rc})."
       ;;
   esac
+  [ -z "$have" ] || was_installed=1
+  if deb_is_broken_state "$deb_status"; then
+    broken_ver="$(deb_any_version_from_query "$deb_query_out")"
+    if deb_is_held_state "$deb_status"; then
+      die "irlume ${broken_ver:-installed} is held by apt/dpkg (${deb_status}); refusing automatic change to ${cand}. Unhold it first with: sudo apt-mark unhold irlume"
+    fi
+    if [ -n "$broken_ver" ]; then
+      need dpkg
+      broken_cmp_rc=0
+      dpkg --compare-versions "$cand" lt "$broken_ver" || broken_cmp_rc=$?
+      case "$broken_cmp_rc" in
+        0)
+          die "release .deb ${cand} is older than broken installed irlume ${broken_ver} (${deb_status}); refusing to downgrade. Repair the existing package with: sudo dpkg --configure -a && sudo apt-get install -f"
+          ;;
+        1) ;;
+        *)
+          die "dpkg --compare-versions failed comparing ${cand} against broken installed ${broken_ver}."
+          ;;
+      esac
+    fi
+  fi
   if ! should_install_deb "$cand" "$have"; then
     if force_reinstall; then
       say "release .deb ${cand} is older than the installed ${have}; refusing to downgrade."
     else
       say "release .deb ${cand} is not newer than the installed ${have}; already current."
     fi
-    download_dir=""
     rm -rf "$(dirname "$deb")"
+    download_dir=""
     return 0
   fi
-  if [ "$deb_status" = "hold ok installed" ]; then
-    die "irlume ${have} is held by apt/dpkg; refusing automatic upgrade to ${cand}. Unhold it first with: sudo apt-mark unhold irlume"
+  if deb_is_held_state "$deb_status"; then
+    die "irlume ${have:-$(deb_any_version_from_query "$deb_query_out")} is held by apt/dpkg; refusing automatic upgrade to ${cand}. Unhold it first with: sudo apt-mark unhold irlume"
   fi
-  if [ "$deb_recover" = "recover" ]; then
-    # Restrict destructive recovery strictly to explicitly recognized broken
-    # installation states, and only after the verified replacement .deb is
-    # already on disk. Never purge residual config-files, healthy or held
-    # packages, or failed/empty dpkg-query results.
-    case "$deb_status" in
-      "install ok half-installed"|"install reinstreq half-installed"|\
-      "install ok half-configured"|"install reinstreq half-configured"|\
-      "install ok unpacked"|"install reinstreq unpacked")
-        warn "cleaning up broken Debian package state (${deb_status}) before installing verified .deb."
-        $SUDO apt-get purge -y irlume >/dev/null 2>&1 || true
-        ;;
-    esac
-  fi
-  if force_reinstall; then
+  if [ "$deb_recover" = "recover" ] && deb_is_broken_state "$deb_status"; then
+    # Repair broken installation states non-destructively via apt-get -f
+    # instead of apt-get purge so irlume-kcm, user conffiles, and
+    # /var/cache/irlume stay intact.
+    warn "repairing broken Debian package state (${deb_status}) non-destructively with verified .deb."
+    if force_reinstall; then
+      install_verified apt-get install -f -y --reinstall "$deb"
+    else
+      install_verified apt-get install -f -y "$deb"
+    fi
+  elif force_reinstall; then
     install_verified apt-get install -y --reinstall "$deb"
   else
     install_verified apt-get install -y "$deb"
   fi
-}
-
-install_rpm_release() {
-  # Match a release RPM for this Fedora release, when one is published
-  # (the last release RPMs were v0.11.1's fc43/fc44 x86_64 builds).
-  ver="${VERSION_ID:-}"
-  [ -n "$ver" ] || die "Fedora family without VERSION_ID; cannot pick a release RPM. Install from Copr when it is back."
-  # A Fedora release number is digits (VERSION_ID=44), as is the N of the
-  # .fcN a release RPM's name carries, so any other value names no release
-  # RPM and stops here.
-  case "$ver" in
-    *[!0123456789]*) die "Fedora family with a VERSION_ID that is not a Fedora release number; cannot pick a release RPM. Install from Copr when it is back." ;;
-  esac
-  fetch_release ".fc${ver}.x86_64.rpm" || \
-    die "no verified release RPM for fc${ver}; the lines above say why. Install from Copr when it is back."
-  rpm_path="$fetch_result"
-  need rpm
-  rpm_query_rc=0
-  rpm_have_out="$(rpm -q --qf '%{EPOCHNUM}:%{VERSION}-%{RELEASE}\n' irlume 2>/dev/null)" || rpm_query_rc=$?
-  have_evr=""
-  case "$rpm_query_rc" in
-    0)
-      have_evr="$(rpm_evr_from_query "$rpm_have_out")" \
-        || die "could not parse installed RPM version from rpm -q irlume."
-      ;;
-    1)
-      have_evr=""
-      ;;
-    *)
-      die "could not query installed RPM version via rpm -q irlume (exit ${rpm_query_rc})."
-      ;;
-  esac
-  if [ -n "$have_evr" ]; then
-    rpm_cand_out="$(rpm -qp --nosignature --qf '%{EPOCHNUM}:%{VERSION}-%{RELEASE}\n' "${rpm_path}" 2>/dev/null)" \
-      || die "could not query candidate release RPM metadata via rpm -qp."
-    cand_evr="$(rpm_evr_from_query "$rpm_cand_out")" \
-      || die "could not parse candidate release RPM version from rpm -qp."
-    rpm_cmp_rc=0
-    rpm_cmp="$(rpm_compare_evr "$cand_evr" "$have_evr")" || rpm_cmp_rc=$?
-    [ "$rpm_cmp_rc" -eq 0 ] || die "rpm version comparison failed comparing ${cand_evr} against installed ${have_evr}."
-    case "$rpm_cmp" in
-      1)
-        install_verified dnf -y install "${rpm_path}"
-        return 0
-        ;;
-      0)
-        if force_reinstall; then
-          install_verified dnf -y reinstall "${rpm_path}"
-          return 0
-        fi
-        say "release RPM ${cand_evr} is not newer than the installed ${have_evr}; already current."
-        download_dir=""
-        rm -rf "$(dirname "$rpm_path")"
-        return 0
-        ;;
-      -1)
-        if force_reinstall; then
-          say "release RPM ${cand_evr} is older than the installed ${have_evr}; refusing to downgrade."
-        else
-          say "release RPM ${cand_evr} is not newer than the installed ${have_evr}; already current."
-        fi
-        download_dir=""
-        rm -rf "$(dirname "$rpm_path")"
-        return 0
-        ;;
-      *)
-        die "unexpected rpm version comparison output '${rpm_cmp}' comparing ${cand_evr} against installed ${have_evr}."
-        ;;
-    esac
-  fi
-  install_verified dnf -y install "${rpm_path}"
+  did_install=1
 }
 
 ostree_refuse_if_baked() {
   rpm_installed || return 0
-  ostree_state="$(ostree_irlume_state)"
-  case "$ostree_state" in
+  load_ostree_irlume_info
+  case "$ostree_cached_state" in
     layered) return 0 ;;
     baked_bootc)
       die "irlume is baked into the bootc base image (not layered via rpm-ostree). Refusing to layer over it; update via 'sudo bootc upgrade' or rebuild your Containerfile. See https://github.com/${REPO}/blob/main/docs/user/IMMUTABLE.md"
@@ -1357,46 +1457,15 @@ ostree_refuse_if_baked() {
   esac
 }
 
-# Replace any existing booted irlume spec(s) atomically when installing a local
-# verified release RPM via rpm-ostree (rpm-ostree refuses a second local/repo
-# irlume request unless the existing spec is passed to --uninstall in the same
-# transaction).
-ostree_install_verified_rpm() {
-  rpm_target="$1"
-  existing_specs="$2"
-  ostree_nl='
-'
-  set -- rpm-ostree install --idempotent
-  rest="$existing_specs"
-  while [ -n "$rest" ]; do
-    case "$rest" in
-      *"$ostree_nl"*)
-        spec="${rest%%"$ostree_nl"*}"
-        rest="${rest#*"$ostree_nl"}"
-        ;;
-      *)
-        spec="$rest"
-        rest=""
-        ;;
-    esac
-    [ -n "$spec" ] || continue
-    set -- "$@" --uninstall "$spec"
-  done
-  set -- "$@" "$rpm_target"
-  install_verified "$@"
-}
-
 # Layer irlume from Copr via rpm-ostree. If irlume was previously layered from a
-# local release RPM, atomically uninstall that local spec in the same
-# transaction to migrate back to Copr. Uses --unchanged-exit-77 so an already-
-# requested Copr package does not falsely claim a new staged deployment.
-# Returns 0 when staged, 77 when already requested, or another non-zero code on
-# Copr/rpm-ostree failure (triggering verified release-RPM fallback).
+# local RPM (regular or --force-replacefiles), atomically uninstall that local
+# spec in the same transaction to migrate to Copr. Uses --unchanged-exit-77 so
+# an already-requested Copr package does not falsely claim a new staged
+# deployment. Returns 0 when staged, 77 when already requested, or another
+# non-zero code on Copr/rpm-ostree failure.
 ostree_install_copr_irlume() {
-  local_specs=""
-  if rpm_installed; then
-    local_specs="$(ostree_irlume_local_specs)"
-  fi
+  load_ostree_irlume_info
+  local_specs="$ostree_cached_local_specs"
   ostree_nl='
 '
   set -- rpm-ostree install --idempotent --unchanged-exit-77
@@ -1421,99 +1490,52 @@ ostree_install_copr_irlume() {
   return "$ostree_copr_rc"
 }
 
-install_rpm_ostree_release() {
-  ver_raw="${VERSION_ID:-}"
-  [ -n "$ver_raw" ] || die "Fedora Atomic family without VERSION_ID; cannot pick a release RPM. Install from Copr when it is back."
-  ver="$(fedora_ostree_major_version "$ver_raw")" \
-    || die "Fedora family with a VERSION_ID that is not a Fedora release number; cannot pick a release RPM. Install from Copr when it is back."
-  need rpm
-  need rpm-ostree
-  ostree_refuse_if_baked
-  fetch_release ".fc${ver}.x86_64.rpm" || \
-    die "no verified release RPM for fc${ver}; the lines above say why. Install from Copr when it is back."
-  rpm_path="$fetch_result"
-  rpm_query_rc=0
-  rpm_have_out="$(rpm -q --qf '%{EPOCHNUM}:%{VERSION}-%{RELEASE}\n' irlume 2>/dev/null)" || rpm_query_rc=$?
-  have_evr=""
-  case "$rpm_query_rc" in
-    0)
-      have_evr="$(rpm_evr_from_query "$rpm_have_out")" \
-        || die "could not parse installed RPM version from rpm -q irlume."
-      ;;
-    1)
-      have_evr=""
-      ;;
-    *)
-      die "could not query installed RPM version via rpm -q irlume (exit ${rpm_query_rc})."
-      ;;
-  esac
-  if [ -n "$have_evr" ]; then
-    rpm_cand_out="$(rpm -qp --nosignature --qf '%{EPOCHNUM}:%{VERSION}-%{RELEASE}\n' "${rpm_path}" 2>/dev/null)" \
-      || die "could not query candidate release RPM metadata via rpm -qp."
-    cand_evr="$(rpm_evr_from_query "$rpm_cand_out")" \
-      || die "could not parse candidate release RPM version from rpm -qp."
-    rpm_cmp_rc=0
-    rpm_cmp="$(rpm_compare_evr "$cand_evr" "$have_evr")" || rpm_cmp_rc=$?
-    [ "$rpm_cmp_rc" -eq 0 ] || die "rpm version comparison failed comparing ${cand_evr} against installed ${have_evr}."
-    case "$rpm_cmp" in
-      1)
-        ostree_existing="$(ostree_irlume_requested_specs)"
-        ostree_install_verified_rpm "${rpm_path}" "$ostree_existing"
-        ostree_staged=1
-        return 0
-        ;;
-      0)
-        if force_reinstall; then
-          ostree_existing="$(ostree_irlume_requested_specs)"
-          ostree_install_verified_rpm "${rpm_path}" "$ostree_existing"
-          ostree_staged=1
-          return 0
-        fi
-        say "release RPM ${cand_evr} is not newer than the installed ${have_evr}; already current."
-        download_dir=""
-        rm -rf "$(dirname "$rpm_path")"
-        return 0
-        ;;
-      -1)
-        if force_reinstall; then
-          say "release RPM ${cand_evr} is older than the installed ${have_evr}; refusing to downgrade."
-        else
-          say "release RPM ${cand_evr} is not newer than the installed ${have_evr}; already current."
-        fi
-        download_dir=""
-        rm -rf "$(dirname "$rpm_path")"
-        return 0
-        ;;
-      *)
-        die "unexpected rpm version comparison output '${rpm_cmp}' comparing ${cand_evr} against installed ${have_evr}."
-        ;;
-    esac
+# Ensure the pinned irlume release signing key is in the current user's gpg
+# keyring (and up to date if its expiration was renewed) before makepkg/AUR
+# helpers verify the signed git tag in PKGBUILD.
+ensure_arch_signing_key() {
+  need gpg
+  if ! gpg --batch --list-keys "$KEY_FP" >/dev/null 2>&1; then
+    say "importing the pinned irlume signing key (${KEY_FP}) for makepkg tag verification."
   fi
-  install_verified rpm-ostree install --idempotent "${rpm_path}"
-  ostree_staged=1
+  printf '%s\n' "$KEY_ASC" | gpg --batch --import >/dev/null 2>&1 \
+    || die "could not import the pinned irlume signing key ${KEY_FP} into your gpg keyring."
 }
 
 install_pkg_release() {
   need pacman
   need vercmp
-  fetch_release '_x86_64.pkg.tar.zst'
-  pkg="$fetch_result"
-  cand="$(basename "$pkg" | sed -n 's/^irlume-\(.*\)-x86_64.pkg.tar.zst$/\1/p')"
-  [ -n "$cand" ] || die "could not parse the release package filename: $(basename "$pkg")"
   arch_query_rc=0
-  arch_query_err="${download_dir}/.pacman-query.err"
-  arch_query_out="$(cd -- "$download_dir" && LC_ALL=C pacman -Q irlume 2>"$arch_query_err")" || arch_query_rc=$?
+  arch_query_err="$(mktemp)" || die "could not create a temporary file for pacman query."
+  case "$arch_query_err" in
+    /*) ;;
+    *) arch_query_err="$(pwd)/$arch_query_err" ;;
+  esac
+  arch_query_out="$(cd / && LC_ALL=C pacman -Q irlume 2>"$arch_query_err")" || arch_query_rc=$?
   arch_err_text="$(grep -v '^warning: ' "$arch_query_err" 2>/dev/null || true)"
   rm -f "$arch_query_err"
+  arch_query_err=""
+  have_pkg=""
+  have=""
   if [ "$arch_query_rc" -eq 0 ]; then
+    have_pkg="$(printf '%s\n' "$arch_query_out" | awk 'NR == 1 && NF == 2 { p = $1 } END { if (NR == 1 && p != "") print p; else exit 1 }')" \
+      || die "could not parse installed Arch package version from pacman -Q irlume."
     have="$(printf '%s\n' "$arch_query_out" | awk 'NR == 1 && NF == 2 { v = $2 } END { if (NR == 1 && v != "") print v; else exit 1 }')" \
       || die "could not parse installed Arch package version from pacman -Q irlume."
+    if [ "$have_pkg" != "irlume" ]; then
+      die "installed Arch package '${have_pkg} ${have}' conflicts with release package 'irlume' (pacman -U --noconfirm cannot replace it). Remove '${have_pkg}' first (sudo pacman -R ${have_pkg}) or update via your AUR helper."
+    fi
+    was_installed=1
   elif [ "$arch_query_rc" -eq 1 ] && [ -z "$arch_query_out" ] \
        && [ "$arch_err_text" = "error: package 'irlume' was not found" ]; then
     have=""
   else
     die "could not query installed Arch package version via pacman -Q irlume."
   fi
+  fetch_release '_x86_64.pkg.tar.zst'
+  pkg="$fetch_result"
+  cand="$(basename "$pkg" | sed -n 's/^irlume-\(.*\)-x86_64.pkg.tar.zst$/\1/p')"
+  [ -n "$cand" ] || die "could not parse the release package filename: $(basename "$pkg")"
   if [ -n "$have" ]; then
     arch_cmp_rc=0
     arch_cmp="$(vercmp "$cand" "$have")" || arch_cmp_rc=$?
@@ -1523,8 +1545,8 @@ install_pkg_release() {
       0)
         if ! force_reinstall; then
           say "release package ${cand} is not newer than the installed ${have}; already current."
-          download_dir=""
           rm -rf "$(dirname "$pkg")"
+          download_dir=""
           return 0
         fi
         ;;
@@ -1534,8 +1556,8 @@ install_pkg_release() {
         else
           say "release package ${cand} is not newer than the installed ${have}; already current."
         fi
-        download_dir=""
         rm -rf "$(dirname "$pkg")"
+        download_dir=""
         return 0
         ;;
       *)
@@ -1544,15 +1566,25 @@ install_pkg_release() {
     esac
   fi
   install_verified pacman -U --noconfirm "$pkg"
+  did_install=1
 }
 
 # Newest verified release package for THIS distro, upgrade-only. Used by
 # IRLUME_UPDATE=1 when the primary lane is unavailable (outage) and a newer
 # release (e.g. a security fix) already exists on GitHub.
 update_from_release() {
-  [ -r /etc/os-release ] || die "cannot read /etc/os-release; unsupported system."
-  # shellcheck disable=SC1091
-  . /etc/os-release
+  arch="$(uname -m)"
+  [ "$arch" = "x86_64" ] || die "irlume ships x86-64 packages only; '$arch' is not supported yet."
+  if [ -z "${os_release_file:-}" ]; then
+    os_release_file="$(os_release_path)" || die "cannot read /etc/os-release or /usr/lib/os-release; unsupported system."
+    ID=""
+    ID_LIKE=""
+    VERSION_ID=""
+    VERSION_CODENAME=""
+    REDHAT_SUPPORT_PRODUCT_VERSION=""
+    # shellcheck disable=SC1090
+    . "$os_release_file"
+  fi
   family=" ${ID:-} ${ID_LIKE:-} "
   immutable_kind="$(detect_immutable_kind)"
   case "$immutable_kind" in
@@ -1560,39 +1592,42 @@ update_from_release() {
       handle_non_ostree_immutable "$immutable_kind"
       ;;
     ostree)
-      need curl
-      need sha256sum
-      need env
-      need mv
       if ! command -v rpm-ostree >/dev/null 2>&1; then
         die "bootc/ostree host without rpm-ostree; update via 'sudo bootc upgrade' or rebuild your Containerfile. See https://github.com/${REPO}/blob/main/docs/user/IMMUTABLE.md"
       fi
-      case "$family" in
-        *" fedora "*) ;;
-        *) die "rpm-ostree host (ID=${ID:-?}) has no Fedora release RPM lane; update via your image build. See https://github.com/${REPO}/blob/main/docs/user/IMMUTABLE.md" ;;
-      esac
-      ostree_staged=0
-      install_rpm_ostree_release
-      if [ "$ostree_staged" -eq 1 ]; then
-        say "release-lane update staged in a new rpm-ostree deployment. Reboot to activate it:"
-        say "  systemctl reboot"
-      else
-        say "release-lane update complete."
+      ostree_refuse_if_baked
+      if is_fedora_family; then
+        die "Fedora Atomic updates ship through Copr, not GitHub release RPMs. Run: sudo rpm-ostree upgrade (or irlume update)."
       fi
-      exit 0
+      die "rpm-ostree host (ID=${ID:-?}) is not Fedora-based; update via your image build. See https://github.com/${REPO}/blob/main/docs/user/IMMUTABLE.md"
       ;;
   esac
+  if is_fedora_family; then
+    die "Fedora updates ship through Copr, not GitHub release RPMs. Run: sudo dnf upgrade irlume (or irlume update)."
+  fi
+  if is_el_family; then
+    die "RHEL/CentOS/Rocky/AlmaLinux (ID=${ID:-?}) is not supported; Copr builds Fedora chroots only. See the manual instructions at https://github.com/${REPO}#install"
+  fi
   need curl
   need sha256sum
   need env
   need mv
   case "$family" in
-    *" debian "*|*" ubuntu "*) install_deb_release ;;
-    *" fedora "*|*" rhel "*|*" centos "*) install_rpm_release ;;
-    *" arch "*|*" archlinux "*) install_pkg_release ;;
+    *" debian "*|*" ubuntu "*)
+      ensure_sudo
+      install_deb_release
+      ;;
+    *" arch "*|*" archlinux "*)
+      ensure_sudo
+      install_pkg_release
+      ;;
     *) die "unrecognised distro (ID=${ID:-?}); no release-lane update available." ;;
   esac
-  say "release-lane update complete."
+  if [ "$did_install" -eq 1 ]; then
+    say "release-lane update complete."
+  else
+    say "Nothing was changed."
+  fi
   exit 0
 }
 
@@ -1604,10 +1639,14 @@ update_from_release() {
 # way: a machine the PPA does not serve must not be left a source apt cannot
 # use.
 ppa_serves() {
-  ppa_index="$(mktemp)"
+  ppa_index="$(mktemp)" || {
+    ppa_index=""
+    warn "could not create a temporary file to check the Ubuntu PPA."
+    return 2
+  }
   answer=2
   curl_status=0
-  http_status=$(curl -fsS --max-time 15 -w '%{http_code}' -o "$ppa_index" \
+  http_status=$(curl -fsS --connect-timeout 15 --max-time 15 -w '%{http_code}' -o "$ppa_index" \
       "https://ppa.launchpadcontent.net/${REPO}/ubuntu/dists/$1/main/binary-amd64/Packages.gz" 2>/dev/null) || curl_status=$?
   if [ "$curl_status" -eq 0 ]; then
     if gzip -t "$ppa_index" 2>/dev/null; then
@@ -1637,10 +1676,17 @@ main() {
   fetch_result=""
   fetch_done=""
   fetch_job_report=""
+  fetch_partial=""
   ppa_index=""
+  arch_query_err=""
   copr_tmp=""
   copr_stage=""
   ostree_staged=0
+  ostree_info_loaded=0
+  ostree_cached_state=""
+  ostree_cached_local_specs=""
+  did_install=0
+  was_installed=0
   # Next, so every later ordinary exit runs it. A $(...) subshell does not.
   trap on_exit EXIT
   # Route signals through it too. install_verified resets dispositions only
@@ -1649,14 +1695,29 @@ main() {
   trap 'exit 130' INT
   trap 'exit 143' TERM
 
-  # NixOS is declarative and never mutates the host from install.sh (needs no sudo).
-  if [ -r /etc/os-release ]; then
-    # shellcheck disable=SC1091
-    early_id="$(unset ID; . /etc/os-release 2>/dev/null; printf '%s' "${ID:-}")"
-    if [ "$early_id" = "nixos" ]; then
-      handle_non_ostree_immutable nixos
-    fi
+  # Load os-release (preferring /etc/os-release, falling back to
+  # /usr/lib/os-release per os-release(5)) and handle read-only non-OSTree
+  # hosts (NixOS, SteamOS, openSUSE Atomic, Vanilla OS, generic read-only /usr)
+  # BEFORE checking sudo or architecture, because they never mutate the host.
+  os_release_file=""
+  ID=""
+  ID_LIKE=""
+  VERSION_ID=""
+  VERSION_CODENAME=""
+  REDHAT_SUPPORT_PRODUCT_VERSION=""
+  if os_release_file="$(os_release_path)"; then
+    # shellcheck disable=SC1090
+    . "$os_release_file"
   fi
+  immutable_kind="$(detect_immutable_kind)"
+  case "$immutable_kind" in
+    nixos|steamos|transactional|abroot|readonly-usr)
+      handle_non_ostree_immutable "$immutable_kind"
+      ;;
+  esac
+
+  arch="$(uname -m)"
+  [ "$arch" = "x86_64" ] || die "irlume ships x86-64 packages only; '$arch' is not supported yet."
 
   # Privilege: run package commands as root, via sudo when not already root.
   SUDO=""
@@ -1667,6 +1728,10 @@ main() {
 
   # Already installed? Stop before touching anything, and say how it got there.
   if command -v irlume >/dev/null 2>&1; then
+    was_installed=1
+    if [ -e "$OSTREE_BOOTED" ] && rpm_installed; then
+      load_ostree_irlume_info
+    fi
     have="$(irlume --version 2>/dev/null || echo irlume)"
     where="$(command -v irlume)"
     say "already installed: ${have} via $(install_channel "$where")."
@@ -1688,20 +1753,8 @@ main() {
     fi
   fi
 
-  arch="$(uname -m)"
-  [ "$arch" = "x86_64" ] || die "irlume ships x86-64 packages only; '$arch' is not supported yet."
-  [ -r /etc/os-release ] || die "cannot read /etc/os-release; unsupported system."
-  # shellcheck disable=SC1091
-  . /etc/os-release
+  [ -n "$os_release_file" ] || die "cannot read /etc/os-release or /usr/lib/os-release; unsupported system."
   family=" ${ID:-} ${ID_LIKE:-} "
-
-  # Detect immutable/image-based hosts BEFORE running any mutable package manager.
-  immutable_kind="$(detect_immutable_kind)"
-  case "$immutable_kind" in
-    nixos|steamos|transactional|abroot|readonly-usr)
-      handle_non_ostree_immutable "$immutable_kind"
-      ;;
-  esac
 
   need curl
   need sha256sum
@@ -1720,82 +1773,85 @@ main() {
       handle_non_ostree_immutable readonly-usr
     fi
     ostree_refuse_if_baked
-    case "$family" in
-      *" fedora "*)
-        say "Fedora Atomic / Universal Blue (rpm-ostree): installing from the signed Copr repo."
-        copr_rc=0
-        install_copr_repo_ostree || copr_rc=$?
-        if [ "$copr_rc" -eq 0 ]; then
-          ostree_rc=0
-          ostree_install_copr_irlume || ostree_rc=$?
-          if [ "$ostree_rc" -eq 0 ]; then
-            say "staged irlume from the signed Copr repo."
-            ostree_staged=1
-          elif [ "$ostree_rc" -eq 77 ]; then
-            say "irlume is already requested in the current deployment (run 'sudo rpm-ostree upgrade' to pull newer Copr builds)."
-            ostree_staged=0
-          else
-            warn "Copr lane unavailable (outage?); falling back to the checksum+signature-verified release RPM."
-            install_rpm_ostree_release
-          fi
-        else
-          warn "Copr lane unavailable (outage?); falling back to the checksum+signature-verified release RPM."
-          install_rpm_ostree_release
-        fi
-        ;;
-      *)
-        die "rpm-ostree host (ID=${ID:-?}) is not Fedora-based; Copr builds Fedora chroots only. Build from source or a custom bootc Containerfile: https://github.com/${REPO}/blob/main/docs/user/IMMUTABLE.md"
-        ;;
-    esac
+    if is_fedora_family; then
+      say "Fedora Atomic / Universal Blue (rpm-ostree): installing from the signed Copr repo."
+      ensure_sudo
+      install_copr_repo_ostree
+      ostree_rc=0
+      ostree_install_copr_irlume || ostree_rc=$?
+      if [ "$ostree_rc" -eq 0 ]; then
+        say "staged irlume from the signed Copr repo."
+        ostree_staged=1
+      elif [ "$ostree_rc" -eq 77 ]; then
+        say "irlume is already requested in the current deployment (run 'sudo rpm-ostree upgrade' to pull newer Copr builds)."
+        ostree_staged=0
+      else
+        die "rpm-ostree Copr install failed. Fedora Atomic releases ship through Copr (https://copr.fedorainfracloud.org/coprs/${REPO}/); retry once Copr is back or check the error above."
+      fi
+    else
+      die "rpm-ostree host (ID=${ID:-?}) is not Fedora-based; Copr builds Fedora chroots only. Build from source or a custom bootc Containerfile: https://github.com/${REPO}/blob/main/docs/user/IMMUTABLE.md"
+    fi
   elif [ "${ID:-}" = ubuntu ]; then
     # A series the PPA does not serve must not get it added: where the PPA has no
     # Release file for it, which is 22.04's case, the source would fail every
     # later `apt update` on this machine, long after this script has finished.
     ppa_answer=0
     ppa_serves "${VERSION_CODENAME:-}" || ppa_answer=$?
+    ensure_sudo
     if [ "$ppa_answer" -eq 1 ]; then
       say "the PPA carries only the current Ubuntu LTS, not ${VERSION_CODENAME:-this release}; using the checksum-verified .deb."
       install_deb_release
     elif command -v add-apt-repository >/dev/null 2>&1 \
-       && $SUDO add-apt-repository -y "ppa:${REPO}" 2>/dev/null \
+       && $SUDO add-apt-repository -y "ppa:${REPO}" \
        && $SUDO apt-get update \
        && apt_install_ppa irlume; then
+      did_install=1
       say "installed from the signed PPA."
     else
       warn "PPA path unavailable (outage or no add-apt-repository); using the checksum-verified .deb."
       install_deb_release recover
     fi
+  elif is_fedora_family; then
+    say "Fedora family: installing from the signed Copr repo."
+    ensure_sudo
+    if $SUDO dnf -y copr enable "${REPO}" && dnf_install_copr irlume; then
+      if [ "$did_install" -eq 1 ]; then
+        say "installed from the signed Copr repo."
+      fi
+    else
+      die "Copr install failed (outage or dnf error). Fedora releases ship through Copr (https://copr.fedorainfracloud.org/coprs/${REPO}/); retry once Copr is back or check the error above."
+    fi
+  elif is_el_family; then
+    die "RHEL/CentOS/Rocky/AlmaLinux (ID=${ID:-?}) is not supported; Copr builds Fedora chroots only. See the manual instructions at https://github.com/${REPO}#install"
   else
     case "$family" in
-      *" fedora "*|*" rhel "*|*" centos "*)
-        say "Fedora family: installing from the signed Copr repo."
-        if $SUDO dnf -y copr enable "${REPO}" && dnf_install_copr irlume; then
-          say "installed from the signed Copr repo."
-        else
-          warn "Copr lane unavailable (outage?); falling back to the checksum+signature-verified release RPM."
-          install_rpm_release
-        fi
-        ;;
       *" arch "*|*" archlinux "*)
         say "Arch: irlume ships via the AUR (it builds the signed release tag)."
         if [ "${IRLUME_RELEASE_PKG:-}" = "1" ]; then
           # pacman -U is root-safe (only makepkg/AUR helpers refuse root).
           say "IRLUME_RELEASE_PKG=1 set; installing the verified release .pkg.tar.zst (pacman -U)."
+          ensure_sudo
           install_pkg_release
         elif [ "$(id -u)" -eq 0 ]; then
           # AUR helpers and makepkg refuse to run as root by design.
           say "AUR builds cannot run as root. As your normal user, run:"
+          say "  gpg --keyserver keyserver.ubuntu.com --recv-keys ${KEY_FP}"
           say "  yay -S irlume    (or: paru -S irlume)"
           say "  or, without a helper:"
           say "  git clone https://aur.archlinux.org/irlume.git && cd irlume && makepkg -si"
           say "Nothing was changed. (Set IRLUME_RELEASE_PKG=1 for the verified release package instead.)"
           exit 0
         elif command -v yay >/dev/null 2>&1; then
+          ensure_arch_signing_key
           yay -S --noconfirm irlume
+          did_install=1
         elif command -v paru >/dev/null 2>&1; then
+          ensure_arch_signing_key
           paru -S --noconfirm irlume
+          did_install=1
         else
           say "No AUR helper found. Run:"
+          say "  gpg --keyserver keyserver.ubuntu.com --recv-keys ${KEY_FP}"
           say "  git clone https://aur.archlinux.org/irlume.git && cd irlume && makepkg -si"
           say "Nothing was changed."
           exit 0
@@ -1803,6 +1859,7 @@ main() {
         ;;
       *" debian "*|*" ubuntu "*)
         say "Debian/Ubuntu-derivative: installing the checksum-verified universal .deb."
+        ensure_sudo
         install_deb_release
         ;;
       *)
@@ -1834,9 +1891,18 @@ main() {
     exit 0
   fi
 
-  # Machine-side prep: make sure the daemon is enabled and running. The package
-  # postinst does this too; this is a safety net across packaging paths.
-  $SUDO systemctl enable --now irlumed.service >/dev/null 2>&1 || true
+  if [ "$did_install" -eq 0 ]; then
+    say "Nothing was changed."
+    exit 0
+  fi
+
+  # Machine-side prep: on a fresh install, ensure both socket and service units
+  # are enabled and started (matching package postinstall scripts, #244). On an
+  # upgrade or reinstall over an existing install, do not re-enable units an
+  # administrator deliberately disabled.
+  if [ "$was_installed" -eq 0 ]; then
+    $SUDO systemctl enable --now irlumed.socket irlumed.service >/dev/null 2>&1 || true
+  fi
 
   # is-active prints the state even when it exits non-zero.
   state="$(systemctl is-active irlumed.service 2>/dev/null)" || true

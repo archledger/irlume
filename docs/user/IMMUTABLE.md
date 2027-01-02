@@ -32,7 +32,7 @@ less install.sh && sh install.sh
 
 On Fedora Atomic hosts, `scripts/install.sh`:
 
-1. Fetches the `archledger/irlume` Copr `.repo` for your Fedora major release over HTTPS and validates that it contains a single canonical `[copr:copr.fedorainfracloud.org:archledger:irlume]` section, `gpgcheck=1`, HTTPS `download.copr.fedorainfracloud.org` URLs, and no foreign sections or path traversal.
+1. Fetches the `archledger/irlume` Copr `.repo` for your Fedora release over HTTPS (supporting stable numeric releases, CoreOS dotted `VERSION_ID` values, and Fedora Rawhide via `fedora-rawhide`) and validates that it contains a single canonical `[copr:copr.fedorainfracloud.org:archledger:irlume]` section, `gpgcheck=1`, HTTPS `download.copr.fedorainfracloud.org` URLs, and no foreign sections or path traversal.
 2. Installs the file atomically (`0644 root:root`) to `/etc/yum.repos.d/_copr:copr.fedorainfracloud.org:archledger:irlume.repo`.
 3. Runs `sudo rpm-ostree install --idempotent --unchanged-exit-77 irlume` (pulling in `irlume-selinux` automatically via weak dependencies).
 4. Skips false daemon-inactive warnings on the freshly staged deployment and prints reboot instructions.
@@ -57,11 +57,11 @@ irlume doctor
 irlume tui
 ```
 
-#### Copr outage fallback and `IRLUME_UPDATE=1`
+#### Copr outages, `IRLUME_UPDATE=1`, and local-RPM migration
 
-If Copr is unreachable, or when running `install.sh` with `IRLUME_UPDATE=1`, the installer falls back to the GPG- and SHA-256-verified GitHub Release RPM when an `.fc<ver>.x86_64.rpm` asset exists for your Fedora version. It enforces RPM EVR no-downgrade comparison and atomically replaces any previously requested `irlume` spec with `rpm-ostree install --idempotent --uninstall <existing-spec> <rpm-path>` in a single transaction. To migrate a booted local release RPM back to Copr once Copr returns, run `IRLUME_FORCE=1 sh install.sh` (plain `sh install.sh` hits the already-installed guard and exits `0` without touching `rpm-ostree`), which runs `rpm-ostree install --idempotent --unchanged-exit-77 --uninstall <local-spec> irlume` atomically.
+Fedora Atomic releases ship through Copr (GitHub Releases have not shipped standalone `.rpm` files since `v0.11.1`). If Copr is temporarily unreachable, `scripts/install.sh` reports the Copr error directly instead of attempting a missing GitHub release RPM download, and `IRLUME_UPDATE=1` directs layered hosts to `sudo rpm-ostree upgrade` (while still refusing to layer over baked `bootc` or `ostree` base images).
 
-Note that current Fedora releases ship through Copr (the last GitHub Release carrying standalone `.rpm` files was `v0.11.1`). If Copr is temporarily unavailable and no release RPM exists for your Fedora version, retry once Copr returns.
+To migrate a booted or staged local RPM install (including `--force-replacefiles` local layers) to Copr, run `IRLUME_FORCE=1 sh install.sh` (plain `sh install.sh` hits the already-installed guard and exits `0` without touching `rpm-ostree`), which runs `rpm-ostree install --idempotent --unchanged-exit-77 --uninstall <local-spec> irlume` atomically.
 
 #### SELinux enforcing notes
 

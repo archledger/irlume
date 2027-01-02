@@ -7,12 +7,44 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Remove the unreachable Fedora GitHub release-RPM fallback from
+  `scripts/install.sh` (Fedora and Fedora Atomic releases ship through Copr),
+  replace `fetch_wait` 10 Hz busy-wait polling with direct interruptible
+  `wait`, cache `rpm-ostree status --json` once per installer run, and share
+  one `mktemp_abs_dir` helper across download paths.
+
 - Pin `packaging/debian/build-deb.sh` `--offline` and `--litert-capable`
   builds to the signed `0.22.0` Debian donor
   (`e70706a99b5beed68a6e62c3d01c890b1b31470ca9931e4e7793726c857cbcb4`),
   updating `scripts/test-deb-container-build.sh`,
   `packaging/debian/test-litert-backend-package.py`, and
   `docs/security/LITERT_OPT_IN_QUALIFICATION.md`.
+
+### Fixed
+
+- Harden `scripts/install.sh` across architecture, cleanup, packaging, and
+  immutable-host edge cases: enforce `uname -m = x86_64` before
+  `IRLUME_UPDATE=1`, delete partial downloads before publishing failed status
+  so full `/tmp` filesystems do not leak download directories, reject INI
+  continuation lines in `validate_copr_repo_file`, preserve no-downgrade and
+  hold checks across broken and trigger-pending Debian states and repair
+  unheld broken states non-destructively with `apt-get install -f` instead of
+  `apt-get purge` (preserving `irlume-kcm`, conffiles, and
+  `/var/cache/irlume`), import or document the pinned PGP signing key before
+  Arch AUR builds, align the `rpm-ostree` JSON parser with `irlume-cli`
+  (`requested-local-fileoverride-packages`, active `packages` filtering,
+  `origin` container detection, pending/staged deployments, and linear-time
+  scanning of large OCI `ostree.manifest` strings), route Fedora Rawhide Atomic
+  to `fedora-rawhide`, validate `sudo -v` upfront without swallowing
+  `add-apt-repository` stderr, check DNF4/DNF5 `repoquery --queryformat` to
+  avoid false Copr-outage errors when `IRLUME_FORCE=1` encounters a newer local
+  Fedora RPM, refuse conflicting Arch `irlume-git` packages before downloading,
+  reject RHEL/CentOS/Rocky/AlmaLinux upfront, enable `irlumed.socket` with
+  `irlumed.service` only on fresh installs without re-enabling disabled units
+  or printing "installed" on no-ops, fall back to `/usr/lib/os-release`, print
+  read-only immutable-host guidance without requiring `sudo`, clear `CDPATH`
+  and `os-release` variables cleanly, add `curl` connect/stall timeouts, and
+  guard `ppa_serves` `mktemp` failures.
 
 ## [0.22.0] - 2027-01-01
 

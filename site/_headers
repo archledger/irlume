@@ -47,3 +47,17 @@
 /.well-known/security.txt
   Content-Type: text/plain; charset=utf-8
   Cache-Control: public, max-age=0, must-revalidate
+
+/.well-known/security-pgp-key.asc
+  Content-Type: application/pgp-keys
+  Cache-Control: public, max-age=0, must-revalidate
+
+/.well-known/openpgpkey/policy
+  Content-Type: text/plain; charset=utf-8
+  Access-Control-Allow-Origin: *
+  Cache-Control: public, max-age=0, must-revalidate
+
+/.well-known/openpgpkey/hu/*
+  Content-Type: application/octet-stream
+  Access-Control-Allow-Origin: *
+  Cache-Control: public, max-age=0, must-revalidate

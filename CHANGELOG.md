@@ -7,6 +7,14 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Route security vulnerability reports to `security@irlume.org` (with the
+  OpenPGP disclosure policy, public key, and WKD published at
+  `https://irlume.org/security/#disclosure`) and Code of Conduct reports to
+  `contact@irlume.org` across `irlume-cli` (`WHERE_TO_REPORT`),
+  `scripts/install.sh` (including `die_verify()`), Arch and Debian/PPA package
+  postinstall hooks, `.github/SUPPORT.md`, repository documentation, and the
+  website (#1797, #1798).
+
 - Remove the unreachable Fedora GitHub release-RPM fallback from
   `scripts/install.sh` (Fedora and Fedora Atomic releases ship through Copr),
   replace `fetch_wait` 10 Hz busy-wait polling with direct interruptible

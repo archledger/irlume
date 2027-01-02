@@ -1510,13 +1510,14 @@ chmod +x "$work"/bin/curl "$work"/bin/gpg "$work"/bin/gpgconf "$work"/bin/add-ap
   "$work"/bin/install "$work"/bin/rpm-ostree "$work"/bin/bootc
 
 # Where install.sh says to report a problem, as stderr shows it without colour.
-security_url='https://github.com/archledger/irlume/security/advisories/new'
+security_email='security@irlume.org'
+security_url='https://irlume.org/security/#disclosure'
 chooser_url='https://github.com/archledger/irlume/issues/new/choose'
 block='[irlume] Security problem (a photo, video, mask or another person got in,
 [irlume] face sign-in worked without your face, or face data was exposed),
-[irlume] or not sure? Never post it publicly. Report it privately:
-[irlume] https://github.com/archledger/irlume/security/advisories/new
-[irlume] or the e-mail address in SECURITY.md.
+[irlume] or not sure? Never post it publicly. Report it privately by email:
+[irlume] security@irlume.org
+[irlume] Details and PGP key: https://irlume.org/security/#disclosure
 [irlume] Anything else: https://github.com/archledger/irlume/issues/new/choose
 [irlume] Your own words are fine; paste the lines above, not the sudo prompt.'
 
@@ -1650,6 +1651,7 @@ want_no_download() {
 # order, and each URL on exactly the given number of lines (the security URL
 # is on two when a verification line names it as well).
 want_block() {
+  want_lines "${1:-1}" "$security_email"
   want_lines "${1:-1}" "$security_url"
   want_lines 1 "$chooser_url"
   want_lines 1 'Your own words are fine; paste the lines above, not the sudo prompt.'
@@ -1658,6 +1660,7 @@ want_block() {
     || fail "$label: stderr lacks the where-to-report lines in order"
 }
 want_no_block() {
+  want_no_err "$security_email"
   want_no_err "$security_url"
   want_no_err "$chooser_url"
   want_no_err 'Your own words are fine'
@@ -1693,7 +1696,7 @@ want_verify_failure() {
   want_rc 1
   want_err "$1"
   want_err 'Do not override verification or install the download by hand;'
-  [[ $'\n'"$(cat "$work/plain")"$'\n' == *$'\n''[irlume] report it privately:'$'\n''[irlume] '"$security_url"$'\n'* ]] \
+  [[ $'\n'"$(cat "$work/plain")"$'\n' == *$'\n''[irlume] report it privately by email: '"$security_email"$'\n''[irlume] '"$security_url"$'\n'* ]] \
     || fail "$label: stderr lacks the private route after the verification failure"
   want_no_err 'IRLUME_INSECURE_NO_SIG'
   want_no_err 'The machine side is ready.'

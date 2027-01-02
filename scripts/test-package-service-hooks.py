@@ -34,14 +34,15 @@ FEDORA_PRESET = [line.split()[1] for line in
 # Where to report a problem: what the Arch and Debian hooks print on a first
 # install, the lines scripts/install.sh prints after a failure or for a daemon
 # that is not active.
-SECURITY_URL = "https://github.com/archledger/irlume/security/advisories/new"
+SECURITY_EMAIL = "security@irlume.org"
+SECURITY_URL = "https://irlume.org/security/#disclosure"
 CHOOSER_URL = "https://github.com/archledger/irlume/issues/new/choose"
 WHERE_TO_REPORT = (
     "Security problem (a photo, video, mask or another person got in,",
     "face sign-in worked without your face, or face data was exposed),",
-    "or not sure? Never post it publicly. Report it privately:",
-    SECURITY_URL,
-    "or the e-mail address in SECURITY.md.",
+    "or not sure? Never post it publicly. Report it privately by email:",
+    SECURITY_EMAIL,
+    f"Details and PGP key: {SECURITY_URL}",
     f"Anything else: {CHOOSER_URL}",
 )
 ATTACH_A_REPORT = "Your own words are fine; attach the file `irlume support-report` writes."
@@ -882,6 +883,7 @@ class PackageServiceHookTests(unittest.TestCase):
                 state = self.run_hook(family, ("disabled", False), ("disabled", False), None)
                 stdout = state["stdout"]
                 self.assertEqual(stdout.count(block), 1, stdout)
+                self.assertEqual(stdout.count(SECURITY_EMAIL), 1, stdout)
                 self.assertEqual(stdout.count(SECURITY_URL), 1, stdout)
                 self.assertEqual(stdout.count(CHOOSER_URL), 1, stdout)
                 self.assertLess(stdout.index("irlume installed. Next steps:"), stdout.index(block))
@@ -895,7 +897,7 @@ class PackageServiceHookTests(unittest.TestCase):
                 stdout = state["stdout"]
                 if says is not None:
                     self.assertIn(says, stdout)
-                for text in (SECURITY_URL, CHOOSER_URL, WHERE_TO_REPORT[0], ATTACH_A_REPORT):
+                for text in (SECURITY_EMAIL, SECURITY_URL, CHOOSER_URL, WHERE_TO_REPORT[0], ATTACH_A_REPORT):
                     self.assertNotIn(text, stdout)
 
     def test_debian_abort_recovery_never_enables_or_starts_units(self):
@@ -1016,6 +1018,7 @@ class PackageServiceHookTests(unittest.TestCase):
                 self.assertIn("the AppArmor profile did not load", stderr)
                 self.assertIn("run unconfined", stderr)
                 self.assertIn(f"Report the parser error above at\nirlume: {CHOOSER_URL}\n", stderr)
+                self.assertNotIn(SECURITY_EMAIL, stderr)
                 self.assertNotIn(SECURITY_URL, stderr)
                 # Not fatal: the daemon still starts on a first install and
                 # restarts on an upgrade.
@@ -1034,6 +1037,7 @@ class PackageServiceHookTests(unittest.TestCase):
                 self.assertEqual(stderr.count("WARNING:"), 1, stderr)
                 self.assertIn("the AppArmor profile did not load", stderr)
                 self.assertIn(f"Report the parser error above at\nirlume: {CHOOSER_URL}\n", stderr)
+                self.assertNotIn(SECURITY_EMAIL, stderr)
                 self.assertNotIn(SECURITY_URL, stderr)
             for disabled_mode in (False, None):
                 with self.subTest(enabled=disabled_mode, old=old):

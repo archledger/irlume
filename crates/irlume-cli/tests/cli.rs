@@ -469,7 +469,9 @@ fn support_report_publishes_one_private_inspectable_text_file() {
     );
     // Where to report follows, the private route first.
     let security = stdout
-        .find("\nhttps://github.com/archledger/irlume/security/advisories/new\n")
+        .find(
+            "\nsecurity@irlume.org\nDetails and PGP key: https://irlume.org/security/#disclosure\n",
+        )
         .unwrap_or_else(|| panic!("no security line: {stdout}"));
     let issues = stdout
         .find("\nAnything else: https://github.com/archledger/irlume/issues/new/choose\n")
@@ -488,6 +490,7 @@ fn support_report_publishes_one_private_inspectable_text_file() {
         "{stdout}"
     );
     assert!(!stderr.contains("https://"), "{stderr}");
+    assert!(!stderr.contains("security@irlume.org"), "{stderr}");
 
     let (second_code, second_stdout, second_stderr) =
         run(&mut sandbox.cmd_with_fakes(&["support-report", "--output", output.to_str().unwrap()]));
@@ -552,7 +555,9 @@ fn a_root_support_report_says_who_can_read_it() {
     assert!(!stdout.contains("attach this report file"), "{stdout}");
     assert!(!stdout.contains("every account"), "{stdout}");
     assert!(
-        stdout.contains("\nhttps://github.com/archledger/irlume/security/advisories/new\n"),
+        stdout.contains(
+            "\nsecurity@irlume.org\nDetails and PGP key: https://irlume.org/security/#disclosure\n"
+        ),
         "{stdout}"
     );
     let text = std::fs::read_to_string(&output).unwrap();
@@ -649,7 +654,9 @@ fn a_user_report_from_an_older_irlumed_asks_for_one_made_after_a_restart() {
         let text = std::fs::read_to_string(&output).unwrap();
         let checklist = text.split_once("Privacy checklist\n").unwrap().1;
         assert!(
-            stdout.contains("\nhttps://github.com/archledger/irlume/security/advisories/new\n"),
+            stdout.contains(
+                "\nsecurity@irlume.org\nDetails and PGP key: https://irlume.org/security/#disclosure\n"
+            ),
             "{stdout}"
         );
         if is_root() {
@@ -3569,7 +3576,9 @@ fn a_token_arm_on_fedora_43_or_44_is_told_to_retain_before_upgrading_to_45() {
         .find("\n[doctor] summary: ")
         .unwrap_or_else(|| panic!("no summary line: {out}"));
     let security = out
-        .find("\nhttps://github.com/archledger/irlume/security/advisories/new\n")
+        .find(
+            "\nsecurity@irlume.org\nDetails and PGP key: https://irlume.org/security/#disclosure\n",
+        )
         .unwrap_or_else(|| panic!("no security line: {out}"));
     let issues = out
         .find("\nAnything else: https://github.com/archledger/irlume/issues/new/choose\n")
@@ -3583,6 +3592,7 @@ fn a_token_arm_on_fedora_43_or_44_is_told_to_retain_before_upgrading_to_45() {
         "{out}"
     );
     assert!(!err.contains("https://"), "{err}");
+    assert!(!err.contains("security@irlume.org"), "{err}");
     // `--check` keeps its exit code for the warning and still ends with
     // where to report, as the output stays human.
     let (code, out, err) = run(&mut command(
@@ -3594,7 +3604,9 @@ fn a_token_arm_on_fedora_43_or_44_is_told_to_retain_before_upgrading_to_45() {
         .find("\n[doctor] summary: ")
         .unwrap_or_else(|| panic!("no summary line: {out}"));
     assert!(
-        out[summary..].contains("\nhttps://github.com/archledger/irlume/security/advisories/new\n"),
+        out[summary..].contains(
+            "\nsecurity@irlume.org\nDetails and PGP key: https://irlume.org/security/#disclosure\n"
+        ),
         "{out}"
     );
     let check = upgrade_check(&sb);

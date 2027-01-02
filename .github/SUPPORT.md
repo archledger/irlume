@@ -10,15 +10,15 @@ support a release receives; the security-reporting side lives in
 ```text
 Security problem (a photo, video, mask or another person got in,
 face sign-in worked without your face, or face data was exposed),
-or not sure? Never post it publicly. Report it privately:
-https://github.com/archledger/irlume/security/advisories/new
-or the e-mail address in SECURITY.md.
+or not sure? Never post it publicly. Report it privately by email:
+security@irlume.org
+Details and PGP key: https://irlume.org/security/#disclosure
 Anything else: https://github.com/archledger/irlume/issues/new/choose
 ```
 
-As links: [report privately][private], [open an issue][issues], or [start a discussion][discussions] (for setup help, working hardware notes, or ideas).
+As links: [report privately][private] (`security@irlume.org`), [open an issue][issues], or [start a discussion][discussions] (for setup help, working hardware notes, or ideas).
 
-[private]: https://github.com/archledger/irlume/security/advisories/new
+[private]: https://irlume.org/security/#disclosure
 [issues]: https://github.com/archledger/irlume/issues/new/choose
 [discussions]: https://github.com/archledger/irlume/discussions
 

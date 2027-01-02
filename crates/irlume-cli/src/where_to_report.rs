@@ -16,9 +16,9 @@ use std::path::{Path, PathBuf};
 const WHERE_TO_REPORT: &str = "\
 Security problem (a photo, video, mask or another person got in,
 face sign-in worked without your face, or face data was exposed),
-or not sure? Never post it publicly. Report it privately:
-https://github.com/archledger/irlume/security/advisories/new
-or the e-mail address in SECURITY.md.
+or not sure? Never post it publicly. Report it privately by email:
+security@irlume.org
+Details and PGP key: https://irlume.org/security/#disclosure
 Anything else: https://github.com/archledger/irlume/issues/new/choose";
 
 /// After a report the reader may attach as it is.
@@ -227,7 +227,8 @@ pub(crate) fn display_path(path: &Path, homes: &[PathBuf]) -> String {
 mod tests {
     use super::*;
 
-    const SECURITY_URL: &str = "https://github.com/archledger/irlume/security/advisories/new";
+    const SECURITY_EMAIL: &str = "security@irlume.org";
+    const SECURITY_URL: &str = "https://irlume.org/security/#disclosure";
     const ISSUES_URL: &str = "https://github.com/archledger/irlume/issues/new/choose";
 
     /// Every value a report run can take.
@@ -335,12 +336,16 @@ mod tests {
     fn the_private_route_comes_before_the_public_one() {
         let block = WHERE_TO_REPORT;
         assert!(block.starts_with("Security problem ("), "{block}");
+        assert!(block.contains(&format!("{SECURITY_EMAIL}\n")), "{block}");
         assert!(block.contains(&format!("{SECURITY_URL}\n")), "{block}");
-        assert!(block.contains("SECURITY.md"), "{block}");
         let never = block.find("Never post it publicly.").expect("never post");
+        let email = block.find(SECURITY_EMAIL).expect("security email");
         let security = block.find(SECURITY_URL).expect("security URL");
         let issues = block.find(ISSUES_URL).expect("issue chooser URL");
-        assert!(never < security && security < issues, "{block}");
+        assert!(
+            never < email && email < security && security < issues,
+            "{block}"
+        );
         assert!(block.ends_with(ISSUES_URL), "{block}");
         assert_eq!(block.matches("https://").count(), 2, "{block}");
         for case in [
@@ -407,6 +412,7 @@ mod tests {
             "{}",
             after_doctor()
         );
+        assert_eq!(after_doctor().matches(SECURITY_EMAIL).count(), 1);
         assert_eq!(after_doctor().matches(SECURITY_URL).count(), 1);
         assert_eq!(after_doctor().matches(ISSUES_URL).count(), 1);
     }
@@ -564,9 +570,9 @@ mod tests {
         const BLOCK: &str = "\
 Security problem (a photo, video, mask or another person got in,
 face sign-in worked without your face, or face data was exposed),
-or not sure? Never post it publicly. Report it privately:
-https://github.com/archledger/irlume/security/advisories/new
-or the e-mail address in SECURITY.md.
+or not sure? Never post it publicly. Report it privately by email:
+security@irlume.org
+Details and PGP key: https://irlume.org/security/#disclosure
 Anything else: https://github.com/archledger/irlume/issues/new/choose
 ";
         const PASSWORD: &str =

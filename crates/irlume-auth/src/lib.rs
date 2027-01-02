@@ -13741,11 +13741,8 @@ impl Engine {
         let raw_ir_face_brightness = raw_ir_face_brightness_opt.unwrap_or(0.0);
         // A BlazeFace rescue that saw a distinct second face above floor is
         // ambiguous and must not drive an exposure ROI write (ADR-0048 INV-3).
-        let roi_ir_count = if ir_faces.is_empty() && ir_rescue_ambiguous {
-            2
-        } else {
-            ir_count
-        };
+        let ambiguous_blaze_rescue = ir_faces.is_empty() && ir_rescue_ambiguous;
+        let roi_ir_count = if ambiguous_blaze_rescue { 2 } else { ir_count };
         let roi_inputs = ir_washout_roi::IrWashoutInputs {
             verdict,
             stale_pair,
@@ -13762,7 +13759,17 @@ impl Engine {
         };
         let ir_washout_roi = ir_washout_roi::ir_washout_roi_candidate(&roi_inputs);
         let ir_proactive_roi = if allow_proactive_ir_roi {
-            ir_washout_roi::ir_proactive_roi_candidate(&roi_inputs)
+            match ir_washout_roi::evaluate_proactive_roi_candidate(&roi_inputs) {
+                Ok(cand) => Some(cand),
+                Err(skip_reason) => {
+                    if verdict == Verdict::Live {
+                        let tag =
+                            ir_washout_roi::proactive_skip_tag(skip_reason, ambiguous_blaze_rescue);
+                        irlume_common::dlog!("ir-roi(proactive): skipped reason={tag}");
+                    }
+                    None
+                }
+            }
         } else {
             None
         };
@@ -13842,9 +13849,22 @@ impl Engine {
             managed_pad::verify_roi_washout_candidate(ir_washout_roi, ir_used_roi, || {
                 verify_full_frame_roi(ir_washout_roi::ir_washout_roi_candidate)
             })?;
+        fn eval_proactive_full_frame(
+            inputs: &ir_washout_roi::IrWashoutInputs<'_>,
+        ) -> Option<ir_washout_roi::IrWashoutCandidate> {
+            match ir_washout_roi::evaluate_proactive_roi_candidate(inputs) {
+                Ok(cand) => Some(cand),
+                Err(skip_reason) => {
+                    irlume_common::dlog!(
+                        "ir-roi(proactive): full-frame recheck skipped reason={skip_reason}"
+                    );
+                    None
+                }
+            }
+        }
         let ir_proactive_roi =
             managed_pad::verify_roi_washout_candidate(ir_proactive_roi, ir_used_roi, || {
-                verify_full_frame_roi(ir_washout_roi::ir_proactive_roi_candidate)
+                verify_full_frame_roi(eval_proactive_full_frame)
             })?;
         let assessment = Assessment {
             verdict,

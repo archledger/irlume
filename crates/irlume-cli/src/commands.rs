@@ -297,8 +297,8 @@ fn update_check_guidance(origin: &InstallOrigin) -> Vec<String> {
             "    then run: sudo rpm-ostree uninstall irlume && sudo rpm-ostree install irlume && sudo systemctl reboot".into(),
         ],
         InstallOrigin::OstreeLocalRpm(_) => vec![
-            "  Local RPM layered with rpm-ostree. Either switch to the signed Copr repo below".into(),
-            "  or re-run the installer with `IRLUME_UPDATE=1` to layer the new release RPM, then reboot.".into(),
+            "  Local RPM layered with rpm-ostree. Switch to the signed Copr repo below".into(),
+            "  (or run `IRLUME_FORCE=1 sh install.sh` to migrate to Copr), then reboot.".into(),
         ],
         InstallOrigin::BootcImage(img) => {
             let mut lines = vec![
@@ -1935,7 +1935,7 @@ fn ostree_local_rpm_recommend_lines(local: &str) -> Vec<String> {
         "    install /etc/yum.repos.d/_copr:copr.fedorainfracloud.org:archledger:irlume.repo".into(),
         "    then replace the local RPM with the Copr package and reboot:".into(),
         format!("      sudo rpm-ostree install --uninstall {local_spec} irlume && sudo systemctl reboot"),
-        "    (or re-run the installer with `IRLUME_UPDATE=1` after adding the .repo, then reboot;".into(),
+        "    (or run `IRLUME_FORCE=1 sh install.sh` to install the .repo and migrate to Copr, then reboot;".into(),
         "     future updates then arrive via `sudo rpm-ostree upgrade`; see docs/user/PLATFORMS.md)".into(),
     ]
 }
@@ -8794,6 +8794,15 @@ irlume:
         // 9. OstreeLocalRpm Copr migration guidance replaces the pinned local RPM
         // instead of claiming plain `rpm-ostree upgrade` alone migrates, and links
         // only existing user docs.
+        let local_check = update_check_guidance(&InstallOrigin::OstreeLocalRpm(
+            "irlume-0.22.0-1.fc44.x86_64".into(),
+        ))
+        .join("\n");
+        assert!(
+            local_check.contains("IRLUME_FORCE=1 sh install.sh"),
+            "{local_check}"
+        );
+        assert!(!local_check.contains("IRLUME_UPDATE=1"), "{local_check}");
         let migrate =
             super::ostree_local_rpm_recommend_lines("irlume-0.22.0-1.fc44.x86_64").join("\n");
         assert!(
@@ -8801,7 +8810,11 @@ irlume:
                 .contains("sudo rpm-ostree install --uninstall irlume-0.22.0-1.fc44.x86_64 irlume"),
             "{migrate}"
         );
-        assert!(migrate.contains("IRLUME_UPDATE=1"), "{migrate}");
+        assert!(
+            migrate.contains("IRLUME_FORCE=1 sh install.sh"),
+            "{migrate}"
+        );
+        assert!(!migrate.contains("IRLUME_UPDATE=1"), "{migrate}");
         assert!(migrate.contains("docs/user/PLATFORMS.md"), "{migrate}");
         assert!(!migrate.contains("IMMUTABLE.md"), "{migrate}");
         let migrate_fallback = super::ostree_local_rpm_recommend_lines("unsafe;cmd").join("\n");

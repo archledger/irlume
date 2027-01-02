@@ -44,18 +44,16 @@
 #     problem, once: a die at the first check (no sudo), a die (the release
 #     cannot be fetched), a package command that fails with no die line of
 #     the script's own (Arch's AUR helper, apt-get installing the release
-#     .deb, dnf installing the release RPM), a signal that ends the release
-#     download but not the script's shell, and a die after a die in a $(...)
-#     subshell (Fedora's release-RPM fallback)
+#     .deb), and a signal that ends the release download but not the script's
+#     shell
 #   - a missing or bad signature, a key that cannot be imported and a
 #     checksum mismatch also say not to override verification and name the
 #     private route themselves, and never name the override variable
 #   - a daemon that is not active after the install is named with its state,
 #     or as unknown when systemctl gives none (no systemd), followed by where
 #     to report; the exit status stays 0
-#   - a Fedora VERSION_ID that is not a Fedora release number (9.4, 44+,
-#     44|) stops the release-RPM fallback at its own die, before anything
-#     is fetched
+#   - a Fedora Atomic VERSION_ID that is not a Fedora release number (44+,
+#     44., 44..1) stops before any Copr repo is fetched
 #   - a SHA256SUMS that holds a NUL byte, which grep reads as binary data
 #     and prints no line of, so it gives no file name, stops the release
 #     lane before the asset is fetched
@@ -71,7 +69,7 @@
 #     its number) before a package job starts or after wait has reaped it,
 #     a signature or checksum that does not verify, a release
 #     .deb whose name gives no version, or a package command that fails
-#     (apt-get on Debian, dnf on Fedora), and not after an install, where
+#     (apt-get on Debian), and not after an install, where
 #     the caller removes the directory once the package manager has read the
 #     verified file
 #   - a TMPDIR that does not exist stops the release lane at its own die,
@@ -93,7 +91,8 @@ script="$root/scripts/install.sh"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-sed -e "s#/etc/os-release#$work/os-release#g" \
+sed -e "s#^OS_RELEASE_ETC=\"/etc/os-release\"\$#OS_RELEASE_ETC=\"$work/os-release\"#" \
+    -e "s#^OS_RELEASE_USR=\"/usr/lib/os-release\"\$#OS_RELEASE_USR=\"$work/usr-lib-os-release\"#" \
     -e "s#^OSTREE_BOOTED=\"/run/ostree-booted\"\$#OSTREE_BOOTED=\"$work/root/run/ostree-booted\"#" \
     -e "s#^YUM_REPOS_DIR=\"/etc/yum.repos.d\"\$#YUM_REPOS_DIR=\"$work/root/etc/yum.repos.d\"#" \
     -e "s#^MOUNTINFO_PATH=\"/proc/self/mountinfo\"\$#MOUNTINFO_PATH=\"$work/mountinfo\"#" \
@@ -103,10 +102,8 @@ sed -e "s#/etc/os-release#$work/os-release#g" \
     -e "s#^ABROOT_BIN=\"/usr/bin/abroot\"\$#ABROOT_BIN=\"$work/root/usr/bin/abroot\"#" \
     -e "s#^ABROOT_SBIN=\"/usr/sbin/abroot\"\$#ABROOT_SBIN=\"$work/root/usr/sbin/abroot\"#" \
     "$script" > "$work/install.sh"
-[ "$(grep -c "$work/os-release" "$work/install.sh")" -ge 2 ] \
-  || { echo "test-install-script: install.sh no longer reads /etc/os-release" >&2; exit 1; }
-for fixture_var in OSTREE_BOOTED YUM_REPOS_DIR MOUNTINFO_PATH STEAMOS_READONLY_BIN \
-  TRANSACTIONAL_UPDATE_SBIN TRANSACTIONAL_UPDATE_BIN ABROOT_BIN ABROOT_SBIN; do
+for fixture_var in OS_RELEASE_ETC OS_RELEASE_USR OSTREE_BOOTED YUM_REPOS_DIR MOUNTINFO_PATH \
+  STEAMOS_READONLY_BIN TRANSACTIONAL_UPDATE_SBIN TRANSACTIONAL_UPDATE_BIN ABROOT_BIN ABROOT_SBIN; do
   [ "$(grep -c "^${fixture_var}=\"$work/" "$work/install.sh")" = 1 ] \
     || { echo "test-install-script: ${fixture_var} fixture substitution failed" >&2; exit 1; }
 done
@@ -312,6 +309,35 @@ CHILD
     }
     fetch_verified _amd64.deb
     ;;
+  partial_removed_before_publish)
+    tmp="$(mktemp -d "$probe_dir/tmp.XXXXXX")"
+    printf '%s\n' "$tmp" > "$probe_dir/tmp-path"
+    fetch_partial="$tmp/irlume_0.99.0_amd64.deb"
+    printf 'partial-download-bytes\n' > "$fetch_partial"
+    fetch_completion="$tmp/.command-complete"
+    auto_tmp=0
+    fetch_keep="${2:-}"
+    mv() {
+      if [ -e "$fetch_partial" ]; then
+        printf 'present\n' > "$probe_dir/partial-at-publish"
+      else
+        printf 'removed\n' > "$probe_dir/partial-at-publish"
+      fi
+      command mv "$@"
+    }
+    fetch_publish "${3:-23}"
+    ;;
+  malformed_rc_record)
+    printf 'abc -\n' > "$probe_dir/completion"
+    ( exit 0 ) &
+    probe_rc=0
+    fetch_wait "$probe_dir/completion" "$probe_dir/jobs" || probe_rc=$?
+    [ "$probe_rc" = 1 ] && [ "$fetch_keep" = keep ] || {
+      printf 'malformed record returned %s with %s, want 1 with keep\n' \
+        "$probe_rc" "${fetch_keep:-unset}" >&2
+      exit 1
+    }
+    ;;
   keep_status)
     printf '%s keep\n' "$2" > "$probe_dir/completion"
     ( exit "$2" ) &
@@ -322,6 +348,40 @@ CHILD
         "$2" "$probe_rc" "${fetch_keep:-unset}" "$3" >&2
       exit 1
     }
+    ;;
+  fetch_run_enospc)
+    tmp="$(mktemp -d "$probe_dir/tmp.XXXXXX")"
+    fetch_partial="$tmp/irlume_0.99.0_amd64.deb"
+    auto_tmp=0
+    fetch_keep=""
+    # Simulate a full TMPDIR where any write fails while fetch_partial exists.
+    job_capture() {
+      if [ -e "$fetch_partial" ]; then
+        printf 'job_capture_called_while_full\n' > "$probe_dir/job-capture-fail"
+        return 1
+      fi
+      command true
+    }
+    mv() {
+      if [ -e "$fetch_partial" ]; then
+        printf 'present\n' > "$probe_dir/partial-at-publish"
+      else
+        printf 'removed\n' > "$probe_dir/partial-at-publish"
+      fi
+      command mv "$@"
+    }
+    probe_rc=0
+    fetch_run sh -c 'printf partial-bytes > "$1"; exit 23' sh "$fetch_partial" || probe_rc=$?
+    [ "$probe_rc" = 23 ] && [ "$fetch_keep" = - ] && [ ! -e "$fetch_partial" ] \
+      && [ ! -e "$probe_dir/job-capture-fail" ] \
+      && [ "$(cat "$probe_dir/partial-at-publish" 2>/dev/null)" = removed ] || {
+      printf 'fetch_run_enospc failed: rc=%s keep=%s partial=%s jc=%s at_pub=%s\n' \
+        "$probe_rc" "${fetch_keep:-unset}" "$([ -e "$fetch_partial" ] && echo present || echo gone)" \
+        "$(cat "$probe_dir/job-capture-fail" 2>/dev/null || echo ok)" \
+        "$(cat "$probe_dir/partial-at-publish" 2>/dev/null || echo missing)" >&2
+      exit 1
+    }
+    rm -rf "$tmp"
     ;;
 esac
 EOF
@@ -334,19 +394,29 @@ key_fp="$(sed -n 's/^KEY_FP="\([0-9A-F]\{40\}\)"$/\1/p' "$script")"
 env --default-signal=HUP,INT,TERM true \
   || { echo "test-install-script: env --default-signal is missing (GNU coreutils 8.31 or newer)" >&2; exit 1; }
 
-mkdir "$work/bin"
-for tool in sh mktemp rm mv uname grep gzip sed awk basename dirname cat mkdir chmod sha256sum env sleep ln tr wc stat; do
+mkdir "$work/bin" "$work/opt"
+for tool in sh mktemp rm mv grep gzip sed awk basename dirname cat mkdir chmod sha256sum env sleep ln tr wc stat; do
   ln -s "$(command -v "$tool")" "$work/bin/$tool"
 done
 REAL_INSTALL="$(command -v install)"
+cat > "$work/bin/uname" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "-m" ]; then
+  printf '%s\n' "${TEST_UNAME_M:-x86_64}"
+  exit 0
+fi
+exit 99
+EOF
+chmod +x "$work/bin/uname"
 
 printf 'Package: irlume\n' | gzip > "$work/lists.gz"
 printf 'Package: other\n' | gzip > "$work/empty.gz"
 printf 'not gzip\n' > "$work/garbage"
 
-# A release: one asset per lane and the SHA256SUMS that lists them.
+# A release: one asset per GitHub release lane (.deb and Arch .pkg.tar.zst;
+# Fedora ships through Copr) and the SHA256SUMS that lists them.
 mkdir "$work/release"
-for asset in irlume_0.99.0_amd64.deb irlume-0.99.0-1.fc44.x86_64.rpm irlume-0.99.0-1-x86_64.pkg.tar.zst; do
+for asset in irlume_0.99.0_amd64.deb irlume-0.99.0-1-x86_64.pkg.tar.zst; do
   printf 'stand-in %s\n' "$asset" > "$work/release/$asset"
 done
 (cd "$work/release" && sha256sum irlume_* irlume-*) > "$work/SHA256SUMS"
@@ -375,6 +445,7 @@ cat > "$work/bin/curl" <<'EOF'
 out=""
 url=""
 write_out=""
+curl_args="$*"
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) out="$2"; shift ;;
@@ -384,6 +455,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 printf 'curl %s\n' "$url" >> "$TEST_LOG"
+[ "${TEST_LOG_CURL_ARGS:-0}" != "1" ] || printf 'curl-args %s\n' "$curl_args" >> "$TEST_LOG"
 case "$out" in
   "$TEST_DIR"/*) ;;
   *) printf 'curl refused -o %s\n' "$out" >> "$TEST_LOG"; exit 23 ;;
@@ -563,6 +635,24 @@ REPO
       nul_byte)
         printf '[copr:copr.fedorainfracloud.org:archledger:irlume]\nbaseurl=https://download.copr.fedorainfracloud.org/results/archledger/irlume/fedora-$releasever-$basearch/\ngpgcheck=1\ngpgkey=https://download.copr.fedorainfracloud.org/results/archledger/irlume/pubkey.gpg\n\000' > "$out"
         ;;
+      cont_gpgkey)
+        cat > "$out" <<'REPO'
+[copr:copr.fedorainfracloud.org:archledger:irlume]
+gpgkey=https://download.copr.fedorainfracloud.org/results/archledger/irlume/pubkey.gpg
+ name=1 https://evil.example/attacker.gpg
+baseurl=https://download.copr.fedorainfracloud.org/results/archledger/irlume/fedora-$releasever-$basearch/
+gpgcheck=1
+REPO
+        ;;
+      cont_baseurl)
+        cat > "$out" <<'REPO'
+[copr:copr.fedorainfracloud.org:archledger:irlume]
+baseurl=https://download.copr.fedorainfracloud.org/results/archledger/irlume/fedora-$releasever-$basearch/
+	name=1 https://evil.example/repo/
+gpgkey=https://download.copr.fedorainfracloud.org/results/archledger/irlume/pubkey.gpg
+gpgcheck=1
+REPO
+        ;;
       *) exit 99 ;;
     esac
     ;;
@@ -576,6 +666,9 @@ cat > "$work/bin/gpg" <<'EOF'
 #!/bin/sh
 printf 'gpg %s\n' "$*" >> "$TEST_LOG"
 case " $* " in
+  *" --list-keys "*)
+    [ "${TEST_GPG_HAS_KEY:-0}" = "1" ]
+    ;;
   *" --import "*)
     cat > /dev/null
     [ "$TEST_RELEASE" != no_import ]
@@ -610,9 +703,18 @@ case " $* " in
   *) exit 99 ;;
 esac
 EOF
+cat > "$work/bin/gpgconf" <<'EOF'
+#!/bin/sh
+[ "${TEST_LOG_GPGCONF:-0}" != "1" ] || printf 'gpgconf %s GNUPGHOME=%s\n' "$*" "${GNUPGHOME:-}" >> "$TEST_LOG"
+exit 0
+EOF
 cat > "$work/bin/add-apt-repository" <<'EOF'
 #!/bin/sh
 printf '%s %s\n' "$(basename "$0")" "$*" >> "$TEST_LOG"
+if [ "${TEST_ADD_APT_REPO:-ok}" = "fail" ]; then
+  printf 'E: add-apt-repository visible error\n' >&2
+  exit 1
+fi
 EOF
 # Stand-in apt-get: under TEST_APT=fail an install exits 100, as apt-get does
 # when an install fails. Under TEST_APT=signal_shell an install first sends
@@ -671,27 +773,22 @@ if [ "${1:-}" = install ]; then
   [ "$TEST_APT" != fail ] || exit 100
 fi
 EOF
-# Stand-in package commands: Fedora's dnf (Copr and the release RPM alike;
-# TEST_DNF=fail by default, ok lets Copr succeed with realistic upgrade/reinstall
-# NEVR rules, copr_fail fails Copr and accepts a verified local RPM with the
-# same strict NEVR rule for reinstall) and Arch's AUR helper (always fails). An
-# install from a local RPM first logs "dnf read the verified <name>" when the
-# file still held the verified release asset.
+# Stand-in package commands: Fedora's dnf (Copr only; TEST_DNF=fail by default,
+# ok lets Copr succeed with realistic upgrade/reinstall NEVR rules and DNF4/5
+# repoquery --available --queryformat validation) and Arch's AUR helpers.
 cat > "$work/bin/dnf" <<'EOF'
 #!/bin/sh
 printf '%s %s\n' "$(basename "$0")" "$*" >> "$TEST_LOG"
-local_rpm=0
 subcmd=""
+saw_available=0
+saw_queryformat=0
+saw_short_qf=0
 for arg in "$@"; do
   case "$arg" in
+    --available) saw_available=1 ;;
+    --queryformat|--queryformat=*) saw_queryformat=1 ;;
+    --qf|--qf=*) saw_short_qf=1 ;;
     -*) ;;
-    /*.rpm)
-      local_rpm=1
-      release="$TEST_DIR/release/${arg##*/}"
-      if [ -f "$arg" ] && [ -f "$release" ] && [ "$(cat "$arg")" = "$(cat "$release")" ]; then
-        printf '%s read the verified %s\n' "$(basename "$0")" "${arg##*/}" >> "$TEST_LOG"
-      fi
-      ;;
     *)
       [ -n "$subcmd" ] || subcmd="$arg"
       ;;
@@ -724,26 +821,20 @@ case "${TEST_DNF:-fail}" in
           "${have_evr:-none}" "$cand_evr" >&2
         exit 1
         ;;
+      repoquery)
+        # DNF5 registers --queryformat (not --qf) on repoquery.
+        if [ "$saw_short_qf" -eq 1 ] || [ "$saw_available" -ne 1 ] || [ "$saw_queryformat" -ne 1 ]; then
+          printf 'Unknown or missing argument on dnf repoquery\n' >&2
+          exit 2
+        fi
+        printf '%s\n' "$cand_evr"
+        exit 0
+        ;;
       *) exit 99 ;;
     esac
     ;;
   copr_fail)
-    [ "$local_rpm" -eq 1 ] || exit 1
-    case "$subcmd" in
-      install)
-        printf '%s\n' "$cand_evr" > "$evr_file"
-        exit 0
-        ;;
-      reinstall)
-        if [ "$have_evr" = "$cand_evr" ]; then
-          exit 0
-        fi
-        printf 'Package irlume-%s not installed; cannot reinstall over %s.\n' \
-          "$cand_evr" "${have_evr:-none}" >&2
-        exit 1
-        ;;
-      *) exit 99 ;;
-    esac
+    exit 1
     ;;
   fail) exit 1 ;;
   *) exit 99 ;;
@@ -752,8 +843,14 @@ EOF
 cat > "$work/bin/yay" <<'EOF'
 #!/bin/sh
 printf '%s %s\n' "$(basename "$0")" "$*" >> "$TEST_LOG"
-exit 1
+[ "${TEST_YAY:-fail}" = "ok" ]
 EOF
+cat > "$work/opt/paru" <<'EOF'
+#!/bin/sh
+printf '%s %s\n' "$(basename "$0")" "$*" >> "$TEST_LOG"
+[ "${TEST_PARU:-ok}" = "ok" ]
+EOF
+chmod +x "$work/opt/paru"
 cat > "$work/bin/rpm" <<'EOF'
 #!/bin/sh
 printf 'rpm %s\n' "$*" >> "$TEST_LOG"
@@ -868,7 +965,7 @@ EOF
 cat > "$work/bin/id" <<'EOF'
 #!/bin/sh
 [ "$*" = -u ] || exit 99
-echo 1000
+printf '%s\n' "${TEST_UID:-1000}"
 EOF
 cat > "$work/bin/dpkg-query" <<'EOF'
 #!/bin/sh
@@ -915,6 +1012,27 @@ case "${TEST_DEB_STATE:-missing}" in
     case "$fmt" in
       '${Status}\t${Version}\n') printf 'install ok half-configured\t0.99.0\n' ;;
       '${Status}') printf 'install ok half-configured' ;;
+      *) exit 98 ;;
+    esac
+    ;;
+  half_configured_newer)
+    case "$fmt" in
+      '${Status}\t${Version}\n') printf 'install ok half-configured\t1.0.0\n' ;;
+      '${Status}') printf 'install ok half-configured' ;;
+      *) exit 98 ;;
+    esac
+    ;;
+  hold_half_configured)
+    case "$fmt" in
+      '${Status}\t${Version}\n') printf 'hold ok half-configured\t1.0.0\n' ;;
+      '${Status}') printf 'hold ok half-configured' ;;
+      *) exit 98 ;;
+    esac
+    ;;
+  triggers_pending_newer)
+    case "$fmt" in
+      '${Status}\t${Version}\n') printf 'install ok triggers-pending\t1.0.0\n' ;;
+      '${Status}') printf 'install ok triggers-pending' ;;
       *) exit 98 ;;
     esac
     ;;
@@ -1027,6 +1145,9 @@ case "${1:-}" in
       installed_git_newer)
         printf 'irlume-git 0.99.0.r1.gabcdef-1\n'
         ;;
+      installed_git_older)
+        printf 'irlume-git 0.98.0.r1.gabcdef-1\n'
+        ;;
       query_error)
         printf 'error: failed to initialize alpm library\n' >&2
         exit 1
@@ -1068,6 +1189,16 @@ esac
 EOF
 cat > "$work/bin/sudo" <<'EOF'
 #!/bin/sh
+if [ "${1:-}" = "-n" ] && [ "${2:-}" = "true" ]; then
+  printf 'sudo -n true\n' >> "$TEST_LOG"
+  [ "${TEST_SUDO_NOPASSWD:-0}" = "1" ]
+  exit $?
+fi
+if [ "${1:-}" = "-v" ]; then
+  printf 'sudo -v\n' >> "$TEST_LOG"
+  [ "${TEST_SUDO_FAIL:-0}" != "1" ] || exit 1
+  exit 0
+fi
 [ "${1:-}" = "-n" ] && shift
 exec "$@"
 EOF
@@ -1142,7 +1273,61 @@ JSON
 JSON
         ;;
       layered_local)
-        printf '{"deployments":[{"booted":true,"requested-packages":[],"requested-local-packages":["irlume-0.98.0-1.fc44.x86_64"]}]}\n'
+        printf '{"deployments":[{"booted":true,"packages":[],"requested-packages":[],"requested-local-packages":["irlume-0.98.0-1.fc44.x86_64"]}]}\n'
+        ;;
+      layered_fileoverride)
+        printf '{"deployments":[{"booted":true,"packages":[],"requested-packages":[],"requested-local-packages":[],"requested-local-fileoverride-packages":["irlume-0.98.0-1.fc44.x86_64"]}]}\n'
+        ;;
+      staged_local)
+        cat <<'JSON'
+{
+  "deployments": [
+    {
+      "booted": false,
+      "staged": true,
+      "packages": [],
+      "requested-packages": [],
+      "requested-local-packages": ["irlume-0.98.0-1.fc44.x86_64"]
+    },
+    {
+      "booted": true,
+      "osname": "fedora",
+      "packages": [],
+      "requested-packages": [],
+      "requested-local-packages": []
+    }
+  ]
+}
+JSON
+        ;;
+      booted_first_staged_second)
+        cat <<'JSON'
+{
+  "deployments": [
+    {
+      "booted": true,
+      "osname": "fedora",
+      "packages": [],
+      "requested-packages": [],
+      "requested-local-packages": []
+    },
+    {
+      "booted": false,
+      "staged": true,
+      "packages": [],
+      "requested-packages": [],
+      "requested-local-packages": ["irlume-0.98.0-1.fc44.x86_64"]
+    }
+  ]
+}
+JSON
+        ;;
+      large_oci_manifest)
+        # Simulate a real OCI Fedora Atomic / Universal Blue deployment carrying
+        # a >60 KiB escaped JSON string in base-commit-meta["ostree.manifest"].
+        printf '{"deployments":[{"booted":true,"container-image-reference":"ostree-image-signed:docker://ghcr.io/ublue-os/bluefin:stable","base-commit-meta":{"ostree.manifest":"'
+        awk 'BEGIN { s = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; for (i = 0; i < 1024; i++) printf "%s", s }'
+        printf '"},"packages":[],"requested-packages":[],"requested-local-packages":[]}]}\n'
         ;;
       layered_arch)
         cat <<'JSON'
@@ -1151,6 +1336,7 @@ JSON
     {
       "booted": true,
       "osname": "fedora",
+      "packages": ["irlume"],
       "requested-packages": ["irlume.x86_64", "irlume-kcm", "irlume-selinux"],
       "requested-local-packages": []
     }
@@ -1169,6 +1355,36 @@ JSON
         "requested-packages": ["irlume"]
       },
       "requested-packages": ["vim", "irlume-kcm"],
+      "requested-local-packages": []
+    }
+  ]
+}
+JSON
+        ;;
+      baked_bootc_inactive_req)
+        cat <<'JSON'
+{
+  "deployments": [
+    {
+      "booted": true,
+      "container-image-reference": "ostree-image-signed:docker://ghcr.io/ublue-os/bluefin:stable",
+      "packages": ["vim"],
+      "requested-packages": ["vim", "irlume"],
+      "requested-local-packages": []
+    }
+  ]
+}
+JSON
+        ;;
+      baked_bootc_origin)
+        cat <<'JSON'
+{
+  "deployments": [
+    {
+      "booted": true,
+      "origin": "ostree-image-unverified-registry:ghcr.io/ublue-os/bluefin:stable",
+      "packages": [],
+      "requested-packages": [],
       "requested-local-packages": []
     }
   ]
@@ -1271,7 +1487,7 @@ JSON
         fi
         exit 0
         ;;
-      layered_local)
+      layered_local|layered_fileoverride|staged_local|booted_first_staged_second)
         case "$uninstall_specs" in
           *" irlume-0.98.0-1.fc44.x86_64 "*) exit 0 ;;
           *) printf 'error: Local package irlume-0.98.0-1.fc44.x86_64 conflicts with repo irlume\n' >&2; exit 1 ;;
@@ -1288,7 +1504,7 @@ cat > "$work/bin/bootc" <<'EOF'
 printf 'bootc %s\n' "$*" >> "$TEST_LOG"
 exit 0
 EOF
-chmod +x "$work"/bin/curl "$work"/bin/gpg "$work"/bin/add-apt-repository "$work"/bin/apt-get \
+chmod +x "$work"/bin/curl "$work"/bin/gpg "$work"/bin/gpgconf "$work"/bin/add-apt-repository "$work"/bin/apt-get \
   "$work"/bin/dnf "$work"/bin/yay "$work"/bin/rpm "$work"/bin/systemctl "$work"/bin/id \
   "$work"/bin/dpkg-query "$work"/bin/dpkg "$work"/bin/pacman "$work"/bin/vercmp "$work"/bin/sudo \
   "$work"/bin/install "$work"/bin/rpm-ostree "$work"/bin/bootc
@@ -1319,7 +1535,13 @@ fail() {
 # $work/stderr, $work/plain holds stderr without colour, and $leftover lists
 # what the run left in $work/tmp.
 install() {
-  printf '%s\n' "$1" > "$work/os-release"
+  rm -f "$work/os-release" "$work/usr-lib-os-release"
+  case "${TEST_OS_RELEASE_LOCATION:-etc}" in
+    etc) printf '%s\n' "$1" > "$work/os-release" ;;
+    usr) printf '%s\n' "$1" > "$work/usr-lib-os-release" ;;
+    none) ;;
+    *) fail "$label: unknown TEST_OS_RELEASE_LOCATION=${TEST_OS_RELEASE_LOCATION}" ;;
+  esac
   : > "$work/log"
   rm -rf "${work:?}/tmp" "${work:?}/rpm-installed-evr" "${work:?}/root"
   mkdir -p "$work/tmp" "$work/root/run" "$work/root/etc/yum.repos.d" "$work/root/usr/bin" "$work/root/usr/sbin"
@@ -1359,16 +1581,24 @@ install() {
   report_path=""
   [ "$apt_mode" != report_io_failure ] || report_path=/dev/full
   set -- env --default-signal=HUP,INT,TERM -i PATH="$work/bin" HOME="$work" TMPDIR="${6:-$work/tmp}" TERM=dumb \
+    CDPATH="${TEST_CDPATH:-}" \
     LC_ALL="${TEST_LC_ALL:-}" \
     IRLUME_FORCE="${TEST_FORCE:-}" \
     IRLUME_UPDATE="${TEST_UPDATE:-}" \
     IRLUME_RELEASE_PKG="${TEST_RELEASE_PKG:-}" \
+    IRLUME_INSECURE_NO_SIG="${TEST_INSECURE_NO_SIG:-}" \
     TEST_LOG="$work/log" TEST_DIR="$work" \
     TEST_PPA="$2" TEST_RELEASE="${3:-none}" TEST_DAEMON="${4:-active}" TEST_APT="${5:-ok}" \
     TEST_DEB_STATE="${TEST_DEB_STATE:-missing}" TEST_ARCH_STATE="${TEST_ARCH_STATE:-missing}" \
     TEST_RPM_STATE="${TEST_RPM_STATE:-missing}" TEST_DNF="${TEST_DNF:-fail}" \
     TEST_COPR_REPO="${TEST_COPR_REPO:-valid}" TEST_RPM_OSTREE="${TEST_RPM_OSTREE:-ok}" \
     TEST_OSTREE_JSON="${TEST_OSTREE_JSON:-fresh}" \
+    TEST_UNAME_M="${TEST_UNAME_M:-x86_64}" TEST_UID="${TEST_UID:-1000}" \
+    TEST_SUDO_FAIL="${TEST_SUDO_FAIL:-0}" TEST_SUDO_NOPASSWD="${TEST_SUDO_NOPASSWD:-0}" \
+    TEST_GPG_HAS_KEY="${TEST_GPG_HAS_KEY:-0}" \
+    TEST_YAY="${TEST_YAY:-fail}" TEST_PARU="${TEST_PARU:-ok}" \
+    TEST_ADD_APT_REPO="${TEST_ADD_APT_REPO:-ok}" TEST_LOG_CURL_ARGS="${TEST_LOG_CURL_ARGS:-0}" \
+    TEST_LOG_GPGCONF="${TEST_LOG_GPGCONF:-0}" \
     TEST_SIGNAL="${sig:-}" TEST_REPORT_PATH="$report_path" TEST_KEY_FP="$key_fp" sh "$work/install.sh"
   if [ "$apt_mode" = stdin_pkg ]; then
     printf 'keep-local-conffile\n' | "$@" > "$work/stdout" 2> "$work/stderr" || rc=$?
@@ -1431,6 +1661,16 @@ want_no_block() {
   want_no_err "$security_url"
   want_no_err "$chooser_url"
   want_no_err 'Your own words are fine'
+}
+want_noop() {
+  want_rc 0
+  want_err 'Nothing was changed.'
+  want_no_err 'installed; the irlume daemon is active.'
+  if grep -q '^systemctl enable ' "$work/log"; then
+    fail "$label: re-enabled systemd units on a no-op run"
+  fi
+  want_no_block
+  want_no_download
 }
 want_ready() {
   want_rc 0
@@ -1565,32 +1805,15 @@ want_no_download
 
 fedora='ID=fedora
 VERSION_ID=44'
-label="Fedora, where Copr and the release RPM both fail"
+label="Fedora, where Copr fails reports Copr outage directly without fetching GitHub release RPMs"
 install "$fedora" lists
 want_rc 1
 want_called 'dnf -y copr enable archledger/irlume'
-want_err 'could not fetch SHA256SUMS from the latest release.'
-want_err 'no verified release RPM for fc44; the lines above say why.'
+want_err 'Copr install failed (outage or dnf error). Fedora releases ship through Copr'
+if grep -q 'SHA256SUMS' "$work/log"; then fail "$label: fetched GitHub SHA256SUMS on Fedora Copr failure"; fi
 want_no_err 'Do not override verification'
 want_block
 want_no_download
-
-# A VERSION_ID that is not a Fedora release number: a RHEL-family point
-# release, and a number followed by a + (which os-release(5) allows from
-# systemd 262 on) or a |. The release is served as under good, so only
-# the check itself stops the fetch.
-for version_id in '"9.4"' '"44+"' '"44|"'; do
-  label="Fedora's release-RPM fallback, with VERSION_ID=$version_id"
-  install "ID=fedora
-VERSION_ID=$version_id" lists good
-  want_rc 1
-  want_called 'dnf -y copr enable archledger/irlume'
-  want_err 'Fedora family with a VERSION_ID that is not a Fedora release number; cannot pick a release RPM. Install from Copr when it is back.'
-  if grep -q 'SHA256SUMS' "$work/log"; then fail "$label: fetched SHA256SUMS"; fi
-  want_no_err 'no verified release RPM for'
-  want_block
-  want_no_download
-done
 
 label="a release without its signature"
 install "$debian" lists no_sig
@@ -1607,11 +1830,6 @@ want_verify_failure 'could not import the pinned irlume key; cannot verify the r
 label="an asset that does not match SHA256SUMS"
 install "$debian" lists bad_sum
 want_verify_failure 'CHECKSUM MISMATCH on irlume_0.99.0_amd64.deb; refusing to install.'
-
-label="Fedora's release-RPM fallback, where the signature does not verify"
-install "$fedora" lists bad_sig
-want_verify_failure 'SHA256SUMS signature did NOT verify'
-want_err 'no verified release RPM for fc44; the lines above say why.'
 
 label="a verified release .deb"
 install "$debian" lists good
@@ -1706,19 +1924,6 @@ else
   fail "$label: apt-get installed no local .deb"
 fi
 
-label="a verified release RPM that dnf fails to install"
-install "$fedora" lists good
-want_rc 1
-grep -q '^dnf -y install .*/irlume-0.99.0-1.fc44.x86_64.rpm$' "$work/log" \
-  || fail "$label: the verified RPM was not tried"
-# The verified file reached dnf through the release-RPM caller's `|| die`.
-want_called 'dnf read the verified irlume-0.99.0-1.fc44.x86_64.rpm'
-# No die line: the run exits with dnf's own status.
-if grep -qF $'\033[1;31m' "$work/stderr"; then fail "$label: a die line was printed"; fi
-want_no_err 'The machine side is ready.'
-want_block
-want_no_download
-
 label="a release download that breaks off"
 install "$debian" lists cut
 want_rc 1
@@ -1757,25 +1962,16 @@ if grep -q 'SHA256SUMS\|^curl refused' "$work/log"; then fail "$label: fetched w
 [ ! -e "$work/missing" ] || fail "$label: created $work/missing"
 want_block
 
-label="Fedora's release-RPM fallback, with a TMPDIR that does not exist"
-install "$fedora" lists good active ok "$work/missing"
-want_rc 1
-want_err 'could not create a temporary directory for the download.'
-want_err 'no verified release RPM for fc44; the lines above say why.'
-if grep -q 'SHA256SUMS\|^curl refused' "$work/log"; then fail "$label: fetched without a temporary directory"; fi
-[ ! -e "$work/missing" ] || fail "$label: created $work/missing"
-want_block
-
 # fetch_verified, called by itself, with a SHA256SUMS line its pattern
 # selects whose name is not a plain file name. The checksum is the release
-# RPM's, so the name is the only thing wrong with the line.
-rpm_sum="$(sed -n 's/^\([0-9a-f]\{64\}\)  irlume-0\.99\.0-1\.fc44\.x86_64\.rpm$/\1/p' "$work/SHA256SUMS")"
-[ -n "$rpm_sum" ] \
-  || { echo "test-install-script: the release fixture lists no fc44 RPM" >&2; exit 1; }
+# .deb's, so the name is the only thing wrong with the line.
+deb_sum="$(sed -n 's/^\([0-9a-f]\{64\}\)  irlume_0\.99\.0_amd64\.deb$/\1/p' "$work/SHA256SUMS")"
+[ -n "$deb_sum" ] \
+  || { echo "test-install-script: the release fixture lists no amd64 .deb" >&2; exit 1; }
 # want_name_refused <match> <name in the SHA256SUMS line>
 want_name_refused() {
   label="fetch_verified '$1', whose SHA256SUMS line names $2"
-  fetch_one "$rpm_sum  $2" "$1"
+  fetch_one "$deb_sum  $2" "$1"
   want_rc 1
   want_err "the SHA256SUMS entry for '$1' is not a plain file name; refusing to download it."
   want_called 'curl https://github.com/archledger/irlume/releases/latest/download/SHA256SUMS'
@@ -2068,20 +2264,21 @@ want_called 'apt-get read the verified irlume_0.99.0_amd64.deb'
 
 label="Debian equal installed version is skipped as already current"
 TEST_DEB_STATE=installed_same install "$debian" lists good
-want_ready
+want_noop
 want_err 'release .deb 0.99.0 is not newer than the installed 0.99.0; already current.'
 if grep -q '^apt-get install ' "$work/log"; then fail "$label: apt-get installed an equal version"; fi
 
-label="Debian older installed version upgrades cleanly"
+label="Debian older installed version upgrades cleanly without re-enabling disabled units"
 TEST_DEB_STATE=installed_older install "$debian" lists good
 want_ready
 grep -q '^apt-get install -y .*/irlume_0.99.0_amd64.deb$' "$work/log" \
   || fail "$label: older installed version was not upgraded"
+if grep -q '^systemctl enable ' "$work/log"; then fail "$label: re-enabled units on upgrade"; fi
 want_called 'apt-get read the verified irlume_0.99.0_amd64.deb'
 
 label="Debian newer installed version is never downgraded"
 TEST_DEB_STATE=installed_newer install "$debian" lists good
-want_ready
+want_noop
 want_err 'release .deb 0.99.0 is not newer than the installed 1.0.0; already current.'
 if grep -q '^apt-get install ' "$work/log"; then fail "$label: apt-get downgraded a newer version"; fi
 
@@ -2089,7 +2286,7 @@ label="Debian hold ok installed equal version is neither purged nor reinstalled"
 mv "$work/bin/add-apt-repository" "$work/add-apt-repository"
 TEST_DEB_STATE=hold_same install "$ubuntu" lists good
 mv "$work/add-apt-repository" "$work/bin/add-apt-repository"
-want_ready
+want_noop
 want_err 'release .deb 0.99.0 is not newer than the installed 0.99.0; already current.'
 if grep -q '^apt-get purge ' "$work/log"; then fail "$label: apt-get purged a held package"; fi
 if grep -q '^apt-get install -y .*/irlume_' "$work/log"; then fail "$label: apt-get reinstalled an equal held version"; fi
@@ -2146,18 +2343,19 @@ for bad_rel in none bad_sum no_sig; do
   want_no_download
 done
 
-label="Ubuntu PPA fallback purges explicitly broken states only AFTER downloading and verifying replacement"
+label="Ubuntu PPA fallback repairs broken states non-destructively via apt-get -f without purging"
 for broken_state in half_configured half_installed unpacked; do
   mv "$work/bin/add-apt-repository" "$work/add-apt-repository"
   TEST_DEB_STATE="$broken_state" install "$ubuntu" lists good
   mv "$work/add-apt-repository" "$work/bin/add-apt-repository"
   want_ready
+  if grep -q '^apt-get purge ' "$work/log"; then
+    fail "$label ($broken_state): apt-get purge ran and risked deleting irlume-kcm, conffiles, and /var/cache/irlume"
+  fi
   dl_line="$(grep -n '^curl .*/irlume_0.99.0_amd64.deb$' "$work/log" | head -n1 | cut -d: -f1)"
-  purge_line="$(grep -n '^apt-get purge -y irlume$' "$work/log" | head -n1 | cut -d: -f1)"
-  inst_line="$(grep -n '^apt-get install -y .*/irlume_0.99.0_amd64.deb$' "$work/log" | head -n1 | cut -d: -f1)"
-  if [ -z "$dl_line" ] || [ -z "$purge_line" ] || [ -z "$inst_line" ] \
-     || [ "$dl_line" -ge "$purge_line" ] || [ "$purge_line" -ge "$inst_line" ]; then
-    fail "$label ($broken_state): expected download ($dl_line) < purge ($purge_line) < install ($inst_line)"
+  inst_line="$(grep -n '^apt-get install -f -y .*/irlume_0.99.0_amd64.deb$' "$work/log" | head -n1 | cut -d: -f1)"
+  if [ -z "$dl_line" ] || [ -z "$inst_line" ] || [ "$dl_line" -ge "$inst_line" ]; then
+    fail "$label ($broken_state): expected download ($dl_line) < apt-get install -f ($inst_line)"
   fi
   want_called 'apt-get read the verified irlume_0.99.0_amd64.deb'
 done
@@ -2188,7 +2386,7 @@ want_called 'pacman read the verified irlume-0.99.0-1-x86_64.pkg.tar.zst'
 
 label="Arch release package tolerates pacman.conf warnings and ignores caller ./irlume CWD"
 mkdir -p "$work/caller-cwd/irlume"
-(cd "$work/caller-cwd" && TEST_RELEASE_PKG=1 TEST_LC_ALL=fr_FR.UTF-8 TEST_ARCH_STATE=missing_with_warning install 'ID=arch' lists good && [ "$rc" = 0 ]) \
+(cd "$work/caller-cwd" && TEST_RELEASE_PKG=1 TEST_LC_ALL=fr_FR.UTF-8 TEST_ARCH_STATE=missing_with_warning install 'ID=arch' lists good && [ "$rc" = 0 ] && [ "$failed" = 0 ]) \
   || fail "$label: failed when pacman emitted warnings or caller CWD contained ./irlume"
 grep -q '^pacman -U --noconfirm .*/irlume-0.99.0-1-x86_64.pkg.tar.zst$' "$work/log" \
   || fail "$label: pacman -U did not run after warning-prefixed missing package"
@@ -2204,7 +2402,7 @@ want_no_download
 
 label="Arch release package skips equal installed version under non-English locale"
 TEST_RELEASE_PKG=1 TEST_LC_ALL=fr_FR.UTF-8 TEST_ARCH_STATE=installed_same install 'ID=arch' lists good
-want_ready
+want_noop
 want_called 'pacman -Q irlume'
 want_called 'vercmp 0.99.0-1 0.99.0-1'
 want_err 'release package 0.99.0-1 is not newer than the installed 0.99.0-1; already current.'
@@ -2216,14 +2414,25 @@ want_ready
 want_called 'vercmp 0.99.0-1 0.98.0-1'
 grep -q '^pacman -U --noconfirm .*/irlume-0.99.0-1-x86_64.pkg.tar.zst$' "$work/log" \
   || fail "$label: pacman -U did not upgrade older version"
+if grep -q '^systemctl enable ' "$work/log"; then fail "$label: re-enabled units on Arch upgrade"; fi
 want_called 'pacman read the verified irlume-0.99.0-1-x86_64.pkg.tar.zst'
 
-label="Arch release package never downgrades newer installed or irlume-git provider"
-for arch_state in installed_newer installed_git_newer; do
-  TEST_RELEASE_PKG=1 TEST_LC_ALL=fr_FR.UTF-8 TEST_ARCH_STATE="$arch_state" install 'ID=arch' lists good
-  want_ready
-  want_err 'already current.'
-  if grep -q '^pacman -U ' "$work/log"; then fail "$label ($arch_state): pacman -U downgraded newer package"; fi
+label="Arch release package never downgrades newer installed irlume"
+TEST_RELEASE_PKG=1 TEST_LC_ALL=fr_FR.UTF-8 TEST_ARCH_STATE=installed_newer install 'ID=arch' lists good
+want_noop
+want_err 'already current.'
+if grep -q '^pacman -U ' "$work/log"; then fail "$label: pacman -U downgraded newer package"; fi
+
+label="Arch release package refuses conflicting irlume-git (older or newer) before downloading"
+for git_state in installed_git_older installed_git_newer; do
+  TEST_RELEASE_PKG=1 TEST_LC_ALL=fr_FR.UTF-8 TEST_ARCH_STATE="$git_state" install 'ID=arch' lists good
+  want_rc 1
+  want_err "conflicts with release package 'irlume'"
+  want_err 'sudo pacman -R irlume-git'
+  if grep -q '^curl ' "$work/log"; then fail "$label ($git_state): downloaded release package before refusing irlume-git"; fi
+  if grep -q '^pacman -U ' "$work/log"; then fail "$label ($git_state): ran pacman -U over irlume-git"; fi
+  want_block
+  want_no_download
 done
 
 label="Arch release package query error fails closed without installing"
@@ -2282,7 +2491,7 @@ label="IRLUME_FORCE=1 Debian release .deb refuses to downgrade when a newer vers
 make_fake_irlume
 TEST_FORCE=1 TEST_DEB_STATE=installed_newer install "$debian" lists good
 rm "$work/bin/irlume"
-want_ready
+want_noop
 want_err 'IRLUME_FORCE=1 set; reinstalling anyway.'
 want_err 'release .deb 0.99.0 is older than the installed 1.0.0; refusing to downgrade.'
 if grep -q '^apt-get install ' "$work/log"; then fail "$label: apt-get downgraded a newer Debian package"; fi
@@ -2304,7 +2513,22 @@ rm "$work/bin/irlume"
 want_rc 0
 want_err 'IRLUME_UPDATE=1 set; updating from the verified GitHub release lane.'
 want_err 'release .deb 0.99.0 is not newer than the installed 0.99.0; already current.'
+want_err 'Nothing was changed.'
+want_no_err 'release-lane update complete.'
 if grep -q '^apt-get install ' "$work/log"; then fail "$label: IRLUME_UPDATE=1 reinstalled an equal version"; fi
+want_no_block
+want_no_download
+
+label="IRLUME_UPDATE=1 Debian release .deb upgrades older installed version cleanly"
+make_fake_irlume
+TEST_UPDATE=1 TEST_DEB_STATE=installed_older install "$debian" lists good
+rm "$work/bin/irlume"
+want_rc 0
+want_err 'IRLUME_UPDATE=1 set; updating from the verified GitHub release lane.'
+want_err 'release-lane update complete.'
+grep -q '^apt-get install -y .*/irlume_0.99.0_amd64.deb$' "$work/log" \
+  || fail "$label: IRLUME_UPDATE=1 did not upgrade older Debian package"
+want_called 'apt-get read the verified irlume_0.99.0_amd64.deb'
 want_no_block
 want_no_download
 
@@ -2340,16 +2564,14 @@ grep -q '^pacman -U --noconfirm .*/irlume-0.99.0-1-x86_64.pkg.tar.zst$' "$work/l
   || fail "$label: pacman -U did not reinstall equal version under IRLUME_FORCE=1"
 want_called 'pacman read the verified irlume-0.99.0-1-x86_64.pkg.tar.zst'
 
-label="IRLUME_FORCE=1 Arch release package refuses to downgrade newer installed or irlume-git provider"
-for arch_state in installed_newer installed_git_newer; do
-  make_fake_irlume
-  TEST_FORCE=1 TEST_RELEASE_PKG=1 TEST_LC_ALL=fr_FR.UTF-8 TEST_ARCH_STATE="$arch_state" install 'ID=arch' lists good
-  rm "$work/bin/irlume"
-  want_ready
-  want_err 'IRLUME_FORCE=1 set; reinstalling anyway.'
-  want_err 'refusing to downgrade.'
-  if grep -q '^pacman -U ' "$work/log"; then fail "$label ($arch_state): pacman -U downgraded a newer package"; fi
-done
+label="IRLUME_FORCE=1 Arch release package refuses to downgrade newer installed irlume"
+make_fake_irlume
+TEST_FORCE=1 TEST_RELEASE_PKG=1 TEST_LC_ALL=fr_FR.UTF-8 TEST_ARCH_STATE=installed_newer install 'ID=arch' lists good
+rm "$work/bin/irlume"
+want_noop
+want_err 'IRLUME_FORCE=1 set; reinstalling anyway.'
+want_err 'refusing to downgrade.'
+if grep -q '^pacman -U ' "$work/log"; then fail "$label: pacman -U downgraded a newer package"; fi
 
 label="IRLUME_UPDATE=1 Arch release package stays upgrade-only even with IRLUME_FORCE=1"
 make_fake_irlume
@@ -2358,6 +2580,8 @@ rm "$work/bin/irlume"
 want_rc 0
 want_err 'IRLUME_UPDATE=1 set; updating from the verified GitHub release lane.'
 want_err 'release package 0.99.0-1 is not newer than the installed 0.99.0-1; already current.'
+want_err 'Nothing was changed.'
+want_no_err 'release-lane update complete.'
 if grep -q '^pacman -U ' "$work/log"; then fail "$label: IRLUME_UPDATE=1 reinstalled equal Arch package"; fi
 want_no_block
 want_no_download
@@ -2391,60 +2615,28 @@ want_called 'dnf -y install irlume'
 if grep -qxF 'dnf -y reinstall irlume' "$work/log"; then fail "$label: used dnf reinstall on a fresh Fedora install"; fi
 if grep -qxF 'dnf -y upgrade irlume' "$work/log"; then fail "$label: used dnf upgrade on a fresh Fedora install"; fi
 
-label="IRLUME_FORCE=1 Fedora release RPM fallback uses dnf -y reinstall when NEVR matches"
+label="IRLUME_FORCE=1 Fedora Copr refuses downgrade when a newer local RPM is installed without claiming Copr outage"
 make_fake_irlume
-TEST_FORCE=1 TEST_RPM_STATE=installed_same TEST_DNF=copr_fail install "$fedora" lists good
+TEST_FORCE=1 TEST_RPM_STATE=installed_newer TEST_DNF=ok install "$fedora" lists good
 rm "$work/bin/irlume"
-want_ready
+want_noop
 want_err 'IRLUME_FORCE=1 set; reinstalling anyway.'
-grep -q '^dnf -y reinstall .*/irlume-0.99.0-1.fc44.x86_64.rpm$' "$work/log" \
-  || fail "$label: Fedora release RPM fallback did not use dnf -y reinstall on matching NEVR"
-want_called 'dnf read the verified irlume-0.99.0-1.fc44.x86_64.rpm'
+want_err 'installed RPM 0:1.0.0-1.fc44 is not available in Copr'
+want_err 'refusing to downgrade.'
+want_no_err 'Copr install failed'
+if grep -qxF 'dnf -y reinstall irlume' "$work/log"; then fail "$label: called dnf reinstall on a newer local RPM"; fi
+if grep -q 'SHA256SUMS' "$work/log"; then fail "$label: fetched GitHub SHA256SUMS"; fi
 
-label="IRLUME_FORCE=1 Fedora release RPM fallback upgrades older installed RPM via dnf -y install (not reinstall)"
+label="IRLUME_UPDATE=1 Fedora directs user to Copr dnf upgrade without fetching GitHub release RPMs"
 make_fake_irlume
-TEST_FORCE=1 TEST_RPM_STATE=installed_older TEST_DNF=copr_fail install "$fedora" lists good
+TEST_UPDATE=1 TEST_RPM_STATE=installed_older install "$fedora" lists good
 rm "$work/bin/irlume"
-want_ready
-want_err 'IRLUME_FORCE=1 set; reinstalling anyway.'
-grep -q '^dnf -y install .*/irlume-0.99.0-1.fc44.x86_64.rpm$' "$work/log" \
-  || fail "$label: Fedora release RPM fallback did not upgrade older RPM via dnf -y install"
-if grep -q '^dnf -y reinstall .*/irlume-' "$work/log"; then fail "$label: called dnf reinstall on mismatched release RPM NEVR"; fi
-want_called 'dnf read the verified irlume-0.99.0-1.fc44.x86_64.rpm'
-
-label="IRLUME_FORCE=1 Fedora refuses to downgrade when a newer RPM is installed (Copr and release fallback)"
-for dnf_mode in ok copr_fail; do
-  make_fake_irlume
-  TEST_FORCE=1 TEST_RPM_STATE=installed_newer TEST_DNF="$dnf_mode" install "$fedora" lists good
-  rm "$work/bin/irlume"
-  want_ready
-  want_err 'IRLUME_FORCE=1 set; reinstalling anyway.'
-  want_err 'release RPM 0:0.99.0-1.fc44 is older than the installed 0:1.0.0-1.fc44; refusing to downgrade.'
-  if grep -q '^dnf -y install .*/irlume-' "$work/log"; then fail "$label ($dnf_mode): dnf install ran on an older release RPM"; fi
-  if grep -q '^dnf -y reinstall .*/irlume-' "$work/log"; then fail "$label ($dnf_mode): dnf reinstall ran on an older release RPM"; fi
-done
-
-label="IRLUME_UPDATE=1 Fedora release RPM stays upgrade-only (skips equal, upgrades older) even with IRLUME_FORCE=1"
-make_fake_irlume
-TEST_FORCE=1 TEST_UPDATE=1 TEST_RPM_STATE=installed_same TEST_DNF=copr_fail install "$fedora" lists good
-rm "$work/bin/irlume"
-want_rc 0
+want_rc 1
 want_err 'IRLUME_UPDATE=1 set; updating from the verified GitHub release lane.'
-want_err 'release RPM 0:0.99.0-1.fc44 is not newer than the installed 0:0.99.0-1.fc44; already current.'
-if grep -q '^dnf -y ' "$work/log"; then fail "$label (same): IRLUME_UPDATE=1 ran dnf on an equal RPM"; fi
-want_no_block
-want_no_download
-
-make_fake_irlume
-TEST_FORCE=1 TEST_UPDATE=1 TEST_RPM_STATE=installed_older TEST_DNF=copr_fail install "$fedora" lists good
-rm "$work/bin/irlume"
-want_rc 0
-want_err 'IRLUME_UPDATE=1 set; updating from the verified GitHub release lane.'
-grep -q '^dnf -y install .*/irlume-0.99.0-1.fc44.x86_64.rpm$' "$work/log" \
-  || fail "$label (older): IRLUME_UPDATE=1 did not upgrade older RPM via dnf -y install"
-if grep -q '^dnf -y reinstall ' "$work/log"; then fail "$label (older): IRLUME_UPDATE=1 used dnf reinstall"; fi
-want_called 'dnf read the verified irlume-0.99.0-1.fc44.x86_64.rpm'
-want_no_block
+want_err 'Fedora updates ship through Copr, not GitHub release RPMs. Run: sudo dnf upgrade irlume'
+if grep -q '^curl ' "$work/log"; then fail "$label: fetched from GitHub on Fedora IRLUME_UPDATE=1"; fi
+if grep -q '^dnf ' "$work/log"; then fail "$label: invoked dnf during Fedora IRLUME_UPDATE=1"; fi
+want_block
 want_no_download
 
 # --- Immutable and image-based Linux host routing & guards ------------------
@@ -2567,7 +2759,8 @@ VERSION_ID=44" lists none no_systemd
 done
 
 for bad_repo in no_gpgcheck gpgcheck_zero http_baseurl http_gpgkey foreign_host \
-  foreign_section wrong_section mirrorlist sslverify_off dup_gpgcheck path_traversal nul_byte; do
+  foreign_section wrong_section mirrorlist sslverify_off dup_gpgcheck path_traversal nul_byte \
+  cont_gpgkey cont_baseurl; do
   label="Tampered/invalid Copr .repo ($bad_repo) aborts cleanly without writing /etc/yum.repos.d/"
   TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_COPR_REPO="$bad_repo" TEST_RPM_OSTREE=ok \
     install "$silverblue" lists good no_systemd
@@ -2591,89 +2784,37 @@ if grep -q '^rpm-ostree ' "$work/log"; then fail "$label: invoked rpm-ostree des
 want_block
 want_no_download
 
-label="Fedora Atomic Copr .repo outage falls back to GPG+SHA256-verified release RPM via rpm-ostree"
+label="Fedora Atomic Copr .repo outage reports Copr error directly without fetching GitHub release RPMs"
 TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_COPR_REPO=outage TEST_RPM_OSTREE=ok \
   install "$silverblue" lists good no_systemd
-want_rc 0
-want_err 'Copr lane unavailable (outage?); falling back to the checksum+signature-verified release RPM.'
-grep -q '^rpm-ostree install --idempotent .*/irlume-0.99.0-1.fc44.x86_64.rpm$' "$work/log" \
-  || fail "$label: did not install verified release RPM via rpm-ostree"
-want_called 'rpm-ostree read the verified irlume-0.99.0-1.fc44.x86_64.rpm'
-if grep -q '^dnf ' "$work/log"; then fail "$label: invoked dnf on rpm-ostree fallback"; fi
-want_err 'systemctl reboot'
-want_no_block
+want_rc 1
+want_err 'could not fetch the signed Copr .repo file for fedora-44'
+if grep -q 'SHA256SUMS' "$work/log"; then fail "$label: fetched GitHub SHA256SUMS on Fedora Atomic Copr outage"; fi
+if grep -q '^dnf ' "$work/log"; then fail "$label: invoked dnf on rpm-ostree"; fi
+want_block
 want_no_download
 
-label="Fedora Atomic rpm-ostree Copr install outage falls back to verified release RPM"
+label="Fedora Atomic rpm-ostree Copr install failure reports Copr error directly"
 TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_COPR_REPO=valid TEST_RPM_OSTREE=copr_fail \
   install "$silverblue" lists good no_systemd
-want_rc 0
+want_rc 1
 want_called 'rpm-ostree install --idempotent --unchanged-exit-77 irlume'
-want_called 'rpm-ostree read the verified irlume-0.99.0-1.fc44.x86_64.rpm'
-want_err 'systemctl reboot'
-want_no_block
+want_err 'rpm-ostree Copr install failed. Fedora Atomic releases ship through Copr'
+if grep -q 'SHA256SUMS' "$work/log"; then fail "$label: fetched GitHub SHA256SUMS on rpm-ostree Copr failure"; fi
+want_block
 want_no_download
 
-label="IRLUME_UPDATE=1 on layered rpm-ostree replaces existing irlume spec atomically via --uninstall"
+label="IRLUME_UPDATE=1 on layered rpm-ostree directs user to sudo rpm-ostree upgrade without fetching GitHub release RPMs"
 make_fake_irlume
 TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_UPDATE=1 TEST_RPM_STATE=installed_older \
   TEST_OSTREE_JSON=layered TEST_RPM_OSTREE=ok install "$silverblue" lists good no_systemd
 rm "$work/bin/irlume"
-want_rc 0
+want_rc 1
 want_err 'via an RPM (rpm-ostree).'
-grep -q '^rpm-ostree install --idempotent --uninstall irlume .*/irlume-0.99.0-1.fc44.x86_64.rpm$' "$work/log" \
-  || fail "$label: did not pass --uninstall irlume atomically when upgrading layered RPM"
-want_called 'rpm-ostree read the verified irlume-0.99.0-1.fc44.x86_64.rpm'
-want_err 'systemctl reboot'
-want_no_block
-want_no_download
-
-label="IRLUME_UPDATE=1 on arch-qualified layered spec (irlume.x86_64) preserves subpackages"
-make_fake_irlume
-TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_UPDATE=1 TEST_RPM_STATE=installed_older \
-  TEST_OSTREE_JSON=layered_arch TEST_RPM_OSTREE=ok install "$silverblue" lists good no_systemd
-rm "$work/bin/irlume"
-want_rc 0
-grep -q '^rpm-ostree install --idempotent --uninstall irlume\.x86_64 .*/irlume-0.99.0-1.fc44.x86_64.rpm$' "$work/log" \
-  || fail "$label: did not pass --uninstall irlume.x86_64 atomically"
-want_called 'rpm-ostree read the verified irlume-0.99.0-1.fc44.x86_64.rpm'
-want_no_block
-want_no_download
-
-label="IRLUME_UPDATE=1 on minified requested-local-packages layered rpm-ostree replaces local spec atomically"
-make_fake_irlume
-TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_UPDATE=1 TEST_RPM_STATE=installed_older \
-  TEST_OSTREE_JSON=layered_local TEST_RPM_OSTREE=ok install "$silverblue" lists good no_systemd
-rm "$work/bin/irlume"
-want_rc 0
-grep -q '^rpm-ostree install --idempotent --uninstall irlume-0\.98\.0-1\.fc44\.x86_64 .*/irlume-0.99.0-1.fc44.x86_64.rpm$' "$work/log" \
-  || fail "$label: did not pass --uninstall for existing local RPM spec"
-want_called 'rpm-ostree read the verified irlume-0.99.0-1.fc44.x86_64.rpm'
-want_no_block
-want_no_download
-
-label="IRLUME_UPDATE=1 on layered rpm-ostree refuses downgrade and skips equal even with IRLUME_FORCE=1"
-for rpm_state in installed_same installed_newer; do
-  make_fake_irlume
-  TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_UPDATE=1 TEST_FORCE=1 TEST_RPM_STATE="$rpm_state" \
-    TEST_OSTREE_JSON=layered TEST_RPM_OSTREE=ok install "$silverblue" lists good no_systemd
-  rm "$work/bin/irlume"
-  want_rc 0
-  want_err 'already current.'
-  if grep -q '^rpm-ostree install ' "$work/log"; then fail "$label ($rpm_state): invoked rpm-ostree install on $rpm_state"; fi
-  want_no_block
-  want_no_download
-done
-
-label="IRLUME_FORCE=1 on layered rpm-ostree Copr outage refuses to downgrade newer installed RPM"
-make_fake_irlume
-TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_FORCE=1 TEST_RPM_STATE=installed_newer \
-  TEST_OSTREE_JSON=layered TEST_COPR_REPO=outage TEST_RPM_OSTREE=ok install "$silverblue" lists good no_systemd
-rm "$work/bin/irlume"
-want_rc 0
-want_err 'release RPM 0:0.99.0-1.fc44 is older than the installed 0:1.0.0-1.fc44; refusing to downgrade.'
-if grep -q '^rpm-ostree install ' "$work/log"; then fail "$label: downgraded newer layered RPM"; fi
-want_no_block
+want_err 'Fedora Atomic updates ship through Copr, not GitHub release RPMs. Run: sudo rpm-ostree upgrade'
+if grep -q '^curl ' "$work/log"; then fail "$label: fetched from GitHub on Fedora Atomic IRLUME_UPDATE=1"; fi
+if grep -q '^rpm-ostree install ' "$work/log"; then fail "$label: ran rpm-ostree install during Fedora Atomic IRLUME_UPDATE=1"; fi
+want_block
 want_no_download
 
 label="IRLUME_FORCE=1 refuses cleanly when irlume is baked into a bootc base image"
@@ -2739,19 +2880,8 @@ want_rc 0
 want_called 'rpm-ostree install --idempotent --unchanged-exit-77 --uninstall irlume-0.98.0-1.fc44.x86_64 irlume'
 want_err 'staged irlume from the signed Copr repo.'
 want_err 'systemctl reboot'
-want_no_block
-want_no_download
-
-label="IRLUME_FORCE=1 on Copr-layered rpm-ostree during Copr outage force-replaces equal EVR atomically"
-make_fake_irlume
-TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_FORCE=1 TEST_RPM_STATE=installed_same \
-  TEST_OSTREE_JSON=layered TEST_COPR_REPO=outage TEST_RPM_OSTREE=ok install "$silverblue" lists good no_systemd
-rm "$work/bin/irlume"
-want_rc 0
-grep -q '^rpm-ostree install --idempotent --uninstall irlume .*/irlume-0.99.0-1.fc44.x86_64.rpm$' "$work/log" \
-  || fail "$label: did not replace existing Copr spec atomically on equal-EVR force fallback"
-want_called 'rpm-ostree read the verified irlume-0.99.0-1.fc44.x86_64.rpm'
-want_err 'systemctl reboot'
+ostree_status_calls="$(grep -c '^rpm-ostree status --json$' "$work/log" || true)"
+[ "$ostree_status_calls" -eq 1 ] || fail "$label: called rpm-ostree status --json $ostree_status_calls times, want 1"
 want_no_block
 want_no_download
 
@@ -2852,6 +2982,502 @@ ID_LIKE=debian' lists good
   want_block
   want_no_download
 done
+
+# --- Audit regression coverage (Findings 1-20) ------------------------------
+
+label="Non-x86_64 host is refused before sudo or download on fresh install and IRLUME_UPDATE=1"
+mv "$work/bin/sudo" "$work/sudo"
+TEST_UNAME_M=aarch64 install "$debian" lists good
+mv "$work/sudo" "$work/bin/sudo"
+want_rc 1
+want_err "irlume ships x86-64 packages only; 'aarch64' is not supported yet."
+if grep -qE '^(curl|apt-get|dnf|pacman) ' "$work/log"; then fail "$label (fresh): invoked tools on aarch64"; fi
+want_block
+want_no_download
+
+make_fake_irlume
+TEST_UNAME_M=aarch64 TEST_UPDATE=1 install "$debian" lists good
+rm "$work/bin/irlume"
+want_rc 1
+want_err "irlume ships x86-64 packages only; 'aarch64' is not supported yet."
+if grep -qE '^(curl|apt-get|dnf|pacman) ' "$work/log"; then fail "$label (update): downloaded or invoked tools on aarch64 IRLUME_UPDATE=1"; fi
+want_block
+want_no_download
+
+label="fetch_publish removes partial download BEFORE writing completion record on failure (ENOSPC safety)"
+probe_dir="$work/probe-partial-enospc"
+mkdir "$probe_dir"
+rc=0
+env --default-signal=HUP,INT,TERM -i PATH="$work/bin" TEST_PROBE_DIR="$probe_dir" \
+  sh "$work/lifecycle-probes.sh" partial_removed_before_publish '' 23 \
+  > "$work/probe-stdout" 2> "$work/probe-stderr" || rc=$?
+want_rc 23
+[ "$(cat "$probe_dir/partial-at-publish" 2>/dev/null)" = removed ] \
+  || fail "$label: partial download was still present when completion record published"
+
+label="fetch_publish preserves partial download when fetch_keep=keep (uncertain child liveness)"
+probe_dir="$work/probe-partial-keep"
+mkdir "$probe_dir"
+rc=0
+env --default-signal=HUP,INT,TERM -i PATH="$work/bin" TEST_PROBE_DIR="$probe_dir" \
+  sh "$work/lifecycle-probes.sh" partial_removed_before_publish keep 23 \
+  > "$work/probe-stdout" 2> "$work/probe-stderr" || rc=$?
+want_rc 23
+[ "$(cat "$probe_dir/partial-at-publish" 2>/dev/null)" = present ] \
+  || fail "$label: partial download was removed despite fetch_keep=keep"
+
+label="Broken Debian package with newer installed version refuses downgrade cleanly"
+TEST_DEB_STATE=half_configured_newer install "$debian" lists good
+want_rc 1
+want_err 'release .deb 0.99.0 is older than broken installed irlume 1.0.0 (install ok half-configured); refusing to downgrade.'
+want_err 'sudo dpkg --configure -a && sudo apt-get install -f'
+if grep -q '^apt-get install ' "$work/log"; then fail "$label: downgraded newer broken Debian package"; fi
+if grep -q '^apt-get purge ' "$work/log"; then fail "$label: purged newer broken Debian package"; fi
+want_block
+want_no_download
+
+label="Fresh Arch install imports pinned PGP signing key before running yay"
+TEST_YAY=ok TEST_GPG_HAS_KEY=0 install 'ID=arch' lists
+want_ready
+want_called "gpg --batch --list-keys $key_fp"
+want_called 'gpg --batch --import'
+want_called 'yay -S --noconfirm irlume'
+want_called 'systemctl enable --now irlumed.socket irlumed.service'
+
+label="Arch install refreshes pinned signing key quietly when already present"
+TEST_YAY=ok TEST_GPG_HAS_KEY=1 install 'ID=arch' lists
+want_ready
+want_called "gpg --batch --list-keys $key_fp"
+want_called 'gpg --batch --import'
+want_no_err 'importing the pinned irlume signing key'
+want_called 'yay -S --noconfirm irlume'
+
+label="Arch install falls back to paru when yay is absent"
+mv "$work/bin/yay" "$work/yay"
+cp "$work/opt/paru" "$work/bin/paru"
+TEST_PARU=ok TEST_GPG_HAS_KEY=0 install 'ID=arch' lists
+rm -f "$work/bin/paru"
+mv "$work/yay" "$work/bin/yay"
+want_ready
+want_called 'gpg --batch --import'
+want_called 'paru -S --noconfirm irlume'
+want_called 'systemctl enable --now irlumed.socket irlumed.service'
+
+label="Arch install as root prints gpg key import + AUR/makepkg instructions without mutating"
+TEST_UID=0 install 'ID=arch' lists
+want_rc 0
+want_err 'AUR builds cannot run as root.'
+want_err "gpg --keyserver keyserver.ubuntu.com --recv-keys $key_fp"
+want_err 'makepkg -si'
+want_err 'Nothing was changed.'
+if grep -qE '^(yay|paru|pacman|gpg) ' "$work/log"; then fail "$label: ran package or gpg command as root on Arch"; fi
+want_no_block
+want_no_download
+
+label="Arch install without yay or paru prints gpg key import + makepkg instructions without mutating"
+mv "$work/bin/yay" "$work/yay"
+install 'ID=arch' lists
+mv "$work/yay" "$work/bin/yay"
+want_rc 0
+want_err 'No AUR helper found. Run:'
+want_err "gpg --keyserver keyserver.ubuntu.com --recv-keys $key_fp"
+want_err 'makepkg -si'
+want_err 'Nothing was changed.'
+want_no_block
+want_no_download
+
+label="Arch IRLUME_UPDATE=1 over older irlume-git refuses before downloading"
+make_fake_irlume
+TEST_UPDATE=1 TEST_ARCH_STATE=installed_git_older install 'ID=arch' lists good
+rm "$work/bin/irlume"
+want_rc 1
+want_err "conflicts with release package 'irlume'"
+if grep -q '^curl ' "$work/log"; then fail "$label: downloaded release package before refusing irlume-git"; fi
+if grep -q '^pacman -U ' "$work/log"; then fail "$label: ran pacman -U over irlume-git"; fi
+want_block
+want_no_download
+
+label="OSTree JSON parser handles requested-local-fileoverride-packages as layered and migrates to Copr"
+make_fake_irlume
+TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_FORCE=1 TEST_RPM_STATE=installed_older \
+  TEST_OSTREE_JSON=layered_fileoverride TEST_COPR_REPO=valid TEST_RPM_OSTREE=ok \
+  install "$silverblue" lists none no_systemd
+rm "$work/bin/irlume"
+want_rc 0
+want_called 'rpm-ostree install --idempotent --unchanged-exit-77 --uninstall irlume-0.98.0-1.fc44.x86_64 irlume'
+want_err 'staged irlume from the signed Copr repo.'
+want_no_block
+want_no_download
+
+label="OSTree JSON parser treats inactive requested-packages on baked bootc image as baked_bootc"
+make_fake_irlume
+TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_FORCE=1 TEST_RPM_STATE=installed_same \
+  TEST_OSTREE_JSON=baked_bootc_inactive_req TEST_COPR_REPO=valid TEST_RPM_OSTREE=ok \
+  install "$silverblue" lists none no_systemd
+rm "$work/bin/irlume"
+want_rc 1
+want_err 'via a bootc base image.'
+want_err 'irlume is baked into the bootc base image'
+want_err 'sudo bootc upgrade'
+if grep -q '^rpm-ostree install ' "$work/log"; then fail "$label: layered over baked bootc image with inactive request"; fi
+want_block
+want_no_download
+
+label="OSTree JSON parser detects bootc container via origin prefix when container-image-reference is absent"
+make_fake_irlume
+TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_FORCE=1 TEST_RPM_STATE=installed_same \
+  TEST_OSTREE_JSON=baked_bootc_origin TEST_COPR_REPO=valid TEST_RPM_OSTREE=ok \
+  install "$silverblue" lists none no_systemd
+rm "$work/bin/irlume"
+want_rc 1
+want_err 'via a bootc base image.'
+want_err 'irlume is baked into the bootc base image'
+want_err 'sudo bootc upgrade'
+want_block
+want_no_download
+
+label="OSTree JSON parser picks up pending staged local spec before reboot for --uninstall"
+TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_COPR_REPO=valid \
+  TEST_OSTREE_JSON=staged_local TEST_RPM_OSTREE=ok \
+  install "$silverblue" lists none no_systemd
+want_rc 0
+want_called 'rpm-ostree install --idempotent --unchanged-exit-77 --uninstall irlume-0.98.0-1.fc44.x86_64 irlume'
+want_err 'staged irlume from the signed Copr repo.'
+want_no_block
+want_no_download
+
+label="Fedora Rawhide Atomic (VERSION_ID=46, REDHAT_SUPPORT_PRODUCT_VERSION=rawhide) uses fedora-rawhide Copr URL"
+TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_COPR_REPO=valid TEST_RPM_OSTREE=ok \
+  install 'ID=fedora
+VARIANT_ID=silverblue
+VERSION_ID=46
+REDHAT_SUPPORT_PRODUCT_VERSION=rawhide' lists none no_systemd
+want_rc 0
+want_called 'curl https://copr.fedorainfracloud.org/coprs/archledger/irlume/repo/fedora-rawhide/archledger-irlume-fedora-rawhide.repo'
+if grep -q 'fedora-46' "$work/log"; then fail "$label: requested non-existent fedora-46 Copr repo on Rawhide"; fi
+want_called 'rpm-ostree install --idempotent --unchanged-exit-77 irlume'
+want_no_block
+want_no_download
+
+label="Failed sudo authentication stops immediately on Ubuntu and Fedora without claiming repo outage or downloading"
+TEST_SUDO_FAIL=1 install "$ubuntu" lists good
+want_rc 1
+want_err 'sudo authentication failed; refusing to continue.'
+want_no_err 'PPA path unavailable'
+if grep -q 'SHA256SUMS' "$work/log"; then fail "$label (Ubuntu): downloaded release after sudo failure"; fi
+want_block
+want_no_download
+
+TEST_SUDO_FAIL=1 install "$fedora" lists good
+want_rc 1
+want_err 'sudo authentication failed; refusing to continue.'
+want_no_err 'Copr install failed'
+if grep -q '^dnf ' "$work/log"; then fail "$label (Fedora): ran dnf after sudo failure"; fi
+want_block
+want_no_download
+
+label="Ubuntu add-apt-repository failure surfaces stderr instead of hiding it"
+TEST_ADD_APT_REPO=fail install "$ubuntu" lists good
+want_ready
+want_err 'E: add-apt-repository visible error'
+want_err 'PPA path unavailable'
+
+label="RHEL, CentOS Stream, Rocky, and AlmaLinux (even with ID_LIKE=fedora) are rejected upfront"
+for el_os in \
+  'ID=rhel
+VERSION_ID="10.0"' \
+  'ID=centos
+ID_LIKE="rhel fedora"
+VERSION_ID="10"' \
+  'ID=rocky
+ID_LIKE="rhel centos fedora"
+VERSION_ID="10.0"' \
+  'ID=almalinux
+ID_LIKE="rhel centos fedora"
+VERSION_ID="10.0"' \
+  'ID=ol
+ID_LIKE="fedora"
+VERSION_ID="9.4"'; do
+  install "$el_os" lists good
+  want_rc 1
+  want_err 'RHEL/CentOS/Rocky/AlmaLinux'
+  want_err 'Copr builds Fedora chroots only'
+  if grep -qE '^(dnf|curl) ' "$work/log"; then fail "$label: ran dnf or curl on EL distro"; fi
+  want_block
+  want_no_download
+done
+
+label="bootc host without rpm-ostree refuses cleanly on fresh install and IRLUME_UPDATE=1"
+mv "$work/bin/rpm-ostree" "$work/rpm-ostree"
+TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro install "$silverblue" lists none no_systemd
+want_rc 1
+want_err 'bootc host without rpm-ostree detected; bake irlume into your bootc Containerfile'
+want_block
+want_no_download
+
+make_fake_irlume
+TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_UPDATE=1 install "$silverblue" lists none no_systemd
+rm "$work/bin/irlume"
+mv "$work/rpm-ostree" "$work/bin/rpm-ostree"
+want_rc 1
+want_err 'bootc/ostree host without rpm-ostree; update via'
+want_err 'sudo bootc upgrade'
+want_block
+want_no_download
+
+label="Stateless host with only /usr/lib/os-release (no /etc/os-release) installs cleanly"
+TEST_OS_RELEASE_LOCATION=usr install "$debian" lists good
+want_ready
+want_called 'systemctl enable --now irlumed.socket irlumed.service'
+want_called 'apt-get read the verified irlume_0.99.0_amd64.deb'
+
+label="Non-OSTree read-only immutable hosts print guidance without requiring sudo"
+mv "$work/bin/sudo" "$work/sudo"
+for ro_case in \
+  'ID=steamos|SteamOS detected|root_ro' \
+  'ID=opensuse-microos|openSUSE MicroOS / Aeon / Kalpa detected|root_ro' \
+  'ID=vanilla|Vanilla OS detected|root_ro' \
+  'ID=gnomeos|Read-only /usr detected|usr_bind_ro'; do
+  ro_os="${ro_case%%|*}"
+  rest="${ro_case#*|}"
+  ro_msg="${rest%%|*}"
+  ro_mnt="${rest#*|}"
+  TEST_USR_RO="$ro_mnt" install "$ro_os" lists
+  want_rc 1
+  want_err "$ro_msg"
+  want_no_err 'need root: install sudo'
+  want_block
+  want_no_download
+done
+mv "$work/sudo" "$work/bin/sudo"
+
+label="IRLUME_INSECURE_NO_SIG=1 skips GPG signature check with warning while still enforcing SHA-256"
+TEST_INSECURE_NO_SIG=1 install "$debian" lists no_sig
+want_ready
+want_err 'IRLUME_INSECURE_NO_SIG=1 set: skipping GPG signature verification'
+if grep -q '^gpg ' "$work/log"; then fail "$label: ran gpg despite IRLUME_INSECURE_NO_SIG=1"; fi
+want_called 'apt-get read the verified irlume_0.99.0_amd64.deb'
+
+TEST_INSECURE_NO_SIG=1 install "$debian" lists bad_sum
+want_rc 1
+want_err 'CHECKSUM MISMATCH on irlume_0.99.0_amd64.deb; refusing to install.'
+want_err 'Do not override verification or install the download by hand;'
+want_no_err 'The machine side is ready.'
+want_block 2
+want_no_download
+
+label="Release curl invocations include connect and max/stall timeout flags"
+TEST_LOG_CURL_ARGS=1 install "$debian" lists good
+want_ready
+grep -q '^curl-args .*--connect-timeout 15 --max-time 60 .*SHA256SUMS ' "$work/log" \
+  || fail "$label: SHA256SUMS curl missing --connect-timeout 15 --max-time 60"
+grep -q '^curl-args .*--connect-timeout 15 --max-time 60 .*SHA256SUMS\.asc ' "$work/log" \
+  || fail "$label: SHA256SUMS.asc curl missing --connect-timeout 15 --max-time 60"
+grep -q '^curl-args .*--connect-timeout 15 --speed-limit 1024 --speed-time 60 .*irlume_0\.99\.0_amd64\.deb ' "$work/log" \
+  || fail "$label: asset curl missing --connect-timeout 15 --speed-limit 1024 --speed-time 60"
+
+label="ppa_serves handles missing TMPDIR cleanly without invoking curl -o empty"
+install "$ubuntu" lists none active ok "$work/missing"
+want_ready
+want_err 'could not create a temporary file to check the Ubuntu PPA.'
+want_called 'add-apt-repository -y ppa:archledger/irlume'
+if grep -q 'Packages\.gz' "$work/log"; then fail "$label: invoked curl for PPA after mktemp failed"; fi
+if grep -q 'curl refused' "$work/log"; then fail "$label: passed empty -o to curl"; fi
+[ ! -e "$work/missing" ] || fail "$label: created $work/missing"
+
+mv "$work/bin/add-apt-repository" "$work/add-apt-repository"
+install "$ubuntu" lists none active ok "$work/missing"
+mv "$work/add-apt-repository" "$work/bin/add-apt-repository"
+want_rc 1
+want_err 'could not create a temporary file to check the Ubuntu PPA.'
+want_err 'could not create a temporary directory for the download.'
+if grep -q 'Packages\.gz\|curl refused' "$work/log"; then fail "$label (fallback): invoked curl with missing TMPDIR"; fi
+[ ! -e "$work/missing" ] || fail "$label (fallback): created $work/missing"
+want_block
+
+label="Debian held broken state refuses automatic modification and downgrade"
+TEST_DEB_STATE=hold_half_configured install "$debian" lists good
+want_rc 1
+want_err 'is held by apt/dpkg (hold ok half-configured); refusing automatic change to 0.99.0. Unhold it first with: sudo apt-mark unhold irlume'
+if grep -q '^apt-get install ' "$work/log"; then fail "$label: overwrote held broken Debian package"; fi
+want_block
+want_no_download
+
+label="Debian triggers-pending newer package refuses downgrade cleanly"
+TEST_DEB_STATE=triggers_pending_newer install "$debian" lists good
+want_rc 1
+want_err 'release .deb 0.99.0 is older than broken installed irlume 1.0.0 (install ok triggers-pending); refusing to downgrade.'
+if grep -q '^apt-get install ' "$work/log"; then fail "$label: downgraded triggers-pending Debian package"; fi
+want_block
+want_no_download
+
+label="OSTree JSON parser handles >60 KiB OCI ostree.manifest payload linearly without stalling"
+make_fake_irlume
+TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_FORCE=1 TEST_RPM_STATE=installed_same \
+  TEST_OSTREE_JSON=large_oci_manifest TEST_COPR_REPO=valid TEST_RPM_OSTREE=ok \
+  install "$silverblue" lists none no_systemd
+rm "$work/bin/irlume"
+want_rc 1
+want_err 'via a bootc base image.'
+want_err 'irlume is baked into the bootc base image'
+[ "$elapsed" -lt 5 ] || fail "$label: parsing >60 KiB ostree.manifest took ${elapsed}s (quadratic regression?)"
+want_block
+want_no_download
+
+label="OSTree JSON parser finds non-booted staged deployment even when booted deployment is index 0"
+TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_COPR_REPO=valid \
+  TEST_OSTREE_JSON=booted_first_staged_second TEST_RPM_OSTREE=ok \
+  install "$silverblue" lists none no_systemd
+want_rc 0
+want_called 'rpm-ostree install --idempotent --unchanged-exit-77 --uninstall irlume-0.98.0-1.fc44.x86_64 irlume'
+want_err 'staged irlume from the signed Copr repo.'
+want_no_block
+want_no_download
+
+label="Relative TMPDIR resolves cleanly even when CDPATH is exported"
+mkdir -p "$work/reltmp-cdpath"
+if ! (
+  cd "$work"
+  TEST_CDPATH=".:$work" TEST_RELEASE_PKG=1 TEST_LC_ALL=fr_FR.UTF-8 TEST_ARCH_STATE=missing \
+    install 'ID=arch' lists good active ok reltmp-cdpath
+  [ "$rc" = 0 ] && [ "$failed" = 0 ]
+); then
+  fail "$label: installation failed with relative TMPDIR and exported CDPATH"
+fi
+grep -q '^pacman -U --noconfirm /.*/reltmp-cdpath/.*/irlume-0.99.0-1-x86_64.pkg.tar.zst$' "$work/log" \
+  || fail "$label: CDPATH corrupted mktemp_abs_dir path"
+[ -z "$(ls -A "$work/reltmp-cdpath")" ] || fail "$label: reltmp-cdpath not cleaned up"
+
+label="IRLUME_UPDATE=1 on local-RPM layered rpm-ostree directs user to IRLUME_FORCE=1 Copr migration"
+for local_json in layered_local layered_fileoverride; do
+  make_fake_irlume
+  TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_UPDATE=1 TEST_RPM_STATE=installed_older \
+    TEST_OSTREE_JSON="$local_json" TEST_RPM_OSTREE=ok install "$silverblue" lists good no_systemd
+  rm "$work/bin/irlume"
+  want_rc 1
+  want_err 'Migrate your layered local RPM to Copr with: IRLUME_FORCE=1 sh install.sh'
+  if grep -q '^curl ' "$work/log"; then fail "$label ($local_json): fetched from GitHub"; fi
+  want_block
+  want_no_download
+done
+
+label="Nobara (ID=nobara, ID_LIKE='rhel centos fedora') routes to Fedora Copr with explicit fedora chroot"
+TEST_DNF=ok install 'ID=nobara
+ID_LIKE="rhel centos fedora"
+VERSION_ID=40' lists
+want_ready
+want_called 'dnf -y copr enable archledger/irlume fedora-40-x86_64'
+if grep -qxF 'dnf -y copr enable archledger/irlume' "$work/log"; then
+  fail "$label: also called bare dnf copr enable without chroot"
+fi
+want_called 'dnf -y install irlume'
+want_no_err 'RHEL/CentOS/Rocky/AlmaLinux'
+
+label="Fedora derivative Copr failure propagates cleanly without falling through to bare copr enable"
+TEST_DNF=fail install 'ID=nobara
+ID_LIKE="rhel centos fedora"
+VERSION_ID=40' lists
+want_rc 1
+want_called 'dnf -y copr enable archledger/irlume fedora-40-x86_64'
+if grep -qxF 'dnf -y copr enable archledger/irlume' "$work/log"; then
+  fail "$label: fell through to bare dnf copr enable after explicit chroot failed"
+fi
+want_block
+
+label="Ultramarine (ID=ultramarine, ID_LIKE=fedora) passes explicit fedora chroot to dnf copr enable"
+TEST_DNF=ok install 'ID=ultramarine
+ID_LIKE="fedora"
+VERSION_ID=44' lists
+want_ready
+want_called 'dnf -y copr enable archledger/irlume fedora-44-x86_64'
+if grep -qxF 'dnf -y copr enable archledger/irlume' "$work/log"; then
+  fail "$label: also called bare dnf copr enable"
+fi
+want_called 'dnf -y install irlume'
+
+label="Fedora derivative on Rawhide passes explicit fedora-rawhide-x86_64 chroot to dnf copr enable"
+TEST_DNF=ok install 'ID=ultramarine
+ID_LIKE="fedora"
+VERSION_ID=46
+REDHAT_SUPPORT_PRODUCT_VERSION=rawhide' lists
+want_ready
+want_called 'dnf -y copr enable archledger/irlume fedora-rawhide-x86_64'
+if grep -qxF 'dnf -y copr enable archledger/irlume' "$work/log"; then
+  fail "$label: also called bare dnf copr enable on Rawhide derivative"
+fi
+
+label="Fedora derivative with missing or malformed VERSION_ID falls back to bare dnf copr enable"
+for bad_ver in '' '44+'; do
+  TEST_DNF=ok install "ID=ultramarine
+ID_LIKE=fedora
+VERSION_ID=\"$bad_ver\"" lists
+  want_ready
+  want_called 'dnf -y copr enable archledger/irlume'
+  if grep -q '^dnf -y copr enable archledger/irlume fedora-' "$work/log"; then
+    fail "$label (VERSION_ID='$bad_ver'): passed malformed explicit chroot"
+  fi
+done
+
+label="fetch_run exits directly after wait so ENOSPC cleans partial download without calling job_capture"
+probe_dir="$work/probe-fetch-run-enospc"
+mkdir "$probe_dir"
+rc=0
+env --default-signal=HUP,INT,TERM -i PATH="$work/bin" TEST_PROBE_DIR="$probe_dir" \
+  sh "$work/lifecycle-probes.sh" fetch_run_enospc \
+  > "$work/probe-stdout" 2> "$work/probe-stderr" || rc=$?
+if [ "$rc" -ne 0 ]; then
+  fail "$label: $(cat "$work/probe-stderr")"
+fi
+
+label="fetch_sums stops throwaway gpg-agent via gpgconf --kill all across pass, bad_sig, no_import, and degrades cleanly without gpgconf"
+TEST_LOG_GPGCONF=1 install "$debian" lists good
+want_ready
+grep -Eq "^gpgconf --kill all GNUPGHOME=${work}/tmp/[^/]+/gnupg\$" "$work/log" \
+  || fail "$label (pass): gpgconf --kill all was not called for throwaway GNUPGHOME"
+if grep -q '^gpgconf .* GNUPGHOME=$' "$work/log"; then
+  fail "$label (pass): invoked gpgconf with empty GNUPGHOME"
+fi
+
+TEST_LOG_GPGCONF=1 install "$debian" lists bad_sig
+want_rc 1
+grep -Eq "^gpgconf --kill all GNUPGHOME=${work}/tmp/[^/]+/gnupg\$" "$work/log" \
+  || fail "$label (bad_sig): gpgconf --kill all was not called on verification failure"
+want_no_download
+
+TEST_LOG_GPGCONF=1 install "$debian" lists no_import
+want_rc 1
+grep -Eq "^gpgconf --kill all GNUPGHOME=${work}/tmp/[^/]+/gnupg\$" "$work/log" \
+  || fail "$label (no_import): gpgconf --kill all was not called on import failure"
+want_no_download
+
+TEST_LOG_GPGCONF=1 TEST_INSECURE_NO_SIG=1 install "$debian" lists good
+want_ready
+if grep -q '^gpgconf ' "$work/log"; then
+  fail "$label (insecure_no_sig): invoked gpgconf when no throwaway GNUPGHOME was created"
+fi
+
+mv "$work/bin/gpgconf" "$work/gpgconf.disabled"
+install "$debian" lists good
+mv "$work/gpgconf.disabled" "$work/bin/gpgconf"
+want_ready
+
+label="Passwordless sudo (sudo -n true succeeds while sudo -v fails under verifypw=all) proceeds without prompting"
+TEST_SUDO_NOPASSWD=1 TEST_SUDO_FAIL=1 install "$ubuntu" lists
+want_ready
+want_called 'sudo -n true'
+if grep -qxF 'sudo -v' "$work/log"; then fail "$label: called sudo -v after sudo -n true succeeded"; fi
+want_called 'add-apt-repository -y ppa:archledger/irlume'
+
+label="fetch_wait handles malformed non-numeric completion record conservatively without aborting dash"
+probe_dir="$work/probe-malformed-rc"
+mkdir "$probe_dir"
+rc=0
+env --default-signal=HUP,INT,TERM -i PATH="$work/bin" TEST_PROBE_DIR="$probe_dir" \
+  sh "$work/lifecycle-probes.sh" malformed_rc_record \
+  > "$work/probe-stdout" 2> "$work/probe-stderr" || rc=$?
+if [ "$rc" -ne 0 ]; then
+  fail "$label: $(cat "$work/probe-stderr")"
+fi
 
 [ "$failed" = 0 ] || exit 1
 echo "test-install-script: every channel choice and message held (sh is $(readlink -f "$work/bin/sh"))"

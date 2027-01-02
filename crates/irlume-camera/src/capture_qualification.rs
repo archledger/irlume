@@ -3440,8 +3440,45 @@ mod tests {
         }
     }
 
+    // Tests exercising the process-wide `CONCURRENT_RGB_CACHE` must run
+    // serially: a `NotFound` probe on a missing store directory broadcasts
+    // `dir_key.is_none()` invalidation across all in-flight scans, the
+    // capacity test fills `entries` to `MAX_CACHED_QUALIFICATION_DIRS`, and
+    // dropped `TempStore` directories can have their inode reused within a
+    // single filesystem timestamp tick.
+    static CONCURRENT_RGB_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[must_use]
+    struct ConcurrentRgbCacheTestGuard {
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for ConcurrentRgbCacheTestGuard {
+        fn drop(&mut self) {
+            let mut cache = concurrent_rgb_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.entries.clear();
+            cache.in_flight.clear();
+        }
+    }
+
+    fn lock_concurrent_rgb_cache_test() -> ConcurrentRgbCacheTestGuard {
+        let guard = CONCURRENT_RGB_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut cache = concurrent_rgb_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.entries.clear();
+        cache.in_flight.clear();
+        drop(cache);
+        ConcurrentRgbCacheTestGuard { _guard: guard }
+    }
+
     #[test]
     fn has_concurrent_qualification_for_rgb_fourcc_matches_exact_authoritative_yuyv_record_only() {
+        let _cache_lock = lock_concurrent_rgb_cache_test();
         let dir = TempStore::new("preserve-yuyv");
         let store = dir.store();
 
@@ -3814,6 +3851,7 @@ mod tests {
 
     #[test]
     fn has_concurrent_qualification_for_rgb_fourcc_caches_by_dir_stamp_and_invalidates_on_save() {
+        let _cache_lock = lock_concurrent_rgb_cache_test();
         let dir = TempStore::new("preserve-yuyv-cache");
         let store = dir.store();
         let raw_desc = include_bytes!("../tests/fixtures/nexigo-3443-c803.descriptors").to_vec();
@@ -4017,14 +4055,6 @@ mod tests {
             let mut cache = concurrent_rgb_cache()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            #[cfg(unix)]
-            cache
-                .entries
-                .retain(|key, _| !matches!(key, CacheDirKey::Unix { dev, .. } if *dev == u64::MAX));
-            #[cfg(not(unix))]
-            cache
-                .entries
-                .retain(|_, entry| !entry.path.starts_with("/synthetic-cap-"));
             let a = cache
                 .in_flight
                 .remove(&unseen_scan_id)

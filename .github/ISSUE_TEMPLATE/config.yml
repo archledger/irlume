@@ -4,11 +4,12 @@
 blank_issues_enabled: true
 contact_links:
   - name: Security problem, or not sure whether it is one
-    url: https://github.com/archledger/irlume/security/advisories/new
+    url: https://irlume.org/security/#disclosure
     about: >-
       If a photo, video, mask or another person got in, face sign-in worked
       without your face, or face data was exposed, never post it publicly.
-      Report it privately here, or by the e-mail address in .github/SECURITY.md.
+      Report it privately by email to security@irlume.org (OpenPGP key and
+      details at https://irlume.org/security/#disclosure and .github/SECURITY.md).
       Not a security problem, and not sure it is a bug? Open a blank issue;
       a report in your own words is fine.
   - name: Questions, setup help, working hardware reports, or ideas

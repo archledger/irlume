@@ -8,8 +8,9 @@ body:
         **Security problem, or not sure?** Never post a spoof bypass,
         credentials, captures, embeddings, template files, `irlume trace`
         files, photos of yourself, or the output of `irlume identify` or
-        `irlume status` here. Report security problems privately:
-        https://github.com/archledger/irlume/security/advisories/new.
+        `irlume status` here. Report security problems privately by email to
+        security@irlume.org (OpenPGP key and details in
+        [SECURITY.md](https://github.com/archledger/irlume/blob/main/.github/SECURITY.md)).
 
 
         Use **Hardware & Distros** to share working or partially working

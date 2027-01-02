@@ -150,7 +150,7 @@ Put new documentation in the page that owns its content type instead of appendin
 ## Reporting security issues
 
 Do not open a public issue for anything security-sensitive. Follow
-[`SECURITY.md`](SECURITY.md); private reporting is enabled on the repository.
+[`SECURITY.md`](SECURITY.md) to report it privately by email.
 
 ## Conduct
 

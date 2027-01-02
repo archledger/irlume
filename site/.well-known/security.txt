@@ -1,4 +1,3 @@
-Contact: https://github.com/archledger/irlume/security/advisories/new
 Contact: mailto:security@irlume.org
 Encryption: https://irlume.org/.well-known/security-pgp-key.asc
 Expires: 2027-12-24T23:59:59Z

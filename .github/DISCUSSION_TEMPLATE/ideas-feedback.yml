@@ -6,9 +6,8 @@ body:
       # separate paragraphs.
       value: >
         **Security problem, or not sure?** Do not post security issues publicly.
-        Report privately at
-        https://github.com/archledger/irlume/security/advisories/new (or by the
-        e-mail address in
+        Report privately by email to security@irlume.org (OpenPGP key and
+        details in
         [SECURITY.md](https://github.com/archledger/irlume/blob/main/.github/SECURITY.md)).
 
 

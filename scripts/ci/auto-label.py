@@ -6,7 +6,7 @@
 Run by .github/workflows/auto-label.yml (events) and auto-label-sweep.yml
 (hourly sweep, manual sweep or backfill). A pull request is labeled by the
 files it changes and by its conventional title prefix, `type(scope, ...):`;
-an issue by its title and the bug report's Area field. Every label the file
+an issue by its title and the issue forms' Area field. Every label the file
 defines and the repository lacks is created first, with the file's color and
 description; nothing is renamed, recolored or deleted.
 

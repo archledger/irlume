@@ -18,7 +18,7 @@
 #   issue_title  a case-insensitive regular expression searched in an issue's
 #                title. Issue bodies are not read: pasted `irlume doctor`
 #                output names every subsystem.
-#   issue_area   option texts of the bug report's "Area" dropdown.
+#   issue_area   option texts of the issue forms' "Area" dropdown.
 #
 # Path patterns are fnmatch patterns over the repository path, where `*` also
 # matches `/`: `crates/irlume-camera/*` is every file under that crate.
@@ -39,7 +39,7 @@ title_tokens = ["feat"]
 color = "0075ca"
 description = "Docs, guides, README, and documentation drift"
 title_tokens = ["docs", "readme"]
-only_paths = ["docs/*", "*.md", "CITATION.cff"]
+only_paths = ["docs/*", "*.md", "CITATION.cff", "site/*"]
 issue_title = '\b(docs?|documentation|README)\b'
 
 [labels.docs-not-needed]
@@ -110,7 +110,7 @@ color = "1d76db"
 description = "PAM integration: greeters, lock screens, sudo, polkit"
 title_tokens = ["pam", "pamwire", "polkit", "lightdm", "greeter"]
 paths = ["crates/irlume-pam/*", "crates/irlume-pam-view/*", "crates/irlume-common/src/pam_*", "packaging/pam/*", "packaging/lightdm/*", "packaging/polkit/*", "docs/reference/INTEGRATION.md", "docs/user/DESKTOP-AUTH.md"]
-issue_title = '\b(PAM|pamwire|greeters?|lock ?screens?|sudo|polkit|SDDM|GDM|LightDM|login managers?|hyprlock|swaylock|kscreenlocker)\b'
+issue_title = '\b(PAM|pam_irlume|pamwire|greeters?|lock ?screens?|sudo|polkit|SDDM|GDM|LightDM|Plasma Login|plasmalogin|greetd|cosmic-greeter|login managers?|hyprlock|swaylock|kscreenlocker)\b'
 issue_area = ["Login, lock screen, sudo or polkit (PAM)"]
 
 [labels.tpm]
@@ -140,8 +140,8 @@ issue_title = '\b(ONNX|TFLite|recogni[sz]ers?|model (weights|BOM|files?))\b'
 color = "d4c5f9"
 description = "Distro lanes: Fedora and Copr, Debian and PPA, Arch and AUR, Nix"
 title_tokens = ["packaging", "ppa", "rpm", "deb", "arch", "fedora", "nix", "packit", "apparmor", "selinux", "copr", "aur", "install"]
-paths = ["packaging/*", "nix/*", "flake.nix", ".packit.yaml", "scripts/build-ppa-source.sh", "scripts/install.sh", "scripts/install-host.sh", "scripts/check-packaging-parity.sh", "scripts/verify-ppa-publish.py", "scripts/test-ppa-*", "scripts/test-package-*", "scripts/check-upgrade-*", "docs/user/NIXOS.md"]
-issue_title = '\b(packag(e|es|ing)|Copr|PPA|AUR|RPM|deb|Debian|Ubuntu|Fedora|Arch|NixOS|Nix|flake|installer|install\.sh|AppArmor|SELinux)\b'
+paths = ["packaging/*", "nix/*", "flake.nix", ".packit.yaml", "scripts/build-ppa-source.sh", "scripts/install.sh", "scripts/install-host.sh", "scripts/check-packaging-parity.sh", "scripts/check-aur-recipe.py", "scripts/arch-git-pkgbuild.py", "scripts/ppa-nightly.py", "scripts/verify-ppa-publish.py", "scripts/test-ppa-*", "scripts/test-package-*", "scripts/check-upgrade-*", "docs/user/NIXOS.md", "docs/user/IMMUTABLE.md"]
+issue_title = '\b(packag(e|es|ing)|Copr|PPA|AUR|RPM|deb|Debian|Ubuntu|Fedora|Arch|NixOS|Nix|flake|installer|install\.sh|AppArmor|SELinux|immutable[- ](desktop|distro|host|linux|os|root|system)s?|(fedora|opensuse|sway|budgie|cosmic)[- ]atomic|atomic[- ](desktop|distro|host|image|linux|os|system)s?|ostree|bootc|Kinoite|Silverblue|Bazzite|Bluefin|Aurora|SteamOS|sysext|transactional-update|abroot)\b'
 issue_area = ["Installing or packaging"]
 
 [labels.hardware]
@@ -163,7 +163,7 @@ color = "bfd4f2"
 description = "The irlume command and its TUI: setup, doctor, status, uninstall, machine API"
 title_tokens = ["cli", "tui", "doctor", "uninstall", "setup", "machine-api", "machine", "diagnostics", "diag", "status"]
 paths = ["crates/irlume-cli/*", "schemas/*", "docs/reference/COMMANDS.md", "docs/reference/TUI.md", "docs/reference/MACHINE-API.md", "scripts/machine-api-conformance.py"]
-issue_title = '\b(CLI|TUI|doctor|setup wizard|status --json|machine[- ]API|irlume (setup|enroll|auth|status|doctor|uninstall|recovery))\b'
+issue_title = '\b(CLI|TUI|doctor|support-report|setup wizard|status --json|machine[- ]API|irlume (setup|enroll|auth|status|doctor|uninstall|recovery|trace))\b'
 issue_area = ["The irlume command or its TUI"]
 
 [labels.auth]
@@ -217,7 +217,7 @@ issue_area = ["KDE System Settings module"]
 
 [labels.security]
 color = "b60205"
-description = "Security posture discussion; real vulnerabilities go through .github/SECURITY.md, never issues"
+description = "Security posture discussion; report vulnerabilities to security@irlume.org, never issues"
 
 [labels.regression]
 color = "e99695"

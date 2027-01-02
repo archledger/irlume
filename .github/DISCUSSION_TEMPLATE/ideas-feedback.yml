@@ -6,14 +6,15 @@ body:
       # separate paragraphs.
       value: >
         **Security problem, or not sure?** Do not post security issues publicly.
-        Report privately by email to security@irlume.org (OpenPGP key and
-        details in
-        [SECURITY.md](https://github.com/archledger/irlume/blob/main/.github/SECURITY.md)).
+        Report privately by email to **security@irlume.org**
+        ([disclosure policy and OpenPGP key](https://irlume.org/security/#disclosure)
+        | [SECURITY.md](https://github.com/archledger/irlume/blob/main/.github/SECURITY.md)).
 
 
         Never paste or attach passwords, recovery passphrases, keyring tokens,
-        captures, embeddings, template files, `irlume trace` files, photos of
-        yourself, or the output of `irlume identify` or `irlume status`.
+        captures, embeddings, template files, raw `irlume trace` files,
+        `irlume trace explain` output, photos of yourself, or the output of
+        `irlume identify` or `irlume status`.
 
 
         Use **Ideas & Feedback** for feature proposals, UX or error-message

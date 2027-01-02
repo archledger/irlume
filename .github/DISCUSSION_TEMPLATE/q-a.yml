@@ -8,8 +8,9 @@ body:
         **Security problem, or not sure?** If a photo, video, mask or another
         person got in, face sign-in worked without your face, or face data was
         exposed, do not post it publicly. Report it privately by email to
-        security@irlume.org (OpenPGP key and details in
-        [SECURITY.md](https://github.com/archledger/irlume/blob/main/.github/SECURITY.md)).
+        **security@irlume.org**
+        ([disclosure policy and OpenPGP key](https://irlume.org/security/#disclosure)
+        | [SECURITY.md](https://github.com/archledger/irlume/blob/main/.github/SECURITY.md)).
 
 
         Use **Q&A** for setup help, PAM, distro, desktop, or TPM questions. For
@@ -18,17 +19,20 @@ body:
 
 
         Never paste or attach passwords, recovery passphrases, keyring tokens,
-        captures, embeddings, template files, `irlume trace` files, photos of
-        yourself, or the output of `irlume identify` or `irlume status`. When
-        sharing diagnostics, prefer the share-safe file produced by
-        `irlume support-report` (run as your normal user, never with `sudo`),
+        captures, embeddings, template files, raw `irlume trace` files,
+        `irlume trace explain` output, photos of yourself, or the output of
+        `irlume identify` or `irlume status`. When sharing diagnostics, prefer
+        the share-safe file produced by `irlume support-report` (run as your
+        normal user, never with `sudo`), inspect its account scope and contents
+        before uploading (a file is uploaded and public as soon as you attach
+        it, and a daemon older than 0.15.0 includes every account's attempts),
         and attach it in the "Question" box below since the diagnostics box
         takes text only.
   - type: input
     id: version
     attributes:
       label: irlume version and install channel
-      description: "`irlume version` and how you installed (Copr, PPA, .deb, AUR, Nix, or source); leave blank if asking before installing"
+      description: "`irlume version` and how you installed (install.sh, Copr, PPA, .deb, AUR, Nix, rpm-ostree / Fedora Atomic / bootc, transactional-update, systemd-sysext, or source); leave blank if asking before installing"
       placeholder: "0.22.0, Fedora Copr"
     validations:
       required: false

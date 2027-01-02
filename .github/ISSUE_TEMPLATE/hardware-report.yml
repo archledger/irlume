@@ -11,52 +11,42 @@ body:
       value: >
         **Security problem, or not sure?** If a photo, video, mask or another
         person got in, face sign-in worked without your face, or face data was
-        exposed, do not file it here and do not post it publicly. Report it
-        privately by email to security@irlume.org (OpenPGP key and details in
-        [SECURITY.md](https://github.com/archledger/irlume/blob/main/.github/SECURITY.md)).
+        exposed, do not file it here. Report privately to **security@irlume.org**
+        ([disclosure policy and OpenPGP key](https://irlume.org/security/#disclosure)
+        | [SECURITY.md](https://github.com/archledger/irlume/blob/main/.github/SECURITY.md)).
 
 
         A report in your own words is fine; if a command below does not run,
-        say so in its box.
+        say so in its box. Filling in the diagnostics below up front usually
+        saves a full round-trip.
 
 
-        Most hardware fixes start from the same three command outputs.
-        Filling them in up front usually saves a full round-trip.
+        **Preferred diagnostic attachment:** run `irlume support-report` as
+        your own user (never as root or with `sudo`), inspect the generated
+        file, and attach it in the last box ("What happened") since the other
+        boxes take text only. The file has no frames, templates, credentials,
+        usernames, camera serial numbers, raw device paths, journal text, or
+        match scores. It includes bounded recent face/keyring attempts (up to
+        30 min / 256 events since the last daemon restart), daemon readiness,
+        allowlisted host/PAM/confinement summaries, kernel version, and camera
+        USB IDs/ports/drivers. Running as root (or against a daemon older than
+        0.15.0) includes every account's attempts. Review the report's account
+        scope and completeness notes before uploading: a file is uploaded and
+        public as soon as you attach it.
 
 
-        If you can, also attach the file `irlume support-report` writes: run
-        it as your own user, not as root or with sudo, read it, then attach
-        it in the last box ("What happened"), since the other boxes take
-        text only. The file has no frames, templates, credentials, user
-        names, camera serial numbers, raw device paths, journal text or
-        scores. It does list bounded recent retained face or keyring attempts
-        and how they ended (scoped to `--since`, the 30-minute / 256-event
-        in-memory cap, and the last daemon restart), daemon readiness
-        (versions, backend, PAD, cache), allowlisted environment summaries
-        (distro/kernel series, caller desktop and session type, login
-        manager, PAM surface roles/wiring/override drift, service units, and
-        AppArmor/SELinux confinement), your kernel version, and how your
-        cameras connect (USB IDs, ports, drivers). It lists every account's
-        attempts, not only yours, when it is made as root, with irlume older
-        than 0.15.0, or with a daemon still running from an older version.
-        Review the report's account scope, completeness or truncation notes,
-        and contents before uploading: a file is uploaded as soon as you
-        attach it, and anyone with its link can open it.
+        **Camera reports:** also include `irlume camera census --json` below
+        (answers "broken, unsupported class, or configuration" up front) and
+        try the two-minute kernel check in
+        [Cameras: check the kernel first](https://github.com/archledger/irlume/blob/main/docs/user/DEBUGGING.md#cameras-check-the-kernel-first)
+        for `uvcvideo` quirk-table matches.
 
 
-        Also add `irlume camera census --json` (it classifies every
-        camera-like device with the evidence each row keyed on, so "broken,
-        unsupported class, or configuration" is answered before the first
-        reply). Before filing, also try the two-minute kernel check in
-        docs/user/DEBUGGING.md ("Cameras: check the kernel first"): most camera
-        misbehavior has a uvcvideo quirk-table entry for your exact USB ID.
-
-
-        Never paste or attach captures, embeddings, template files, raw
-        `irlume trace` `.jsonl` files, `irlume trace explain` output, or the
-        output of `irlume identify` or `irlume status`. If a maintainer asks
-        for a trace, run `sudo irlume trace summary FILE.jsonl`, inspect the
-        share-safe output, and paste only that summary.
+        **Never paste or attach:** captures, embeddings, template files, raw
+        `irlume trace` `.jsonl` files, `irlume trace explain` output, or
+        `irlume identify` / `irlume status` output. If asked for a trace, run
+        `sudo irlume trace summary FILE.jsonl`, review the share-safe output,
+        and paste only that summary.
   - type: input
     id: machine
     attributes:
@@ -66,34 +56,58 @@ body:
     validations:
       required: true
   - type: input
+    id: version
+    attributes:
+      label: irlume version and install channel
+      description: "`irlume version`, plus how you installed (install.sh, Copr, PPA, .deb, AUR, Nix, rpm-ostree / Fedora Atomic / bootc, transactional-update, systemd-sysext, source, or a nightly lane); `irlume doctor`'s install-origin line names it"
+      placeholder: "0.22.0, Fedora Copr"
+    validations:
+      required: true
+  - type: input
     id: distro
     attributes:
       label: Distro and desktop
       placeholder: "Fedora 44 KDE (Wayland)"
     validations:
       required: true
+  # Each option is a subset of the issue_area options in .github/labels.toml
+  # (scripts/ci/test-auto-label.py keeps them in step).
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which hardware component is affected? Pick any that apply.
+      multiple: true
+      options:
+        - Camera or IR emitter
+        - TPM or Secure Boot
+        - Fingerprint
+        - Not sure
+    validations:
+      required: false
   - type: textarea
     id: doctor
     attributes:
       label: Output of `irlume doctor`
       description: >
-        Your account name appears in its `templates (...)` and
-        `sealed storage (...)` lines, in its `pam_faillock` lines when run
-        with sudo, and in some warnings. If you added a second camera, its
-        `camera group` lines can show that camera's serial number. A file
-        path shows your home folder only if you pointed irlume at a file
-        there yourself. You may replace your account name, for example with
-        `user`, and that serial number before you paste.
+        If `irlume doctor` does not run, say so here. Your account name appears
+        in its `templates (...)` and `sealed storage (...)` lines, in its
+        `pam_faillock` lines when run with sudo, and in some warnings. If you
+        added a second camera, its `camera group` lines can show that camera's
+        serial number. A file path shows your home folder only if you pointed
+        irlume at a file there yourself. You may replace your account name, for
+        example with `user`, and that serial number before you paste.
       render: text
     validations:
       required: true
   - type: textarea
     id: detect
     attributes:
-      label: Output of `irlume detect` and `irlume version`
+      label: Output of `irlume detect`
+      description: Camera issues only (optional for TPM or fingerprint reports)
       render: text
     validations:
-      required: true
+      required: false
   - type: textarea
     id: census
     attributes:

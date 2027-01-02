@@ -2,7 +2,7 @@
 #
 # Adds labels by the rules in .github/labels.toml: the files a pull request
 # changes, a conventional title's type and scopes, words in an issue's title,
-# and the bug report's Area field. A label defined there and missing from the
+# and the issue forms' Area field. A label defined there and missing from the
 # repository is created. Labels are only added: one already present stays,
 # one anybody removed is not added back, and nothing is renamed or deleted.
 # Logic: scripts/ci/auto-label.py, tested with fixtures and a fake gh by

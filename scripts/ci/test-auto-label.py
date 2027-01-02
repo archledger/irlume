@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[2]
 EVENTS = ROOT / '.github/workflows/auto-label.yml'
 SWEEP = ROOT / '.github/workflows/auto-label-sweep.yml'
 TEMPLATE = ROOT / '.github/ISSUE_TEMPLATE/bug-report.yml'
+HARDWARE_TEMPLATE = ROOT / '.github/ISSUE_TEMPLATE/hardware-report.yml'
 REPO = 'archledger/irlume'
 
 SPEC = importlib.util.spec_from_file_location('auto_label', Path(__file__).with_name('auto-label.py'))
@@ -119,8 +120,8 @@ class Rules(unittest.TestCase):
         self.assertEqual(LABEL.main(['--mode', 'check']), 0)
 
     def test_labels_other_automation_relies_on_are_defined(self):
-        # ci-alert.yml, Dependabot's defaults and the issue templates.
-        for name in ('ci-alert', 'dependencies', 'rust', 'github_actions', 'bug', 'hardware'):
+        # ci-alert.yml, sync-docs.py, Dependabot's defaults and the issue templates.
+        for name in ('ci-alert', 'docs-not-needed', 'dependencies', 'rust', 'github_actions', 'bug', 'hardware'):
             self.assertIn(name, RULES)
 
     def test_a_broken_rules_file_is_refused(self):
@@ -151,6 +152,16 @@ class Rules(unittest.TestCase):
         self.assertEqual(options, mapped)
         # Containment matching needs no option inside another.
         self.assertFalse([(a, b) for a in options for b in options if a != b and a in b])
+
+    @unittest.skipIf(yaml is None, 'PyYAML not installed')
+    def test_the_hardware_report_area_options_are_a_subset_of_rules_area_options(self):
+        form = yaml.safe_load(HARDWARE_TEMPLATE.read_text())
+        [area] = [f for f in form['body'] if f.get('id') == 'area']
+        self.assertEqual(area['attributes']['label'], LABEL.AREA_HEADING)
+        options = set(area['attributes']['options']) - {'Not sure'}
+        mapped = {o for rule in RULES.values() for o in rule['issue_area']}
+        self.assertTrue(options)
+        self.assertTrue(options <= mapped, f'unmapped hardware-report options: {sorted(options - mapped)}')
 
 
 class Matching(unittest.TestCase):
@@ -185,6 +196,9 @@ class Matching(unittest.TestCase):
             ('fix(kcm): centered layout', ['kcm/src/main.qml', '.github/workflows/kcm.yml'],
              {'bug', 'desktop'}),
             ('Renamed', ['crates/irlume-fingerprint/src/lib.rs'], {'fingerprint'}),
+            ('Update site security page', ['site/security/index.html', 'site/assets/security.asc'], {'documentation'}),
+            ('Update immutable host guide and AUR checker',
+             ['docs/user/IMMUTABLE.md', 'scripts/check-aur-recipe.py'], {'packaging'}),
             ('no prefix, nothing matched', ['.gitlab-ci.yml'], set()),
         ]
         for title, files, labels in cases:
@@ -203,6 +217,17 @@ class Matching(unittest.TestCase):
             'slsa-provenance can never attest a release\'s assets': {'release'},
             'Dark IR-only login appears unreachable': {'camera'},
             'feat: spec-driven emitter discovery': {'enhancement', 'camera'},
+            '[bug] bootc layering fails on Silverblue 44': {'packaging'},
+            '[bug] sysext overlay fails on immutable host': {'packaging'},
+            '[bug] install fails on immutable-linux host': {'packaging'},
+            '[bug] atomic-desktop upgrade breaks PAM': {'packaging', 'pam'},
+            '[bug] non-atomic write leaves partial file': set(),
+            '[bug] immutable output differs across runs': set(),
+            '[bug] Plasma Login skips face prompt after suspend': {'pam', 'desktop'},
+            '[bug] cosmic-greeter skips face prompt': {'pam'},
+            '[bug] pam_irlume ignores timeout on greetd': {'pam'},
+            '[bug] support-report omits daemon state on older host': {'cli', 'daemon'},
+            '[bug] irlume trace stops early on empty window': {'cli'},
         }
         for title, labels in cases.items():
             self.assertEqual(LABEL.labels_for_issue(RULES, title, ''), labels, title)
@@ -223,6 +248,21 @@ class Matching(unittest.TestCase):
             ''')
         self.assertEqual(LABEL.labels_for_issue(RULES, '[bug] face no longer unlocks', body),
                          {'pam', 'tpm'})
+        hw_body = textwrap.dedent('''\
+            ### Machine and camera
+
+            ThinkPad X1 Carbon
+
+            ### Area
+
+            TPM or Secure Boot, Fingerprint
+
+            ### What happened, and what you expected
+
+            sensor stops responding after suspend
+            ''')
+        self.assertEqual(LABEL.labels_for_issue(RULES, '[hw] device unresponsive after suspend', hw_body),
+                         {'hardware', 'tpm', 'fingerprint'})
         unanswered = body.replace('Login, lock screen, sudo or polkit (PAM), TPM or Secure Boot',
                                   '_No response_')
         self.assertEqual(LABEL.labels_for_issue(RULES, '[bug] face no longer unlocks', unanswered),

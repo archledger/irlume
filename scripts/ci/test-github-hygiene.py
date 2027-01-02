@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright the irlume contributors.
-"""Check the issue chooser's config, discussion forms, and curated links.
+"""Check the issue chooser's config, issue and discussion forms, and curated links.
 
 .github/ISSUE_TEMPLATE/config.yml decides what the issue chooser offers,
+.github/ISSUE_TEMPLATE/*.yml (other than config.yml) defines the issue forms,
 and .github/DISCUSSION_TEMPLATE/*.yml defines the discussion category forms;
 a YAML mistake there changes what reporters see while everything else stays
 green. The curated documents tell people where to go, so one that links a
@@ -24,16 +25,19 @@ Run: python3 scripts/ci/test-github-hygiene.py
 import http.server
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 CHOOSER = ROOT / '.github/ISSUE_TEMPLATE/config.yml'
+LABELS_FILE = ROOT / '.github/labels.toml'
 
 try:
     import yaml
@@ -52,6 +56,12 @@ except ImportError:
 TURNED_OFF_URLS = (
     'https://github.com/archledger/irlume/wiki',
     'http://github.com/archledger/irlume/wiki',
+)
+
+# Issue forms whose filenames must stay in sync with .github/ISSUE_TEMPLATE/.
+ISSUE_FORMS = (
+    'bug-report.yml',
+    'hardware-report.yml',
 )
 
 # Discussion category forms whose filenames must match the live category slugs
@@ -118,62 +128,172 @@ def config_problems(text, where='config.yml'):
     return problems
 
 
-def discussion_form_problems(text, where='discussion.yml'):
-    """Shape problems of a GitHub Discussion category form, [] when valid."""
-    try:
-        data = yaml.safe_load(text)
-    except yaml.YAMLError as error:
-        return [f'{where}: not valid YAML: {str(error).splitlines()[0]}']
-    if not isinstance(data, dict):
-        return [f'{where}: expected a mapping at the top level']
+FIELD_ID_RE = re.compile(r'^[A-Za-z0-9_-]+$')
+FIELD_ATTRS = {
+    'input': {'label', 'description', 'placeholder', 'value'},
+    'textarea': {'label', 'description', 'placeholder', 'value', 'render'},
+    'dropdown': {'label', 'description', 'multiple', 'options'},
+    'checkboxes': {'label', 'description', 'options'},
+}
+
+
+def _form_field_problems(item, idx, where, seen_ids, seen_labels):
+    """Validate one non-markdown form field item."""
+    kind = item['type']
     problems = []
-    extra = set(data.keys()) - {'body', 'title', 'labels'}
-    if extra:
-        problems.append(f'{where}: unexpected top-level keys: {sorted(extra)}')
-    body = data.get('body')
+    allowed_keys = {'type', 'id', 'attributes'} | ({'validations'} if kind != 'checkboxes' else set())
+    extra_keys = set(item) - allowed_keys
+    if extra_keys:
+        problems.append(f'{where}: item {idx} ({kind}) has unsupported keys: {sorted(extra_keys)}')
+    has_id = False
+    if 'id' in item:
+        field_id = item['id']
+        if not isinstance(field_id, str) or not FIELD_ID_RE.fullmatch(field_id):
+            problems.append(f'{where}: item {idx} ({kind}) id must match [A-Za-z0-9_-]+')
+        elif field_id in seen_ids:
+            problems.append(f'{where}: duplicate id {field_id!r}')
+        else:
+            seen_ids.add(field_id)
+            has_id = True
+    attrs = item.get('attributes')
+    if not isinstance(attrs, dict):
+        problems.append(f'{where}: item {idx} ({kind}) needs mapping attributes')
+    else:
+        extra_attrs = set(attrs) - FIELD_ATTRS[kind]
+        if extra_attrs:
+            problems.append(f'{where}: item {idx} ({kind}) has unsupported attributes: {sorted(extra_attrs)}')
+        label = attrs.get('label')
+        if not isinstance(label, str) or not label.strip():
+            problems.append(f'{where}: item {idx} ({kind}) needs non-empty attributes.label')
+        else:
+            norm_label = label.strip().lower()
+            prev_has_id = seen_labels.get(norm_label)
+            if prev_has_id is not None and not (prev_has_id and has_id):
+                problems.append(f'{where}: duplicate label {label!r} without distinguishing ids')
+            seen_labels[norm_label] = has_id if prev_has_id is None else (prev_has_id and has_id)
+        for text_key in ('description', 'placeholder', 'value'):
+            if text_key in attrs and not isinstance(attrs[text_key], str):
+                problems.append(f'{where}: item {idx} ({kind}) attributes.{text_key} must be a string')
+        if kind == 'dropdown':
+            opts = attrs.get('options')
+            if not isinstance(opts, list) or not opts or not all(isinstance(o, str) and o.strip() for o in opts):
+                problems.append(f'{where}: item {idx} (dropdown) needs non-empty string attributes.options')
+            elif len(set(opts)) != len(opts):
+                problems.append(f'{where}: item {idx} (dropdown) options must be distinct')
+            if 'multiple' in attrs and not isinstance(attrs['multiple'], bool):
+                problems.append(f'{where}: item {idx} (dropdown) attributes.multiple must be a boolean')
+        elif kind == 'checkboxes':
+            opts = attrs.get('options')
+            if not isinstance(opts, list) or not opts:
+                problems.append(f'{where}: item {idx} (checkboxes) needs non-empty attributes.options')
+            else:
+                labels = []
+                for opt_idx, opt in enumerate(opts, 1):
+                    if not isinstance(opt, dict) or set(opt) - {'label', 'required'}:
+                        problems.append(f'{where}: item {idx} (checkboxes) option {opt_idx} has invalid shape')
+                        continue
+                    if not isinstance(opt.get('label'), str) or not opt['label'].strip():
+                        problems.append(f'{where}: item {idx} (checkboxes) option {opt_idx} needs non-empty label')
+                    else:
+                        labels.append(opt['label'])
+                    if 'required' in opt and not isinstance(opt['required'], bool):
+                        problems.append(f'{where}: item {idx} (checkboxes) option {opt_idx} required must be a boolean')
+                if len(set(labels)) != len(labels):
+                    problems.append(f'{where}: item {idx} (checkboxes) option labels must be distinct')
+        elif kind == 'textarea' and 'render' in attrs and (
+            not isinstance(attrs['render'], str) or not attrs['render'].strip()
+        ):
+            problems.append(f'{where}: item {idx} (textarea) attributes.render must be a non-empty string')
+    if 'validations' in item and kind != 'checkboxes':
+        val = item['validations']
+        if not isinstance(val, dict) or set(val) - {'required'}:
+            problems.append(f'{where}: item {idx} ({kind}) validations must only set required')
+        elif 'required' in val and not isinstance(val['required'], bool):
+            problems.append(f'{where}: item {idx} ({kind}) validations.required must be a boolean')
+    return problems
+
+
+def _form_body_problems(body, where):
+    """Shape problems of a GitHub issue or discussion form `body` list."""
     if not isinstance(body, list) or not body:
-        problems.append(f'{where}: body must be a non-empty list')
-        return problems
-    non_md = 0
-    seen_ids = set()
+        return [f'{where}: body must be a non-empty list']
+    problems, non_md, seen_ids, seen_labels = [], 0, set(), {}
     for idx, item in enumerate(body, 1):
         if not isinstance(item, dict):
             problems.append(f'{where}: item {idx} must be a mapping')
             continue
         kind = item.get('type')
-        attrs = item.get('attributes')
         if kind == 'markdown':
-            if not isinstance(attrs, dict) or not isinstance(attrs.get('value'), str) or not attrs['value'].strip():
+            attrs = item.get('attributes')
+            if set(item) - {'type', 'attributes'} or not isinstance(attrs, dict) or set(attrs) - {'value'}:
+                problems.append(f'{where}: markdown item {idx} only supports attributes.value')
+            elif not isinstance(attrs.get('value'), str) or not attrs['value'].strip():
                 problems.append(f'{where}: markdown item {idx} needs non-empty attributes.value')
-        elif kind in {'input', 'textarea', 'dropdown', 'checkboxes'}:
+        elif kind in FIELD_ATTRS:
             non_md += 1
-            if 'id' in item:
-                field_id = item['id']
-                if not isinstance(field_id, str) or not field_id.strip():
-                    problems.append(f'{where}: item {idx} ({kind}) needs non-empty id')
-                elif field_id in seen_ids:
-                    problems.append(f'{where}: duplicate id {field_id!r}')
-                else:
-                    seen_ids.add(field_id)
-            if not isinstance(attrs, dict) or not isinstance(attrs.get('label'), str) or not attrs['label'].strip():
-                problems.append(f'{where}: item {idx} ({kind}) needs non-empty attributes.label')
-            elif kind == 'dropdown':
-                opts = attrs.get('options')
-                if not isinstance(opts, list) or not opts or not all(isinstance(o, str) and o.strip() for o in opts):
-                    problems.append(f'{where}: item {idx} (dropdown) needs non-empty string attributes.options')
-                elif len(set(opts)) != len(opts):
-                    problems.append(f'{where}: item {idx} (dropdown) options must be distinct')
-            elif kind == 'checkboxes':
-                opts = attrs.get('options')
-                if not isinstance(opts, list) or not opts or not all(
-                    isinstance(o, dict) and isinstance(o.get('label'), str) and o['label'].strip()
-                    for o in opts
-                ):
-                    problems.append(f'{where}: item {idx} (checkboxes) needs non-empty attributes.options with labels')
+            problems.extend(_form_field_problems(item, idx, where, seen_ids, seen_labels))
         else:
             problems.append(f'{where}: item {idx} has unknown type {kind!r}')
     if non_md == 0:
         problems.append(f'{where}: body must contain at least one non-markdown field')
+    return problems
+
+
+def _form_metadata_problems(data, where, known_labels=None):
+    """Validate optional `title` and `labels` keys shared by issue and discussion forms."""
+    problems = []
+    if 'title' in data and (not isinstance(data['title'], str) or not data['title'].strip()):
+        problems.append(f'{where}: title must be a non-empty string')
+    if 'labels' in data:
+        labels = data['labels']
+        if isinstance(labels, str):
+            labels = [s.strip() for s in labels.split(',')]
+        if not isinstance(labels, list) or not all(isinstance(label, str) and label.strip() for label in labels):
+            problems.append(f'{where}: labels must be a list of non-empty strings')
+        else:
+            lowered = [label.lower() for label in labels]
+            if len(set(lowered)) != len(lowered):
+                problems.append(f'{where}: labels must be distinct (case-insensitive)')
+            if known_labels is not None:
+                known_lower = {k.lower() for k in known_labels}
+                unknown = sorted(label for label in labels if label.lower() not in known_lower)
+                if unknown:
+                    problems.append(f'{where}: labels not defined in .github/labels.toml: {unknown}')
+    return problems
+
+
+def _parse_form(text, where, allowed_keys):
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as error:
+        return None, [f'{where}: not valid YAML: {str(error).splitlines()[0]}']
+    if not isinstance(data, dict):
+        return None, [f'{where}: expected a mapping at the top level']
+    extra = set(data) - allowed_keys
+    return data, [f'{where}: unexpected top-level keys: {sorted(extra)}'] if extra else []
+
+
+def issue_form_problems(text, where='issue.yml', known_labels=None):
+    """Shape problems of a GitHub Issue form, [] when valid."""
+    data, problems = _parse_form(text, where, {'name', 'description', 'title', 'labels', 'body'})
+    if data is None:
+        return problems
+    for req in ('name', 'description'):
+        val = data.get(req)
+        if not isinstance(val, str) or not val.strip():
+            problems.append(f'{where}: {req} must be a non-empty string')
+    problems.extend(_form_metadata_problems(data, where, known_labels=known_labels))
+    problems.extend(_form_body_problems(data.get('body'), where))
+    return problems
+
+
+def discussion_form_problems(text, where='discussion.yml', known_labels=None):
+    """Shape problems of a GitHub Discussion category form, [] when valid."""
+    data, problems = _parse_form(text, where, {'body', 'title', 'labels'})
+    if data is None:
+        return problems
+    problems.extend(_form_metadata_problems(data, where, known_labels=known_labels))
+    problems.extend(_form_body_problems(data.get('body'), where))
     return problems
 
 
@@ -188,13 +308,115 @@ class ConfigShape(unittest.TestCase):
         self.assertEqual(config_problems(CHOOSER.read_text(),
                                          str(CHOOSER.relative_to(ROOT))), [])
 
+    def test_issue_forms_have_the_documented_shape(self):
+        known_labels = set(tomllib.loads(LABELS_FILE.read_text())['labels'])
+        forms = sorted(
+            p for p in (ROOT / '.github/ISSUE_TEMPLATE').glob('*.yml')
+            if p.name != 'config.yml'
+        )
+        self.assertEqual([form.name for form in forms], list(ISSUE_FORMS))
+        seen_names = set()
+        for form in forms:
+            with self.subTest(form.name):
+                text = form.read_text()
+                self.assertEqual(
+                    issue_form_problems(
+                        text,
+                        str(form.relative_to(ROOT)),
+                        known_labels=known_labels,
+                    ),
+                    [],
+                )
+                name = yaml.safe_load(text)['name']
+                self.assertNotIn(name, seen_names, f'duplicate issue form name {name!r}')
+                seen_names.add(name)
+
+    def test_a_minimal_issue_form_passes(self):
+        form = ('name: Bug report\n'
+                'description: Report a bug\n'
+                'labels: ["bug"]\n'
+                'body:\n'
+                '  - type: textarea\n'
+                '    id: details\n'
+                '    attributes:\n'
+                '      label: Details\n'
+                '      render: text\n'
+                '    validations:\n'
+                '      required: true\n'
+                '  - type: dropdown\n'
+                '    id: kind\n'
+                '    attributes:\n'
+                '      label: Kind\n'
+                '      multiple: true\n'
+                '      options: [A, B]\n'
+                '  - type: input\n'
+                '    id: details_short\n'
+                '    attributes:\n'
+                '      label: Details\n')
+        self.assertEqual(issue_form_problems(form, 'fixture.yml', known_labels={'bug'}), [])
+
+    def test_a_broken_issue_form_is_refused(self):
+        cases = {
+            'bad yaml': 'name: Bug\ndescription: D\nbody:\n  - type: input\n   id: x\n',
+            'missing name': 'description: D\nbody:\n  - type: input\n    attributes:\n      label: A\n',
+            'unexpected key': 'name: Bug\ndescription: D\nextra: 1\nbody:\n  - type: input\n    attributes:\n      label: A\n',
+            'unknown label': 'name: Bug\ndescription: D\nlabels: ["typo"]\nbody:\n  - type: input\n    attributes:\n      label: A\n',
+            'duplicate label': 'name: Bug\ndescription: D\nlabels: ["bug", "BUG"]\nbody:\n  - type: input\n    attributes:\n      label: A\n',
+            'markdown with id': ('name: Bug\ndescription: D\nbody:\n'
+                                 '  - type: markdown\n    id: banner\n    attributes:\n      value: Hi\n'
+                                 '  - type: input\n    attributes:\n      label: A\n'),
+            'bad id chars': ('name: Bug\ndescription: D\nbody:\n'
+                             '  - type: input\n    id: "my field"\n    attributes:\n      label: A\n'),
+            'duplicate label without ids': ('name: Bug\ndescription: D\nbody:\n'
+                                            '  - type: input\n    attributes:\n      label: Details\n'
+                                            '  - type: input\n    attributes:\n      label: details\n'),
+            'duplicate label one missing id': ('name: Bug\ndescription: D\nbody:\n'
+                                               '  - type: input\n    id: one\n    attributes:\n      label: Details\n'
+                                               '  - type: input\n    attributes:\n      label: Details\n'),
+            'bool description': ('name: Bug\ndescription: D\nbody:\n'
+                                 '  - type: input\n    attributes:\n      label: A\n      description: true\n'),
+            'mapping value': ('name: Bug\ndescription: D\nbody:\n'
+                              '  - type: input\n    attributes:\n      label: A\n      value:\n        k: v\n'),
+            'non-string placeholder': ('name: Bug\ndescription: D\nbody:\n'
+                                       '  - type: input\n    attributes:\n      label: A\n      placeholder: 123\n'),
+            'typo validation key': ('name: Bug\ndescription: D\nbody:\n'
+                                    '  - type: input\n    attributes:\n      label: A\n'
+                                    '    validation:\n      required: true\n'),
+            'unknown validations key': ('name: Bug\ndescription: D\nbody:\n'
+                                        '  - type: input\n    attributes:\n      label: A\n'
+                                        '    validations:\n      require: true\n'),
+            'non-bool required': ('name: Bug\ndescription: D\nbody:\n'
+                                  '  - type: input\n    attributes:\n      label: A\n'
+                                  '    validations:\n      required: "yes"\n'),
+            'empty render': ('name: Bug\ndescription: D\nbody:\n'
+                             '  - type: textarea\n    attributes:\n      label: A\n      render: ""\n'),
+            'unsupported dropdown default': ('name: Bug\ndescription: D\nbody:\n'
+                                             '  - type: dropdown\n    attributes:\n      label: Area\n'
+                                             '      multiple: true\n      default: 0\n      options: [A]\n'),
+            'checkboxes item validations': ('name: Bug\ndescription: D\nbody:\n'
+                                            '  - type: checkboxes\n    attributes:\n      label: C\n'
+                                            '      options:\n        - label: Ok\n'
+                                            '    validations:\n      required: true\n'),
+            'checkboxes duplicate option': ('name: Bug\ndescription: D\nbody:\n'
+                                            '  - type: checkboxes\n    attributes:\n      label: C\n'
+                                            '      options:\n        - label: Ok\n        - label: Ok\n'),
+        }
+        for what, text in cases.items():
+            with self.subTest(what):
+                self.assertNotEqual(issue_form_problems(text, 'fixture.yml', known_labels={'bug'}), [])
+
     def test_discussion_forms_have_the_documented_shape(self):
+        known_labels = set(tomllib.loads(LABELS_FILE.read_text())['labels'])
         forms = sorted((ROOT / '.github/DISCUSSION_TEMPLATE').glob('*.yml'))
         self.assertEqual([form.name for form in forms], list(DISCUSSION_FORMS))
         for form in forms:
             with self.subTest(form.name):
                 self.assertEqual(
-                    discussion_form_problems(form.read_text(), str(form.relative_to(ROOT))),
+                    discussion_form_problems(
+                        form.read_text(),
+                        str(form.relative_to(ROOT)),
+                        known_labels=known_labels,
+                    ),
                     [],
                 )
 

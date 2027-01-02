@@ -426,10 +426,12 @@ fedora_ostree_major_version() {
   printf '%s\n' "${1%%.*}"
 }
 
-# Resolve the Fedora Copr chroot suffix (numeric major version or "rawhide").
-# Fedora Rawhide sets VERSION_ID to the upcoming release number (e.g. 46) while
-# Copr publishes under fedora-rawhide (indicated by REDHAT_SUPPORT_PRODUCT_VERSION
-# or VERSION_ID=rawhide).
+# Resolve the Fedora Copr chroot suffix (numeric major version or "rawhide")
+# for both Fedora Atomic repo URLs (install_copr_repo_ostree) and mutable
+# Fedora derivative chroot overrides (dnf_copr_enable). Fedora Rawhide sets
+# VERSION_ID to the upcoming release number (e.g. 46) while Copr publishes
+# under fedora-rawhide (indicated by REDHAT_SUPPORT_PRODUCT_VERSION or
+# VERSION_ID=rawhide).
 fedora_ostree_copr_chroot() {
   case "${1:-}" in
     rawhide|Rawhide|RAWHIDE)
@@ -891,6 +893,14 @@ handle_non_ostree_immutable() {
   esac
 }
 
+# Stop any ephemeral GnuPG daemons (gpg-agent, keyboxd) auto-started inside a
+# throwaway GNUPGHOME so they neither linger after install nor hold TMPDIR busy.
+stop_throwaway_gpg() {
+  if [ -n "${1:-}" ] && [ -d "$1" ] && command -v gpgconf >/dev/null 2>&1; then
+    GNUPGHOME="$1" gpgconf --kill all >/dev/null 2>&1 || true
+  fi
+}
+
 # Fetch SHA256SUMS into $1 (a temp dir) and verify its GPG signature against the
 # pinned key. Every published irlume release ships SHA256SUMS.asc, so a MISSING
 # signature is treated as an attack (signature stripping), not a soft fallback:
@@ -922,9 +932,14 @@ fetch_sums() {
   # and the user's own keyring is never read or written.
   kh="${d}/gnupg"
   mkdir -p "$kh" && chmod 700 "$kh"
-  printf '%s\n' "$KEY_ASC" | GNUPGHOME="$kh" gpg --batch --import >/dev/null 2>&1 \
-    || die_verify "could not import the pinned irlume key; cannot verify the release signature."
-  gpg_out="$(GNUPGHOME="$kh" gpg --batch --status-fd 1 --verify "${d}/SHA256SUMS.asc" "${d}/SHA256SUMS" 2>/dev/null)" \
+  if ! printf '%s\n' "$KEY_ASC" | GNUPGHOME="$kh" gpg --batch --import >/dev/null 2>&1; then
+    stop_throwaway_gpg "$kh"
+    die_verify "could not import the pinned irlume key; cannot verify the release signature."
+  fi
+  gpg_verify_rc=0
+  gpg_out="$(GNUPGHOME="$kh" gpg --batch --status-fd 1 --verify "${d}/SHA256SUMS.asc" "${d}/SHA256SUMS" 2>/dev/null)" || gpg_verify_rc=$?
+  stop_throwaway_gpg "$kh"
+  [ "$gpg_verify_rc" -eq 0 ] \
     || die_verify "SHA256SUMS signature did NOT verify against the pinned irlume key ${KEY_FP}; refusing to install."
   if printf '%s\n' "$gpg_out" | grep -Eq '^\[GNUPG:\] GOODSIG ' \
        && printf '%s\n' "$gpg_out" | grep -Eq "^\[GNUPG:\] VALIDSIG ${KEY_FP} "; then
@@ -1080,7 +1095,11 @@ fetch_run() {
     env --default-signal=HUP,INT,TERM "$@" &
     command_rc=0
     wait "${!-}" || command_rc=$?
-    fetch_abort "$command_rc"
+    # wait has already reaped the direct child; exit directly into fetch_publish
+    # so a failed download (e.g. ENOSPC) removes fetch_partial before any write
+    # instead of calling job_capture onto the full filesystem first.
+    trap '' HUP INT TERM
+    exit "$command_rc"
   ) &
   command_rc=0
   fetch_wait "$fetch_command_done" "$fetch_command_report" || command_rc=$?
@@ -1107,6 +1126,7 @@ fetch_cleanup() {
     exit "$rc"
   fi
   if [ -n "$tmp" ] && [ "${fetch_keep:-}" != keep ]; then
+    stop_throwaway_gpg "${tmp}/gnupg"
     rm -f "${tmp}/.command-complete" "${tmp}/.command-complete.part" \
       "${tmp}/.command-jobs" "${tmp}/.command-child-jobs" || true
   fi
@@ -1250,6 +1270,22 @@ apt_install_ppa() {
     $SUDO apt-get install -y --reinstall "$@"
   else
     $SUDO apt-get install -y "$@"
+  fi
+}
+
+# Enable the signed Copr repo via dnf. On stock Fedora, dnf auto-detects the
+# chroot. On Fedora derivatives (Nobara, Ultramarine, etc., where ID != fedora),
+# dnf5 copr enable otherwise queries <ID>-<ver>-x86_64 (which Copr rejects), so
+# pass the explicit fedora-<ver>-x86_64 chroot when VERSION_ID maps cleanly.
+dnf_copr_enable() {
+  copr_ver=""
+  if [ "${ID:-}" != "fedora" ]; then
+    copr_ver="$(fedora_ostree_copr_chroot "${VERSION_ID:-}" 2>/dev/null || true)"
+  fi
+  if [ -n "$copr_ver" ]; then
+    $SUDO dnf -y copr enable "${REPO}" "fedora-${copr_ver}-x86_64"
+  else
+    $SUDO dnf -y copr enable "${REPO}"
   fi
 }
 
@@ -1835,7 +1871,7 @@ main() {
   elif is_fedora_family; then
     say "Fedora family: installing from the signed Copr repo."
     ensure_sudo
-    if $SUDO dnf -y copr enable "${REPO}" && dnf_install_copr irlume; then
+    if dnf_copr_enable && dnf_install_copr irlume; then
       if [ "$did_install" -eq 1 ]; then
         say "installed from the signed Copr repo."
       fi

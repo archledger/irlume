@@ -349,6 +349,40 @@ CHILD
       exit 1
     }
     ;;
+  fetch_run_enospc)
+    tmp="$(mktemp -d "$probe_dir/tmp.XXXXXX")"
+    fetch_partial="$tmp/irlume_0.99.0_amd64.deb"
+    auto_tmp=0
+    fetch_keep=""
+    # Simulate a full TMPDIR where any write fails while fetch_partial exists.
+    job_capture() {
+      if [ -e "$fetch_partial" ]; then
+        printf 'job_capture_called_while_full\n' > "$probe_dir/job-capture-fail"
+        return 1
+      fi
+      command true
+    }
+    mv() {
+      if [ -e "$fetch_partial" ]; then
+        printf 'present\n' > "$probe_dir/partial-at-publish"
+      else
+        printf 'removed\n' > "$probe_dir/partial-at-publish"
+      fi
+      command mv "$@"
+    }
+    probe_rc=0
+    fetch_run sh -c 'printf partial-bytes > "$1"; exit 23' sh "$fetch_partial" || probe_rc=$?
+    [ "$probe_rc" = 23 ] && [ "$fetch_keep" = - ] && [ ! -e "$fetch_partial" ] \
+      && [ ! -e "$probe_dir/job-capture-fail" ] \
+      && [ "$(cat "$probe_dir/partial-at-publish" 2>/dev/null)" = removed ] || {
+      printf 'fetch_run_enospc failed: rc=%s keep=%s partial=%s jc=%s at_pub=%s\n' \
+        "$probe_rc" "${fetch_keep:-unset}" "$([ -e "$fetch_partial" ] && echo present || echo gone)" \
+        "$(cat "$probe_dir/job-capture-fail" 2>/dev/null || echo ok)" \
+        "$(cat "$probe_dir/partial-at-publish" 2>/dev/null || echo missing)" >&2
+      exit 1
+    }
+    rm -rf "$tmp"
+    ;;
 esac
 EOF
 sed 's/^main "\$@"$/fetch_verified "$@"/' "$work/install.sh" > "$work/fetch-verified.sh"
@@ -668,6 +702,11 @@ case " $* " in
     ;;
   *) exit 99 ;;
 esac
+EOF
+cat > "$work/bin/gpgconf" <<'EOF'
+#!/bin/sh
+[ "${TEST_LOG_GPGCONF:-0}" != "1" ] || printf 'gpgconf %s GNUPGHOME=%s\n' "$*" "${GNUPGHOME:-}" >> "$TEST_LOG"
+exit 0
 EOF
 cat > "$work/bin/add-apt-repository" <<'EOF'
 #!/bin/sh
@@ -1465,7 +1504,7 @@ cat > "$work/bin/bootc" <<'EOF'
 printf 'bootc %s\n' "$*" >> "$TEST_LOG"
 exit 0
 EOF
-chmod +x "$work"/bin/curl "$work"/bin/gpg "$work"/bin/add-apt-repository "$work"/bin/apt-get \
+chmod +x "$work"/bin/curl "$work"/bin/gpg "$work"/bin/gpgconf "$work"/bin/add-apt-repository "$work"/bin/apt-get \
   "$work"/bin/dnf "$work"/bin/yay "$work"/bin/rpm "$work"/bin/systemctl "$work"/bin/id \
   "$work"/bin/dpkg-query "$work"/bin/dpkg "$work"/bin/pacman "$work"/bin/vercmp "$work"/bin/sudo \
   "$work"/bin/install "$work"/bin/rpm-ostree "$work"/bin/bootc
@@ -1559,6 +1598,7 @@ install() {
     TEST_GPG_HAS_KEY="${TEST_GPG_HAS_KEY:-0}" \
     TEST_YAY="${TEST_YAY:-fail}" TEST_PARU="${TEST_PARU:-ok}" \
     TEST_ADD_APT_REPO="${TEST_ADD_APT_REPO:-ok}" TEST_LOG_CURL_ARGS="${TEST_LOG_CURL_ARGS:-0}" \
+    TEST_LOG_GPGCONF="${TEST_LOG_GPGCONF:-0}" \
     TEST_SIGNAL="${sig:-}" TEST_REPORT_PATH="$report_path" TEST_KEY_FP="$key_fp" sh "$work/install.sh"
   if [ "$apt_mode" = stdin_pkg ]; then
     printf 'keep-local-conffile\n' | "$@" > "$work/stdout" 2> "$work/stderr" || rc=$?
@@ -3321,14 +3361,105 @@ for local_json in layered_local layered_fileoverride; do
   want_no_download
 done
 
-label="Nobara (ID=nobara, ID_LIKE='rhel centos fedora') routes to Fedora Copr instead of EL refusal"
+label="Nobara (ID=nobara, ID_LIKE='rhel centos fedora') routes to Fedora Copr with explicit fedora chroot"
 TEST_DNF=ok install 'ID=nobara
 ID_LIKE="rhel centos fedora"
 VERSION_ID=40' lists
 want_ready
-want_called 'dnf -y copr enable archledger/irlume'
+want_called 'dnf -y copr enable archledger/irlume fedora-40-x86_64'
+if grep -qxF 'dnf -y copr enable archledger/irlume' "$work/log"; then
+  fail "$label: also called bare dnf copr enable without chroot"
+fi
 want_called 'dnf -y install irlume'
 want_no_err 'RHEL/CentOS/Rocky/AlmaLinux'
+
+label="Fedora derivative Copr failure propagates cleanly without falling through to bare copr enable"
+TEST_DNF=fail install 'ID=nobara
+ID_LIKE="rhel centos fedora"
+VERSION_ID=40' lists
+want_rc 1
+want_called 'dnf -y copr enable archledger/irlume fedora-40-x86_64'
+if grep -qxF 'dnf -y copr enable archledger/irlume' "$work/log"; then
+  fail "$label: fell through to bare dnf copr enable after explicit chroot failed"
+fi
+want_block
+
+label="Ultramarine (ID=ultramarine, ID_LIKE=fedora) passes explicit fedora chroot to dnf copr enable"
+TEST_DNF=ok install 'ID=ultramarine
+ID_LIKE="fedora"
+VERSION_ID=44' lists
+want_ready
+want_called 'dnf -y copr enable archledger/irlume fedora-44-x86_64'
+if grep -qxF 'dnf -y copr enable archledger/irlume' "$work/log"; then
+  fail "$label: also called bare dnf copr enable"
+fi
+want_called 'dnf -y install irlume'
+
+label="Fedora derivative on Rawhide passes explicit fedora-rawhide-x86_64 chroot to dnf copr enable"
+TEST_DNF=ok install 'ID=ultramarine
+ID_LIKE="fedora"
+VERSION_ID=46
+REDHAT_SUPPORT_PRODUCT_VERSION=rawhide' lists
+want_ready
+want_called 'dnf -y copr enable archledger/irlume fedora-rawhide-x86_64'
+if grep -qxF 'dnf -y copr enable archledger/irlume' "$work/log"; then
+  fail "$label: also called bare dnf copr enable on Rawhide derivative"
+fi
+
+label="Fedora derivative with missing or malformed VERSION_ID falls back to bare dnf copr enable"
+for bad_ver in '' '44+'; do
+  TEST_DNF=ok install "ID=ultramarine
+ID_LIKE=fedora
+VERSION_ID=\"$bad_ver\"" lists
+  want_ready
+  want_called 'dnf -y copr enable archledger/irlume'
+  if grep -q '^dnf -y copr enable archledger/irlume fedora-' "$work/log"; then
+    fail "$label (VERSION_ID='$bad_ver'): passed malformed explicit chroot"
+  fi
+done
+
+label="fetch_run exits directly after wait so ENOSPC cleans partial download without calling job_capture"
+probe_dir="$work/probe-fetch-run-enospc"
+mkdir "$probe_dir"
+rc=0
+env --default-signal=HUP,INT,TERM -i PATH="$work/bin" TEST_PROBE_DIR="$probe_dir" \
+  sh "$work/lifecycle-probes.sh" fetch_run_enospc \
+  > "$work/probe-stdout" 2> "$work/probe-stderr" || rc=$?
+if [ "$rc" -ne 0 ]; then
+  fail "$label: $(cat "$work/probe-stderr")"
+fi
+
+label="fetch_sums stops throwaway gpg-agent via gpgconf --kill all across pass, bad_sig, no_import, and degrades cleanly without gpgconf"
+TEST_LOG_GPGCONF=1 install "$debian" lists good
+want_ready
+grep -Eq "^gpgconf --kill all GNUPGHOME=${work}/tmp/[^/]+/gnupg\$" "$work/log" \
+  || fail "$label (pass): gpgconf --kill all was not called for throwaway GNUPGHOME"
+if grep -q '^gpgconf .* GNUPGHOME=$' "$work/log"; then
+  fail "$label (pass): invoked gpgconf with empty GNUPGHOME"
+fi
+
+TEST_LOG_GPGCONF=1 install "$debian" lists bad_sig
+want_rc 1
+grep -Eq "^gpgconf --kill all GNUPGHOME=${work}/tmp/[^/]+/gnupg\$" "$work/log" \
+  || fail "$label (bad_sig): gpgconf --kill all was not called on verification failure"
+want_no_download
+
+TEST_LOG_GPGCONF=1 install "$debian" lists no_import
+want_rc 1
+grep -Eq "^gpgconf --kill all GNUPGHOME=${work}/tmp/[^/]+/gnupg\$" "$work/log" \
+  || fail "$label (no_import): gpgconf --kill all was not called on import failure"
+want_no_download
+
+TEST_LOG_GPGCONF=1 TEST_INSECURE_NO_SIG=1 install "$debian" lists good
+want_ready
+if grep -q '^gpgconf ' "$work/log"; then
+  fail "$label (insecure_no_sig): invoked gpgconf when no throwaway GNUPGHOME was created"
+fi
+
+mv "$work/bin/gpgconf" "$work/gpgconf.disabled"
+install "$debian" lists good
+mv "$work/gpgconf.disabled" "$work/bin/gpgconf"
+want_ready
 
 label="Passwordless sudo (sudo -n true succeeds while sudo -v fails under verifypw=all) proceeds without prompting"
 TEST_SUDO_NOPASSWD=1 TEST_SUDO_FAIL=1 install "$ubuntu" lists

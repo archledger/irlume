@@ -233,8 +233,8 @@ class ConfigShape(unittest.TestCase):
         one_link = ('blank_issues_enabled: false\n'
                     'contact_links:\n'
                     '  - name: Security problem, or not sure whether it is one\n'
-                    '    url: https://github.com/archledger/irlume/security/advisories/new\n'
-                    '    about: Report it privately here.\n')
+                    '    url: https://irlume.org/security/#disclosure\n'
+                    '    about: Report it privately by email to security@irlume.org.\n')
         self.assertEqual(config_problems(one_link), [])
 
     def test_a_broken_config_is_refused(self):

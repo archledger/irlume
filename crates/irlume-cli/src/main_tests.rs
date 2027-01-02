@@ -1810,8 +1810,8 @@ fn doctor_closes_with_where_to_report_only_after_findings() {
         assert!(closing.starts_with(&summary), "{closing}");
         let rest = &closing[summary.len()..];
         let security = rest
-            .find("https://github.com/archledger/irlume/security/advisories/new\n")
-            .expect("security URL");
+            .find("security@irlume.org\nDetails and PGP key: https://irlume.org/security/#disclosure\n")
+            .expect("security contact");
         let issues = rest
             .find("https://github.com/archledger/irlume/issues/new/choose\n")
             .expect("issue chooser URL");

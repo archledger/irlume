@@ -1999,7 +1999,9 @@ fn the_tui_support_report_shows_the_home_as_tilde_then_where_to_report() {
         )
     );
     assert!(
-        printed.contains("https://github.com/archledger/irlume/security/advisories/new\n"),
+        printed.contains(
+            "security@irlume.org\nDetails and PGP key: https://irlume.org/security/#disclosure\n"
+        ),
         "{printed}"
     );
     assert_eq!(

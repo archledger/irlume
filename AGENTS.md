@@ -358,8 +358,8 @@ documentation applies; it does not bypass the generation or link checks.
   (`scripts/generate-vex.py` maps the rationale to OpenVEX). Commit
   `Cargo.lock`, and `fuzz/Cargo.lock`
   when a dependency of common, core or camera changes.
-- Vulnerabilities go only to GitHub Private Vulnerability Reporting or the
-  address in [SECURITY.md](.github/SECURITY.md). If you find one, stop and tell the human,
+- Vulnerabilities go only to the email address in
+  [SECURITY.md](.github/SECURITY.md). If you find one, stop and tell the human,
   who files it; describe it nowhere public (issue, PR, commit, branch name,
   CHANGELOG, public fork).
 

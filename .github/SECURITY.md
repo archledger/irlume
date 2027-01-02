@@ -75,10 +75,11 @@ Full detail in [`docs/security/THREAT_MODEL.md`](../docs/security/THREAT_MODEL.m
 
 ## Reporting a vulnerability
 
-**Do not open a public issue for security bugs.** Instead:
-
-- Use GitHub **Private Vulnerability Reporting** on this repository, or
-- Email **archledger236@gmail.com**.
+**Do not open a public issue for security bugs.** Instead, email
+**security@irlume.org** (optional OpenPGP encryption:
+[public key](https://irlume.org/.well-known/security-pgp-key.asc),
+fingerprint `E117 F01E 0DD2 3D8C 5084 8E66 8CAA 836A CA1A 1B10`, also
+discoverable via WKD).
 
 Please include affected version/commit, a description, and a reproduction if
 possible.

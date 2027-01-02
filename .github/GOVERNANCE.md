@@ -30,8 +30,8 @@ body. If the project grows more maintainers, this file changes first.
   [CONTRIBUTING.md](CONTRIBUTING.md) (DCO sign-off, tests, green CI)
 
 **Security reporters**
-- use the private channels in [SECURITY.md](SECURITY.md), not the public
-  tracker
+- use the private reporting process in [SECURITY.md](SECURITY.md), not the
+  public tracker
 
 ## Continuity
 

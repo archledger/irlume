@@ -148,8 +148,28 @@ pub(crate) fn ir_washout_roi_candidate(inputs: &IrWashoutInputs<'_>) -> Option<I
     })
 }
 
+/// Closed `IRLUME_LOG=debug` skip tag for `ir_count != 1` (shared with
+/// [`proactive_skip_tag`] so callers can distinguish ambiguous BlazeFace
+/// rescues without duplicating the string literal).
+pub(crate) const PROACTIVE_SKIP_IR_FACE_COUNT: &str = "ir_face_count";
+
+/// Resolve the closed `IRLUME_LOG=debug` tag for a skipped Round-1 proactive
+/// ROI check, mapping synthetic `ir_count = 2` from an ambiguous BlazeFace
+/// rescue to `"ambiguous_blaze_rescue"` while preserving earlier gate reasons.
+pub(crate) fn proactive_skip_tag(
+    reason: &'static str,
+    ambiguous_blaze_rescue: bool,
+) -> &'static str {
+    if ambiguous_blaze_rescue && reason == PROACTIVE_SKIP_IR_FACE_COUNT {
+        "ambiguous_blaze_rescue"
+    } else {
+        reason
+    }
+}
+
 /// Evaluate whether an assessed pair satisfies all ADR-0048 proactive Round-1
-/// native-IR trigger invariants (amendment 2026-12-25).
+/// native-IR trigger invariants (amendment 2026-12-25), returning a closed,
+/// measurement-free `&'static str` gate tag on skip for `IRLUME_LOG=debug`.
 ///
 /// Admits only a clean `Verdict::Live` visible+IR pair (never `Spoof`,
 /// `SpoofNoIrFace`, `Uncertain`, `SecureDark`, or `ExposureUnmeasurable`) with
@@ -159,57 +179,67 @@ pub(crate) fn ir_washout_roi_candidate(inputs: &IrWashoutInputs<'_>) -> Option<I
 /// unsubtracted clipping `<= 0.10`. Callers additionally restrict use to
 /// managed concurrent authentication and `Request::VerifyTest` on Round 1
 /// (`OutcomeKind::RgbPadPending`) before any ROI write has been issued.
-pub(crate) fn ir_proactive_roi_candidate(
+pub(crate) fn evaluate_proactive_roi_candidate(
     inputs: &IrWashoutInputs<'_>,
-) -> Option<IrWashoutCandidate> {
+) -> Result<IrWashoutCandidate, &'static str> {
     if !ir_face_roi_proactive_enabled() {
-        return None;
+        return Err("disabled");
     }
     // Clean Live pair only, non-stale, known exposure ceiling.
-    if inputs.verdict != Verdict::Live || inputs.stale_pair || !inputs.ir_ceiling_known {
-        return None;
+    if inputs.verdict != Verdict::Live {
+        return Err("non_live_verdict");
+    }
+    if inputs.stale_pair {
+        return Err("stale_pair");
+    }
+    if !inputs.ir_ceiling_known {
+        return Err("ir_ceiling_unknown");
     }
     // Never fire on ADR-0016 SecureDark (!rgb_face_present).
     if !inputs.rgb_face_present {
-        return None;
+        return Err("no_rgb_face");
     }
     // Never fire when either PAD model failed, RGB PAD is not applicable or
     // already at/above VIT_PAD_THRESHOLD, or IR PAD did not produce a passing
     // score below IR_PAD_THRESHOLD.
-    let rgb_pad_ok = match inputs.rgb_pad {
-        PadEvidence::Pending => true,
-        PadEvidence::Score(p) => p.is_finite() && p < crate::VIT_PAD_THRESHOLD,
+    match inputs.rgb_pad {
+        PadEvidence::Pending => {}
+        PadEvidence::Score(p) if p.is_finite() && p < crate::VIT_PAD_THRESHOLD => {}
+        PadEvidence::Score(_) => return Err("rgb_pad_not_passing"),
         PadEvidence::Unavailable | PadEvidence::InferenceFailed | PadEvidence::NotApplicable => {
-            false
+            return Err("rgb_pad_unavailable");
         }
-    };
-    if !rgb_pad_ok
-        || pad_execution_failed(inputs.ir_pad)
-        || !matches!(
-            inputs.ir_pad,
-            PadEvidence::Score(p) if p.is_finite() && p < crate::IR_PAD_THRESHOLD
-        )
-    {
-        return None;
+    }
+    if pad_execution_failed(inputs.ir_pad) {
+        return Err("ir_pad_failed");
+    }
+    if !matches!(
+        inputs.ir_pad,
+        PadEvidence::Score(p) if p.is_finite() && p < crate::IR_PAD_THRESHOLD
+    ) {
+        return Err("ir_pad_not_passing");
     }
     // INV-3: Single unambiguous native-IR face within [0.12, 0.75] face_frac.
-    if inputs.ir_count != 1
-        || !inputs.face_frac.is_finite()
-        || !(FACE_FRAC_MIN..=FACE_FRAC_MAX).contains(&inputs.face_frac)
+    if inputs.ir_count != 1 {
+        return Err(PROACTIVE_SKIP_IR_FACE_COUNT);
+    }
+    if !inputs.face_frac.is_finite() || !(FACE_FRAC_MIN..=FACE_FRAC_MAX).contains(&inputs.face_frac)
     {
-        return None;
+        return Err("face_frac_out_of_range");
     }
     // Raw unsubtracted clipping at or below the 10% limit; anything strictly
     // above 10% is handled by the reactive washout path.
-    let sat = inputs.ir_saturated_frac?;
-    if !sat.is_finite()
-        || !(0.0..=irlume_liveness::IR_SATURATED_FRAC_MAX).contains(&sat)
-        || !inputs.raw_ir_face_brightness.is_finite()
-    {
-        return None;
+    let sat = inputs
+        .ir_saturated_frac
+        .ok_or("ir_saturated_frac_missing")?;
+    if !sat.is_finite() || !(0.0..=irlume_liveness::IR_SATURATED_FRAC_MAX).contains(&sat) {
+        return Err("ir_saturated_frac_out_of_range");
     }
-    let norm_bbox = validated_norm_bbox(inputs.ir_top, inputs.ir_dims)?;
-    Some(IrWashoutCandidate {
+    if !inputs.raw_ir_face_brightness.is_finite() {
+        return Err("invalid_raw_brightness");
+    }
+    let norm_bbox = validated_norm_bbox(inputs.ir_top, inputs.ir_dims).ok_or("invalid_bbox")?;
+    Ok(IrWashoutCandidate {
         norm_bbox,
         ir_saturated_frac: sat,
         raw_ir_face_brightness: inputs.raw_ir_face_brightness,
@@ -792,7 +822,7 @@ mod tests {
         // Built-in defaults enable both reactive washout and proactive Round-1 ROI.
         assert!(irlume_camera::ir_roi::ir_face_roi_enabled());
         assert!(ir_face_roi_proactive_enabled());
-        assert!(ir_proactive_roi_candidate(&base_proactive_inputs(&face)).is_some());
+        assert!(evaluate_proactive_roi_candidate(&base_proactive_inputs(&face)).is_ok());
         assert!(ir_washout_roi_candidate(&base_washout_inputs(&face)).is_some());
 
         // settings.conf `ir_face_roi_proactive=0` disables proactive while keeping
@@ -801,8 +831,8 @@ mod tests {
         assert!(irlume_camera::ir_roi::ir_face_roi_enabled());
         assert!(!ir_face_roi_proactive_enabled());
         assert_eq!(
-            ir_proactive_roi_candidate(&base_proactive_inputs(&face)),
-            None
+            evaluate_proactive_roi_candidate(&base_proactive_inputs(&face)),
+            Err("disabled")
         );
         assert!(ir_washout_roi_candidate(&base_washout_inputs(&face)).is_some());
         assert!(!IrWashoutRoiSession::default().should_apply_proactive());
@@ -811,7 +841,7 @@ mod tests {
         {
             let _p1 = RestoreRoiEnv::set("IRLUME_IR_FACE_ROI_PROACTIVE", Some("1"));
             assert!(ir_face_roi_proactive_enabled());
-            assert!(ir_proactive_roi_candidate(&base_proactive_inputs(&face)).is_some());
+            assert!(evaluate_proactive_roi_candidate(&base_proactive_inputs(&face)).is_ok());
         }
 
         // Master `ir_face_roi=0` in settings.conf disables both reactive and proactive,
@@ -821,8 +851,8 @@ mod tests {
         assert!(!ir_face_roi_proactive_enabled());
         assert!(irlume_common::settings::ir_face_roi_proactive_enabled());
         assert_eq!(
-            ir_proactive_roi_candidate(&base_proactive_inputs(&face)),
-            None
+            evaluate_proactive_roi_candidate(&base_proactive_inputs(&face)),
+            Err("disabled")
         );
         {
             let _p1 = RestoreRoiEnv::set("IRLUME_IR_FACE_ROI_PROACTIVE", Some("1"));
@@ -846,8 +876,8 @@ mod tests {
             assert!(!irlume_camera::ir_roi::ir_face_roi_enabled());
             assert!(!ir_face_roi_proactive_enabled());
             assert_eq!(
-                ir_proactive_roi_candidate(&base_proactive_inputs(&face)),
-                None
+                evaluate_proactive_roi_candidate(&base_proactive_inputs(&face)),
+                Err("disabled")
             );
         }
     }
@@ -862,105 +892,157 @@ mod tests {
 
         // Clean Live pair at sat <= 0.10 (including exact boundary 0.10) is admitted.
         let clean = base_proactive_inputs(&face);
-        let cand = ir_proactive_roi_candidate(&clean).expect("clean Round-1 pair admitted");
+        let cand = evaluate_proactive_roi_candidate(&clean).expect("clean Round-1 pair admitted");
         assert_eq!(cand.norm_bbox, [0.25, 0.20, 0.75, 0.80]);
         assert!((cand.ir_saturated_frac - 0.02).abs() < 1e-6);
 
         let mut boundary_sat = base_proactive_inputs(&face);
         boundary_sat.ir_saturated_frac = Some(irlume_liveness::IR_SATURATED_FRAC_MAX);
-        assert!(ir_proactive_roi_candidate(&boundary_sat).is_some());
+        assert!(evaluate_proactive_roi_candidate(&boundary_sat).is_ok());
 
         // Pending RGB PAD and passing finite RGB PAD (< VIT_PAD_THRESHOLD)
         // also admitted on clean Live pair.
         let mut pending_rgb = base_proactive_inputs(&face);
         pending_rgb.rgb_pad = PadEvidence::Pending;
-        assert!(ir_proactive_roi_candidate(&pending_rgb).is_some());
+        assert!(evaluate_proactive_roi_candidate(&pending_rgb).is_ok());
 
         let mut passing_rgb = base_proactive_inputs(&face);
         passing_rgb.rgb_pad = PadEvidence::Score(0.54);
-        assert!(ir_proactive_roi_candidate(&passing_rgb).is_some());
+        assert!(evaluate_proactive_roi_candidate(&passing_rgb).is_ok());
 
         // Non-Live verdicts (Spoof, SpoofNoIrFace-style, Uncertain) rejected.
         for bad_verdict in [Verdict::Spoof, Verdict::Uncertain] {
             let mut v = base_proactive_inputs(&face);
             v.verdict = bad_verdict;
-            assert_eq!(ir_proactive_roi_candidate(&v), None);
+            assert_eq!(
+                evaluate_proactive_roi_candidate(&v),
+                Err("non_live_verdict")
+            );
         }
 
         // Policy A permanently blocked: missing IR face never triggers.
         let mut no_ir = base_proactive_inputs(&face);
         no_ir.ir_count = 0;
         no_ir.ir_top = None;
-        assert_eq!(ir_proactive_roi_candidate(&no_ir), None);
+        assert_eq!(
+            evaluate_proactive_roi_candidate(&no_ir),
+            Err(PROACTIVE_SKIP_IR_FACE_COUNT)
+        );
 
         // SecureDark (!rgb_face_present) rejected.
         let mut dark = base_proactive_inputs(&face);
         dark.rgb_face_present = false;
-        assert_eq!(ir_proactive_roi_candidate(&dark), None);
+        assert_eq!(evaluate_proactive_roi_candidate(&dark), Err("no_rgb_face"));
 
         // ExposureUnmeasurable (ir_ceiling_known = false) and stale pair rejected.
         let mut unmeasurable = base_proactive_inputs(&face);
         unmeasurable.ir_ceiling_known = false;
-        assert_eq!(ir_proactive_roi_candidate(&unmeasurable), None);
+        assert_eq!(
+            evaluate_proactive_roi_candidate(&unmeasurable),
+            Err("ir_ceiling_unknown")
+        );
 
         let mut stale = base_proactive_inputs(&face);
         stale.stale_pair = true;
-        assert_eq!(ir_proactive_roi_candidate(&stale), None);
+        assert_eq!(evaluate_proactive_roi_candidate(&stale), Err("stale_pair"));
 
         // PAD execution failures, non-applicable or failing RGB PAD
         // (>= VIT_PAD_THRESHOLD), and failing/missing IR PAD rejected.
-        for bad_rgb in [
-            PadEvidence::Unavailable,
-            PadEvidence::InferenceFailed,
-            PadEvidence::NotApplicable,
-            PadEvidence::Score(f32::NAN),
-            PadEvidence::Score(crate::VIT_PAD_THRESHOLD),
-            PadEvidence::Score(0.80),
+        for (bad_rgb, expected) in [
+            (PadEvidence::Unavailable, "rgb_pad_unavailable"),
+            (PadEvidence::InferenceFailed, "rgb_pad_unavailable"),
+            (PadEvidence::NotApplicable, "rgb_pad_unavailable"),
+            (PadEvidence::Score(f32::NAN), "rgb_pad_not_passing"),
+            (
+                PadEvidence::Score(crate::VIT_PAD_THRESHOLD),
+                "rgb_pad_not_passing",
+            ),
+            (PadEvidence::Score(0.80), "rgb_pad_not_passing"),
         ] {
             let mut rgb_bad = base_proactive_inputs(&face);
             rgb_bad.rgb_pad = bad_rgb;
-            assert_eq!(ir_proactive_roi_candidate(&rgb_bad), None);
+            assert_eq!(evaluate_proactive_roi_candidate(&rgb_bad), Err(expected));
         }
-        for bad_ir in [
-            PadEvidence::Unavailable,
-            PadEvidence::InferenceFailed,
-            PadEvidence::Pending,
-            PadEvidence::NotApplicable,
-            PadEvidence::Score(f32::NAN),
-            PadEvidence::Score(crate::IR_PAD_THRESHOLD),
-            PadEvidence::Score(0.95),
+        for (bad_ir, expected) in [
+            (PadEvidence::Unavailable, "ir_pad_failed"),
+            (PadEvidence::InferenceFailed, "ir_pad_failed"),
+            (PadEvidence::Score(f32::NAN), "ir_pad_failed"),
+            (PadEvidence::Pending, "ir_pad_not_passing"),
+            (PadEvidence::NotApplicable, "ir_pad_not_passing"),
+            (
+                PadEvidence::Score(crate::IR_PAD_THRESHOLD),
+                "ir_pad_not_passing",
+            ),
+            (PadEvidence::Score(0.95), "ir_pad_not_passing"),
         ] {
             let mut ir_bad = base_proactive_inputs(&face);
             ir_bad.ir_pad = bad_ir;
-            assert_eq!(ir_proactive_roi_candidate(&ir_bad), None);
+            assert_eq!(evaluate_proactive_roi_candidate(&ir_bad), Err(expected));
         }
 
-        // Multi-face and out-of-range face_frac rejected.
+        // Multi-face, out-of-range face_frac, saturation, brightness, and bbox rejected.
         let mut multi = base_proactive_inputs(&face);
         multi.ir_count = 2;
-        assert_eq!(ir_proactive_roi_candidate(&multi), None);
+        assert_eq!(
+            evaluate_proactive_roi_candidate(&multi),
+            Err(PROACTIVE_SKIP_IR_FACE_COUNT)
+        );
+        assert_eq!(
+            proactive_skip_tag(PROACTIVE_SKIP_IR_FACE_COUNT, true),
+            "ambiguous_blaze_rescue"
+        );
+        assert_eq!(
+            proactive_skip_tag(PROACTIVE_SKIP_IR_FACE_COUNT, false),
+            "ir_face_count"
+        );
+        assert_eq!(
+            proactive_skip_tag("rgb_pad_not_passing", true),
+            "rgb_pad_not_passing"
+        );
 
         for bad_frac in [0.11, 0.76, f32::NAN] {
             let mut frac = base_proactive_inputs(&face);
             frac.face_frac = bad_frac;
-            assert_eq!(ir_proactive_roi_candidate(&frac), None);
+            assert_eq!(
+                evaluate_proactive_roi_candidate(&frac),
+                Err("face_frac_out_of_range")
+            );
         }
 
         // Already-clipping (> 0.10), negative, missing, or NaN saturation rejected.
-        for bad_sat in [Some(0.11), Some(-0.01), Some(f32::NAN), None] {
+        for (bad_sat, expected) in [
+            (Some(0.11), "ir_saturated_frac_out_of_range"),
+            (Some(-0.01), "ir_saturated_frac_out_of_range"),
+            (Some(f32::NAN), "ir_saturated_frac_out_of_range"),
+            (None, "ir_saturated_frac_missing"),
+        ] {
             let mut sat = base_proactive_inputs(&face);
             sat.ir_saturated_frac = bad_sat;
-            assert_eq!(ir_proactive_roi_candidate(&sat), None);
+            assert_eq!(evaluate_proactive_roi_candidate(&sat), Err(expected));
         }
+
+        let mut bad_bright = base_proactive_inputs(&face);
+        bad_bright.raw_ir_face_brightness = f32::NAN;
+        assert_eq!(
+            evaluate_proactive_roi_candidate(&bad_bright),
+            Err("invalid_raw_brightness")
+        );
+
+        let mut bad_bbox = base_proactive_inputs(&face);
+        bad_bbox.ir_top = None;
+        assert_eq!(
+            evaluate_proactive_roi_candidate(&bad_bbox),
+            Err("invalid_bbox")
+        );
 
         // Dedicated and master rollback valves reject proactive admission.
         {
             let _off = RestoreRoiEnv::set("IRLUME_IR_FACE_ROI_PROACTIVE", Some("0"));
-            assert_eq!(ir_proactive_roi_candidate(&clean), None);
+            assert_eq!(evaluate_proactive_roi_candidate(&clean), Err("disabled"));
         }
         {
             let _master_off = RestoreRoiEnv::set("IRLUME_IR_FACE_ROI", Some("0"));
-            assert_eq!(ir_proactive_roi_candidate(&clean), None);
+            assert_eq!(evaluate_proactive_roi_candidate(&clean), Err("disabled"));
         }
     }
 

@@ -5,6 +5,15 @@ All notable changes to irlume are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- Log closed, measurement-free `IRLUME_LOG=debug` skip reasons
+  (`ir-roi(proactive): skipped reason=<tag>` and full-frame recheck skips) when
+  Round-1 proactive native-IR Face-AE ROI is enabled and skips a `Live` pair,
+  distinguishing ambiguous BlazeFace rescues, PAD gates, face-fraction bounds,
+  and saturation bounds without changing admission behavior (ADR-0048, Part of
+  #1399).
+
 ### Changed
 
 - Route security vulnerability reports to `security@irlume.org` (with the

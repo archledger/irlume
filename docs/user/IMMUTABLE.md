@@ -32,7 +32,7 @@ less install.sh && sh install.sh
 
 On Fedora Atomic hosts, `scripts/install.sh`:
 
-1. Fetches the `archledger/irlume` Copr `.repo` for your Fedora release over HTTPS (supporting stable numeric releases, CoreOS dotted `VERSION_ID` values, and Fedora Rawhide via `fedora-rawhide`) and validates that it contains a single canonical `[copr:copr.fedorainfracloud.org:archledger:irlume]` section, `gpgcheck=1`, HTTPS `download.copr.fedorainfracloud.org` URLs, and no foreign sections or path traversal.
+1. Fetches the `archledger/irlume` Copr `.repo` for your Fedora release over HTTPS (supporting stable numeric releases, CoreOS dotted `VERSION_ID` values, and, in installer releases newer than `v0.22.0`, Fedora Rawhide via `fedora-rawhide`) and validates that it contains a single canonical `[copr:copr.fedorainfracloud.org:archledger:irlume]` section, `gpgcheck=1`, HTTPS `download.copr.fedorainfracloud.org` URLs, and no foreign sections or path traversal.
 2. Installs the file atomically (`0644 root:root`) to `/etc/yum.repos.d/_copr:copr.fedorainfracloud.org:archledger:irlume.repo`.
 3. Runs `sudo rpm-ostree install --idempotent --unchanged-exit-77 irlume` (pulling in `irlume-selinux` automatically via weak dependencies).
 4. Skips false daemon-inactive warnings on the freshly staged deployment and prints reboot instructions.
@@ -59,7 +59,7 @@ irlume tui
 
 #### Copr outages, `IRLUME_UPDATE=1`, and local-RPM migration
 
-Fedora Atomic releases ship through Copr (GitHub Releases have not shipped standalone `.rpm` files since `v0.11.1`). If Copr is temporarily unreachable, `scripts/install.sh` reports the Copr error directly instead of attempting a missing GitHub release RPM download, and `IRLUME_UPDATE=1` directs layered hosts to `sudo rpm-ostree upgrade` (while still refusing to layer over baked `bootc` or `ostree` base images).
+Fedora Atomic releases ship through Copr (GitHub Releases have not shipped standalone `.rpm` files since `v0.11.1`). If Copr is temporarily unreachable, `scripts/install.sh` reports the Copr error directly instead of attempting a missing GitHub release RPM download. Under `IRLUME_UPDATE=1`, it directs Copr-layered hosts to `sudo rpm-ostree upgrade`, directs local-RPM layers to migrate to Copr using the `IRLUME_FORCE=1` command below before upgrading (since `rpm-ostree upgrade` leaves a local RPM pinned), and continues refusing to layer over baked `bootc` or `ostree` base images.
 
 To migrate a booted or staged local RPM install (including `--force-replacefiles` local layers) to Copr, run `IRLUME_FORCE=1 sh install.sh` (plain `sh install.sh` hits the already-installed guard and exits `0` without touching `rpm-ostree`), which runs `rpm-ostree install --idempotent --unchanged-exit-77 --uninstall <local-spec> irlume` atomically.
 

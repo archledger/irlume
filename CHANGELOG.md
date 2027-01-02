@@ -35,11 +35,16 @@ All notable changes to irlume are documented here. This project adheres to
   (`requested-local-fileoverride-packages`, active `packages` filtering,
   `origin` container detection, pending/staged deployments, and linear-time
   scanning of large OCI `ostree.manifest` strings), route Fedora Rawhide Atomic
-  to `fedora-rawhide`, validate `sudo -v` upfront without swallowing
+  to `fedora-rawhide`, check `sudo -n true` before `sudo -v` (preserving
+  passwordless `NOPASSWD` workflows under `verifypw=all`) without swallowing
   `add-apt-repository` stderr, check DNF4/DNF5 `repoquery --queryformat` to
   avoid false Copr-outage errors when `IRLUME_FORCE=1` encounters a newer local
   Fedora RPM, refuse conflicting Arch `irlume-git` packages before downloading,
-  reject RHEL/CentOS/Rocky/AlmaLinux upfront, enable `irlumed.socket` with
+  reject RHEL/CentOS/Rocky/AlmaLinux/Oracle Linux upfront while keeping Nobara
+  (`ID_LIKE="rhel centos fedora"`) routed to Fedora Copr, align Fedora Atomic
+  local-RPM migration guidance across `scripts/install.sh`,
+  `docs/user/IMMUTABLE.md`, and `irlume update` (`IRLUME_FORCE=1 sh install.sh`),
+  enable `irlumed.socket` with
   `irlumed.service` only on fresh installs without re-enabling disabled units
   or printing "installed" on no-ops, fall back to `/usr/lib/os-release`, print
   read-only immutable-host guidance without requiring `sudo`, clear `CDPATH`

@@ -1150,6 +1150,11 @@ esac
 EOF
 cat > "$work/bin/sudo" <<'EOF'
 #!/bin/sh
+if [ "${1:-}" = "-n" ] && [ "${2:-}" = "true" ]; then
+  printf 'sudo -n true\n' >> "$TEST_LOG"
+  [ "${TEST_SUDO_NOPASSWD:-0}" = "1" ]
+  exit $?
+fi
 if [ "${1:-}" = "-v" ]; then
   printf 'sudo -v\n' >> "$TEST_LOG"
   [ "${TEST_SUDO_FAIL:-0}" != "1" ] || exit 1
@@ -1550,7 +1555,8 @@ install() {
     TEST_COPR_REPO="${TEST_COPR_REPO:-valid}" TEST_RPM_OSTREE="${TEST_RPM_OSTREE:-ok}" \
     TEST_OSTREE_JSON="${TEST_OSTREE_JSON:-fresh}" \
     TEST_UNAME_M="${TEST_UNAME_M:-x86_64}" TEST_UID="${TEST_UID:-1000}" \
-    TEST_SUDO_FAIL="${TEST_SUDO_FAIL:-0}" TEST_GPG_HAS_KEY="${TEST_GPG_HAS_KEY:-0}" \
+    TEST_SUDO_FAIL="${TEST_SUDO_FAIL:-0}" TEST_SUDO_NOPASSWD="${TEST_SUDO_NOPASSWD:-0}" \
+    TEST_GPG_HAS_KEY="${TEST_GPG_HAS_KEY:-0}" \
     TEST_YAY="${TEST_YAY:-fail}" TEST_PARU="${TEST_PARU:-ok}" \
     TEST_ADD_APT_REPO="${TEST_ADD_APT_REPO:-ok}" TEST_LOG_CURL_ARGS="${TEST_LOG_CURL_ARGS:-0}" \
     TEST_SIGNAL="${sig:-}" TEST_REPORT_PATH="$report_path" TEST_KEY_FP="$key_fp" sh "$work/install.sh"
@@ -3148,7 +3154,10 @@ ID_LIKE="rhel centos fedora"
 VERSION_ID="10.0"' \
   'ID=almalinux
 ID_LIKE="rhel centos fedora"
-VERSION_ID="10.0"'; do
+VERSION_ID="10.0"' \
+  'ID=ol
+ID_LIKE="fedora"
+VERSION_ID="9.4"'; do
   install "$el_os" lists good
   want_rc 1
   want_err 'RHEL/CentOS/Rocky/AlmaLinux'
@@ -3298,6 +3307,35 @@ fi
 grep -q '^pacman -U --noconfirm /.*/reltmp-cdpath/.*/irlume-0.99.0-1-x86_64.pkg.tar.zst$' "$work/log" \
   || fail "$label: CDPATH corrupted mktemp_abs_dir path"
 [ -z "$(ls -A "$work/reltmp-cdpath")" ] || fail "$label: reltmp-cdpath not cleaned up"
+
+label="IRLUME_UPDATE=1 on local-RPM layered rpm-ostree directs user to IRLUME_FORCE=1 Copr migration"
+for local_json in layered_local layered_fileoverride; do
+  make_fake_irlume
+  TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_UPDATE=1 TEST_RPM_STATE=installed_older \
+    TEST_OSTREE_JSON="$local_json" TEST_RPM_OSTREE=ok install "$silverblue" lists good no_systemd
+  rm "$work/bin/irlume"
+  want_rc 1
+  want_err 'Migrate your layered local RPM to Copr with: IRLUME_FORCE=1 sh install.sh'
+  if grep -q '^curl ' "$work/log"; then fail "$label ($local_json): fetched from GitHub"; fi
+  want_block
+  want_no_download
+done
+
+label="Nobara (ID=nobara, ID_LIKE='rhel centos fedora') routes to Fedora Copr instead of EL refusal"
+TEST_DNF=ok install 'ID=nobara
+ID_LIKE="rhel centos fedora"
+VERSION_ID=40' lists
+want_ready
+want_called 'dnf -y copr enable archledger/irlume'
+want_called 'dnf -y install irlume'
+want_no_err 'RHEL/CentOS/Rocky/AlmaLinux'
+
+label="Passwordless sudo (sudo -n true succeeds while sudo -v fails under verifypw=all) proceeds without prompting"
+TEST_SUDO_NOPASSWD=1 TEST_SUDO_FAIL=1 install "$ubuntu" lists
+want_ready
+want_called 'sudo -n true'
+if grep -qxF 'sudo -v' "$work/log"; then fail "$label: called sudo -v after sudo -n true succeeded"; fi
+want_called 'add-apt-repository -y ppa:archledger/irlume'
 
 label="fetch_wait handles malformed non-numeric completion record conservatively without aborting dash"
 probe_dir="$work/probe-malformed-rc"

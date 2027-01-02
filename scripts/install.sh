@@ -254,10 +254,17 @@ os_release_path() {
 }
 
 # Match Fedora and Fedora-based derivatives (Silverblue, Kinoite, Universal
-# Blue, Nobara, etc.) while excluding RHEL, CentOS, Rocky, and AlmaLinux (even
-# when their ID_LIKE mentions fedora), because Copr builds Fedora chroots only.
+# Blue, Nobara, Ultramarine, etc.) while excluding RHEL, CentOS, Rocky,
+# AlmaLinux, Oracle Linux, and other EL clones (even when their ID_LIKE
+# mentions fedora), because Copr builds Fedora chroots only.
+# Nobara carries ID=nobara with ID_LIKE="rhel centos fedora", so exact distro
+# IDs take precedence before inspecting ID_LIKE ancestry.
 is_fedora_family() {
-  case " ${ID:-} ${ID_LIKE:-} " in
+  case "${ID:-}" in
+    fedora|nobara|ultramarine|bazzite|bluefin|aurora) return 0 ;;
+    rhel|centos|rocky|almalinux|ol|eurolinux|scientific|springdale|miraclelinux) return 1 ;;
+  esac
+  case " ${ID_LIKE:-} " in
     *" rhel "*|*" centos "*|*" rocky "*|*" almalinux "*) return 1 ;;
     *" fedora "*) return 0 ;;
     *) return 1 ;;
@@ -265,7 +272,13 @@ is_fedora_family() {
 }
 
 is_el_family() {
-  case " ${ID:-} ${ID_LIKE:-} " in
+  if is_fedora_family; then
+    return 1
+  fi
+  case "${ID:-}" in
+    rhel|centos|rocky|almalinux|ol|eurolinux|scientific|springdale|miraclelinux) return 0 ;;
+  esac
+  case " ${ID_LIKE:-} " in
     *" rhel "*|*" centos "*|*" rocky "*|*" almalinux "*) return 0 ;;
     *) return 1 ;;
   esac
@@ -273,10 +286,14 @@ is_el_family() {
 
 # Validate sudo credentials once before entering privileged package-manager
 # branches so a cancelled or failed password prompt stops immediately instead
-# of being mistaken for a PPA/Copr outage.
+# of being mistaken for a PPA/Copr outage. Check `sudo -n true` first so
+# passwordless NOPASSWD workflows under sudoers' default `verifypw=all` policy
+# are not forced into an unnecessary password prompt by `sudo -v`.
 ensure_sudo() {
   [ -n "${SUDO:-}" ] || return 0
-  "$SUDO" -v || die "sudo authentication failed; refusing to continue."
+  "$SUDO" -n true >/dev/null 2>&1 \
+    || "$SUDO" -v \
+    || die "sudo authentication failed; refusing to continue."
 }
 
 # Create a private temporary directory and resolve it to an absolute path
@@ -1597,6 +1614,10 @@ update_from_release() {
       fi
       ostree_refuse_if_baked
       if is_fedora_family; then
+        load_ostree_irlume_info
+        if [ -n "$ostree_cached_local_specs" ]; then
+          die "Fedora Atomic updates ship through Copr, not GitHub release RPMs. Migrate your layered local RPM to Copr with: IRLUME_FORCE=1 sh install.sh (then reboot; future updates use sudo rpm-ostree upgrade)."
+        fi
         die "Fedora Atomic updates ship through Copr, not GitHub release RPMs. Run: sudo rpm-ostree upgrade (or irlume update)."
       fi
       die "rpm-ostree host (ID=${ID:-?}) is not Fedora-based; update via your image build. See https://github.com/${REPO}/blob/main/docs/user/IMMUTABLE.md"
